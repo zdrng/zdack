@@ -1,0 +1,20 @@
+[package]
+name = "bindings"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "UniFFI bridge: exposes app-core to Kotlin (Android) and Swift (iOS). Part of the shell, not the core."
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "zdack_app"
+
+[dependencies]
+app-core = { path = "../app-core" }
+domain = { path = "../domain" }
+uniffi = "0.33"
+
+[lints]
+workspace = true

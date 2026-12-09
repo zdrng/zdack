@@ -1,0 +1,254 @@
+//! The server as a state machine.
+//!
+//!   decide(state, envelope) -> events     "what should happen?"
+//!   apply(state, event)     -> state      "how does the world change?"
+//!
+//! Both are pure and total, so properties are proven by induction:
+//! holds initially + preserved by every step ⇒ always holds.
+
+use crate::auth::Authenticated;
+use crate::model::{State, Todo};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+use domain::{IdempotencyKey, Title, TodoId, UserId};
+
+/// Everything a guest CAN express. There is no other variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestCmd {
+    /// Leave a log message.
+    Log {
+        /// Content.
+        message: String,
+    },
+}
+
+/// Commands of logged-in users.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserCmd {
+    /// Create a todo.
+    Create {
+        /// Already parsed, therefore valid.
+        title: Title,
+    },
+    /// Mark a todo as done.
+    Complete {
+        /// Target.
+        id: TodoId,
+    },
+    /// Delete a todo.
+    Delete {
+        /// Target.
+        id: TodoId,
+    },
+    /// Leave a log message.
+    Log {
+        /// Content.
+        message: String,
+    },
+}
+
+/// A user request requires an [`Authenticated`]:
+/// "guests can only log" is a property of the type system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// From a guest.
+    Guest(GuestCmd),
+    /// From a logged-in user.
+    User(Authenticated, UserCmd),
+}
+
+/// A request plus its idempotency key. Retrying with the same key is safe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    /// Chosen by the client, identical on every retry of the same intent.
+    pub key: IdempotencyKey,
+    /// What is asked for.
+    pub request: Request,
+}
+
+/// What happened. The single source of truth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A todo was created.
+    Created {
+        /// New ID.
+        id: TodoId,
+        /// Owner.
+        owner: UserId,
+        /// Title.
+        title: Title,
+    },
+    /// A todo was completed.
+    Completed {
+        /// Target.
+        id: TodoId,
+        /// By whom.
+        by: UserId,
+    },
+    /// A todo was deleted.
+    Deleted {
+        /// Target.
+        id: TodoId,
+        /// By whom.
+        by: UserId,
+    },
+    /// Log entry.
+    Logged {
+        /// Who (`None` = guest).
+        actor: Option<UserId>,
+        /// Content.
+        message: String,
+    },
+    /// An accepted request's key. Later requests with this key are no-ops.
+    KeyUsed {
+        /// The key.
+        key: IdempotencyKey,
+    },
+}
+
+/// Why a request was rejected. A rejected request does not use up its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecideError {
+    /// Does not exist OR belongs to someone else (deliberately indistinguishable).
+    NotFound,
+    /// All IDs are taken.
+    IdSpaceExhausted,
+}
+
+/// Witness: "`by` owns `id`", bound to exactly this state snapshot.
+/// While it is alive the state is borrowed and cannot change.
+#[derive(Debug)]
+struct Owns<'s> {
+    id: TodoId,
+    by: UserId,
+    todo: &'s Todo,
+    _snapshot: PhantomData<&'s State>,
+}
+
+/// The only way to obtain an [`Owns`].
+fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideError> {
+    match s.todos.get(&id) {
+        Some(todo) if todo.owner == user => Ok(Owns {
+            id,
+            by: user,
+            todo,
+            _snapshot: PhantomData,
+        }),
+        Some(_) | None => Err(DecideError::NotFound),
+    }
+}
+
+/// Completing requires a proof of ownership.
+fn complete(proof: &Owns<'_>) -> Vec<Event> {
+    if proof.todo.done {
+        vec![] // already done: accepted, nothing changes
+    } else {
+        vec![Event::Completed {
+            id: proof.id,
+            by: proof.by,
+        }]
+    }
+}
+
+/// Deleting requires a proof of ownership.
+fn delete(proof: &Owns<'_>) -> Vec<Event> {
+    vec![Event::Deleted {
+        id: proof.id,
+        by: proof.by,
+    }]
+}
+
+/// Decides which events an envelope produces. Pure and total.
+///
+/// # Errors
+/// [`DecideError::NotFound`] for foreign/unknown todos,
+/// [`DecideError::IdSpaceExhausted`] when no ID is left.
+pub fn decide(s: &State, envelope: &Envelope) -> Result<Vec<Event>, DecideError> {
+    if s.is_key_used(envelope.key) {
+        return Ok(vec![]); // a retry of something already done
+    }
+    let mut events = decide_request(s, &envelope.request)?;
+    events.push(Event::KeyUsed { key: envelope.key });
+    Ok(events)
+}
+
+fn decide_request(s: &State, request: &Request) -> Result<Vec<Event>, DecideError> {
+    match request {
+        Request::Guest(GuestCmd::Log { message }) => Ok(vec![Event::Logged {
+            actor: None,
+            message: message.clone(),
+        }]),
+        Request::User(auth, cmd) => decide_user(s, auth.user(), cmd),
+    }
+}
+
+fn decide_user(s: &State, user: UserId, cmd: &UserCmd) -> Result<Vec<Event>, DecideError> {
+    match cmd {
+        UserCmd::Create { title } => {
+            if s.next_id == u32::MAX {
+                return Err(DecideError::IdSpaceExhausted);
+            }
+            Ok(vec![Event::Created {
+                id: TodoId::from_raw(s.next_id),
+                owner: user,
+                title: title.clone(),
+            }])
+        }
+        UserCmd::Complete { id } => check_owner(s, user, *id).map(|p| complete(&p)),
+        UserCmd::Delete { id } => check_owner(s, user, *id).map(|p| delete(&p)),
+        UserCmd::Log { message } => Ok(vec![Event::Logged {
+            actor: Some(user),
+            message: message.clone(),
+        }]),
+    }
+}
+
+/// Applies an event. Total: every input yields a state, nothing can panic.
+#[must_use]
+pub fn apply(mut s: State, e: &Event) -> State {
+    match e {
+        Event::Created { id, owner, title } => {
+            s.todos.insert(
+                *id,
+                Todo {
+                    owner: *owner,
+                    title: title.clone(),
+                    done: false,
+                },
+            );
+            s.next_id = s.next_id.max(id.get().saturating_add(1));
+        }
+        Event::Completed { id, .. } => {
+            if let Some(t) = s.todos.get_mut(id) {
+                t.done = true;
+            }
+        }
+        Event::Deleted { id, .. } => {
+            s.todos.remove(id);
+            s.deleted.insert(*id);
+        }
+        Event::Logged { .. } => {}
+        Event::KeyUsed { key } => {
+            s.used_keys.insert(*key);
+        }
+    }
+    s
+}
+
+/// Applies a sequence of events.
+#[must_use]
+pub fn apply_all(s: State, events: &[Event]) -> State {
+    events.iter().fold(s, apply)
+}
+
+/// Read access: only the caller's own todos.
+#[must_use]
+pub fn list_for<'a>(s: &'a State, who: &Authenticated) -> Vec<(TodoId, &'a Todo)> {
+    s.todos
+        .iter()
+        .filter(|(_, t)| t.owner == who.user())
+        .map(|(id, t)| (*id, t))
+        .collect()
+}

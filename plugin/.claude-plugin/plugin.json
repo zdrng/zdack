@@ -1,0 +1,20 @@
+{
+  "name": "zdack",
+  "version": "0.2.0",
+  "description": "Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.",
+  "author": {
+    "name": "zdrng"
+  },
+  "repository": "https://github.com/zdrng/zdack",
+  "license": "MIT",
+  "keywords": [
+    "rust",
+    "formal-verification",
+    "correct-by-construction",
+    "kani",
+    "model-checking",
+    "uniffi",
+    "kotlin",
+    "compose"
+  ]
+}

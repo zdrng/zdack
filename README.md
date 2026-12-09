@@ -1,2 +1,158 @@
 # zdack
-zdrng stack, zdack guide of software development for ai agents
+
+**Correct by construction, for software written by AI.**
+
+zdack makes an AI coding agent build applications whose rules are enforced by the Rust compiler, an exhaustive model checker and a symbolic prover, instead of by code review. You read the specification. The machines check the code against it.
+
+Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std`, a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
+
+It works in five agents: **Claude Code, Codex, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one hook engine, a thin adapter per agent.
+
+## What you get
+
+- **A Rust core per side** (`server-core`, `app-core`): pure, total state machines with no I/O, no panics and no runtime dependencies.
+- **A specification per core** (`spec.rs`): invariants (I), safety (P) and progress (F) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations.
+- **A shared vocabulary** (`domain`): `Untrusted<T>`, `Secret<T>`, one ID type per entity, `NonEmpty<T>`, `Cents`, `IdempotencyKey`, all with property tests and compile-fail tests.
+- **Thin shells:** an axum HTTP server, and a UniFFI bridge with a Kotlin/Compose Android shell that only renders the `Screen` the core returns and executes the effects it asks for.
+- **Strict tooling:** a lint set that forbids panics, unchecked arithmetic, `as` casts, wildcard matches and `#[allow]`; cargo-deny; Kani harnesses; mutation testing; one `scripts/verify.sh` as the Definition of Done.
+- **Hooks that enforce it** in every supported agent (see below).
+
+## Install
+
+Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable). Optional: `cargo install --locked cargo-deny cargo-mutants kani-verifier && cargo kani setup`.
+
+**Claude Code**
+
+```
+/plugin marketplace add zdrng/zdack
+/plugin install zdack@zdack
+```
+
+**Codex**
+
+```
+codex plugin marketplace add zdrng/zdack
+codex plugin add zdack@zdack
+```
+
+Then start `codex`, open `/hooks` and trust the five zdack hooks. Codex runs no plugin hook you have not reviewed.
+
+**Gemini CLI**
+
+```
+gemini extensions install https://github.com/zdrng/zdack
+```
+
+**OpenCode**
+
+```
+git clone https://github.com/zdrng/zdack ~/.local/share/zdack
+mkdir -p ~/.config/opencode/plugins
+echo "export { ZdackPlugin } from \"$HOME/.local/share/zdack/opencode/zdack.js\"" > ~/.config/opencode/plugins/zdack.js
+```
+
+Update with `git -C ~/.local/share/zdack pull`.
+
+**Mistral Vibe**
+
+```
+git clone https://github.com/zdrng/zdack ~/.vibe/plugins/zdack
+```
+
+Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
+
+## Commands
+
+| Step | Claude Code, Gemini CLI, Vibe | OpenCode | Codex |
+|---|---|---|---|
+| Create a project from the template, green from the first minute | `/zdack:new [dir] [shells]` | `/zdack-new` | skill `new` |
+| Specification first: I/P/F properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
+| Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
+| Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
+| Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
+
+The main `zdack` skill loads for Rust work in any repository that contains a `zdack.toml`. In OpenCode the rules and the paths of all skills are added to the system prompt instead.
+
+## Hooks
+
+All hooks are silent outside repositories with a `zdack.toml`.
+
+| Hook | Effect |
+|---|---|
+| Session start | Injects the compact rule set |
+| Spec protection | Any edit to a `spec.rs` needs your approval, including edits through shell commands and patches |
+| Rule protection | Edits to `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of any `Cargo.toml` need your approval |
+| Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
+| Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
+
+**How approval works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open, so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
+
+| | Claude Code | Codex | Gemini CLI | OpenCode | Mistral Vibe |
+|---|---|---|---|---|---|
+| Rules at session start | ✓ | ✓ | ✓ | ✓ (system prompt) | ✓ |
+| Spec and rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
+| Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Stop gate | ✓ | ✓ | ✓ | ✓ in the TUI and server; not in `opencode run` | ✓ |
+
+## How it is built
+
+One source, generated adapters. Edit the sources, then run `python3 scripts/build.py`; CI fails when a generated file is stale (`python3 scripts/build.py --check`).
+
+```
+zdack.json              name, version, commands                   (source)
+rules.md                the compact rule set                      (source)
+hooks/zdack_hooks.py    the hook engine for every agent           (source)
+skills/                 the skills                                (source)
+template/               the reference project                     (source)
+opencode/zdack.js       the OpenCode plugin, reads the sources at runtime
+
+gemini-extension.json   ┐
+hooks/hooks.json        │ the repository root is a Gemini CLI extension
+commands/zdack/*.toml   ┘
+plugin.json             ┐ … and a Mistral Vibe plugin
+ai.mistral.vibe/        ┘
+plugin/                 a self-contained Claude Code and Codex plugin
+.claude-plugin/         Claude Code marketplace → plugin/
+.agents/plugins/        Codex marketplace → plugin/
+```
+
+The engine is called as `zdack_hooks.py <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests        # engine, every agent's payloads and outputs (seconds)
+python3 tests/e2e/run.py                     # the real agent CLIs against a scripted model
+```
+
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. Agents that are not installed are skipped.
+
+## The verification ladder
+
+| Level | Tool | Guarantee |
+|---|---|---|
+| Types | rustc, capabilities, witnesses, typestate, trybuild | invalid states are unrepresentable |
+| Strictness | clippy lint set, `no_std` cores | no panics, no silent overflow, no hidden inputs |
+| Model checking | `testkit::explore` + teeth test | every state of a small world; the spec has teeth |
+| Properties | proptest | parsers and arithmetic for random inputs |
+| Symbolic | Kani | all values of a type (bounded loops) |
+| Test quality | cargo-mutants | the spec notices when the code changes |
+| Supply chain | cargo-deny | advisories, licenses, sources |
+
+## Honest limits
+
+- The hooks are guard rails for a cooperative agent, not a sandbox. They catch direct edits, patches and the common shell writes; a determined process can still find another way.
+- Shells, HTTP/DB/UI libraries, the FFI layer, the compiler and the OS are not proven. zdack keeps shells thin so they can be reviewed by eye.
+- The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
+- `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
+- The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
+- The Kani harnesses are part of the template. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They were not executed in the environment zdack was built in.
+- The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach.
+
+## Roadmap
+
+`/zdack:gaps` (mutation testing → missing properties), `/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), a TypeScript/React and a Leptos web profile via WebAssembly, a `cargo zdack` CLI, and a with/without benchmark.
+
+## License
+
+MIT

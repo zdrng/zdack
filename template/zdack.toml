@@ -1,0 +1,7 @@
+# Marks this repository as a zdack project. The zdack hooks only activate where this file exists.
+
+[core]
+# Provable crates: no_std, no runtime dependencies except other core crates.
+crates = ["domain", "server-core", "app-core"]
+# Extra runtime dependencies a core crate may use. Adding one is a deliberate, reviewed decision.
+allowed-deps = []

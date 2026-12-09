@@ -1,0 +1,84 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# zdack workspace. Correct by construction: compiler, checker and prover decide.
+# Every member crate gets:
+#
+#   [lints]
+#   workspace = true
+#
+# Rule: lints are NEVER relaxed globally. Individual exceptions only via
+#   #[expect(clippy::xyz, reason = "…")]   (not #[allow], which is forbidden)
+# ─────────────────────────────────────────────────────────────────────────────
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[profile.release]
+overflow-checks = true      # overflows panic in release too, instead of silently wrapping
+debug-assertions = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+elided_lifetimes_in_paths = "warn"
+let_underscore_drop = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+
+[workspace.lints.clippy]
+# Baseline: everything in `all` is an error, `pedantic` a warning (CI: -D warnings)
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# ── No panics in production code ──
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+unwrap_in_result = "deny"
+panic_in_result_fn = "deny"
+
+# ── Arithmetic: no silent overflows, no lossy casts ──
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+integer_division = "deny"
+lossy_float_literal = "deny"
+float_cmp_const = "deny"
+default_numeric_fallback = "warn"
+
+# ── Totality: every case is handled explicitly ──
+wildcard_enum_match_arm = "deny"
+
+# ── Exceptions must be justified and verifiable ──
+allow_attributes = "deny"                 # only #[expect], which reports itself once it becomes unnecessary
+allow_attributes_without_reason = "deny"  # every exception needs `reason = "…"`
+
+# ── Determinism & hygiene ──
+iter_over_hash_type = "deny"   # HashMap iteration order is nondeterministic → BTreeMap
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+rc_mutex = "deny"
+same_name_method = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+missing_assert_message = "warn"
+shadow_unrelated = "warn"
+clone_on_ref_ptr = "warn"

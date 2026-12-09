@@ -1,0 +1,65 @@
+---
+name: spec
+description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F properties, failing (red) checks and a teeth test, before any logic is written.
+argument-hint: "[feature description]"
+---
+
+# zdack: specification first
+
+Feature: $ARGUMENTS
+(If the line above still shows a placeholder, use what the user asked for in their message.)
+
+Goal of this step: the feature exists as **approved, executable properties** and as **types**, every check compiles, the new progress properties are **red**, and the spec provably rejects broken implementations. No business logic is written here.
+
+Read the `zdack` skill first if it is not loaded, and `references/patterns.md` for the patterns.
+
+## 1. Understand
+
+- Read every `spec.rs` in the affected core crates (`server-core`, `app-core`, …) and their `model_check.rs`.
+- Decide which cores the feature touches: server (authority, persistence), app (screens, flows), or both. Shared rules go into `domain`.
+- If the description leaves a decision open that changes the properties (who may do it, what happens on retry, what the user sees on failure), ask the user now – one short round of questions.
+
+## 2. Formulate the properties
+
+Write them in plain sentences first, grouped and numbered, continuing the existing numbering:
+
+- **I…** invariants that must hold in every state
+- **P…** safety: who may do what, what must never happen, retries, foreign data
+- **F…** progress: what must actually happen when the rules allow it
+
+Checklist for every new command/event:
+- at least one P and one F property
+- who may trigger it (capability) and what a guest/foreigner gets (`NotFound`, no effect)
+- what a retry with the same idempotency key does
+- what a rejected request changes (nothing)
+- for the app: what the `Screen` shows before, during and after, and on failure
+
+**Show the sentences to the user verbatim and wait for approval.** If the user is not reachable, continue but label them "UNREVIEWED SPECIFICATION" in the final report.
+
+## 3. Types first
+
+- New domain values → newtypes in `domain` with `FromUntrusted` parsers (+ property tests in `props.rs`).
+- New commands/events → enum variants. New capabilities/witnesses where permissions depend on data.
+- Make as many properties as possible **true by type**, and add a `tests/ui/*.rs` trybuild case for each (`TRYBUILD=overwrite cargo test -p <crate> --test compile_fail`, review the `.stderr`).
+
+## 4. Encode the properties
+
+- Add each property to `spec.rs` as `#[must_use] pub fn … -> bool` with its identifier and sentence as doc comment, and add it to the list in `check_step`. (The zdack hook asks the user to approve this edit – expected.)
+- In `decide`/`update`, give every new variant the **no-op arm** (`Ok(vec![])` / `(m, vec![])`). Never `todo!()` – it is forbidden and would panic.
+- `model_check.rs`: add the new inputs to `all_requests()`/`all_events()`; keep the world small (it must finish in seconds).
+- Extend `spec_has_teeth` when a new kind of mistake becomes possible (e.g. a broken implementation that skips the new permission check).
+- Boundary tests for values the small world cannot reach; a Kani harness in `proofs.rs` for properties over whole value ranges.
+
+## 5. Confirm red
+
+Run `cargo test --release -p <core-crate>`:
+- `every_reachable_state_satisfies_the_spec` **fails**, naming a new F property – this is the expected red state.
+- `spec_has_teeth`, trybuild and all other tests **pass**.
+
+If the main model check is already green, the new F properties do not demand anything: strengthen them. If the teeth test fails, the spec is too weak: strengthen it.
+
+## 6. Report
+
+- the approved properties (identifier + sentence) and which are guaranteed by types
+- what is red and why (the expected failing property)
+- next step: `/zdack:feature`

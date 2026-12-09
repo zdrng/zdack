@@ -1,0 +1,9 @@
+zdack project (this repository contains a zdack.toml). Load the `zdack` skill for details. Non-negotiable:
+- Business logic lives only in the core crates listed in zdack.toml: no_std, pure, total, no panics.
+- Shells (HTTP, DB, UI, bindings) parse input, call the core, render output, execute effects. No decisions.
+- Raw input enters as Untrusted<T> and becomes a domain type only by parsing. Secrets are Secret<T>.
+- Invalid states must be unrepresentable: newtypes, enums with data, capabilities, witnesses, typestate.
+- spec.rs is the contract. Every change to it needs the user's explicit approval: show the change in plain words first.
+- Never weaken lints, tests, scripts/verify.sh or the spec to get green. Exceptions only as #[expect(lint, reason = "...")].
+- New behaviour: spec first (I/P/F properties + teeth test, red), then types, logic, checks, shell (green).
+- Done means scripts/verify.sh is green. Report what is guaranteed by types, exhaustively checked, symbolically proven, only tested, and unproven.

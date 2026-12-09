@@ -1,0 +1,19 @@
+[package]
+name = "server-shell"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Thin HTTP shell around server-core. I/O only, no decisions."
+
+[dependencies]
+domain = { path = "../domain" }
+server-core = { path = "../server-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

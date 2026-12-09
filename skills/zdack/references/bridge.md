@@ -1,0 +1,51 @@
+# The core ↔ shell bridge
+
+One protocol for every UI, whatever the framework:
+
+```
+UI ──UiEvent──▶ App::dispatch ──▶ app_core::update ──▶ (Model, Vec<Effect>)
+UI ◀──Update { screen: Screen, effects: Vec<HttpEffect> }──┘
+UI executes each HttpEffect ──UiEvent::HttpDone { request_id, result }──▶ App::dispatch
+```
+
+- `Screen` is plain data for drawing. It already contains every decision (`can_submit`, `draft_error`, `completing`).
+- `HttpEffect` is a request the core wants executed. The UI never decides *whether* to call the server.
+- Randomness (idempotency keys) and time enter as event fields.
+- Data from the server is untrusted too: the bridge parses it (an invalid title turns the response into `Failure::Protocol`).
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `app-core` | `update`, `view`, spec. `no_std`, no FFI types. |
+| `bindings` | `#[derive(uniffi::Record/Enum/Object)]` mirror types + translation. Holds the model in a `Mutex`. Part of the shell. Built as `cdylib` named `zdack_app`. |
+| `bindgen` | Build-time `uniffi-bindgen` binary. Never shipped. |
+
+## Generate the Kotlin code
+
+```bash
+cargo build -p bindings
+cargo run -p bindgen --bin uniffi-bindgen -- generate \
+  --library target/debug/libzdack_app.so --language kotlin --out-dir <android>/app/src/main/java
+```
+
+`scripts/verify.sh` regenerates into a temp dir on every run, so a bridge that cannot export fails the build. Android builds use `cargo ndk` (see `apps/android/README.md`). For Kotlin Multiplatform (Android + iOS from Kotlin) use a UniFFI KMP generator (Gobley, or Ubique's plugin); the Rust side stays the same. For the web, the same `app-core` compiles to WebAssembly via `wasm-bindgen` (planned zdack v2 profile).
+
+## Adding something
+
+**A new user action**
+1. `/zdack:spec`: add the `Event` variant in `app-core`, properties (P + F), extend `all_events()` in `model_check.rs`.
+2. `/zdack:feature`: implement in `update`.
+3. Mirror it in `bindings`: add the `UiEvent` variant and the arm in `to_core_event` (the exhaustive `match` forces this).
+4. Regenerate Kotlin. The Kotlin compiler now points at every `when` that must handle it.
+
+**A new effect** – same, with `ApiCall`, `Call`, `to_effect`, and a branch in the shell's `EffectRunner`.
+
+**A new screen field** – add it to `ViewModel` and `view`, add a property that pins its meaning (like `button_tells_the_truth`), then mirror it in `Screen` and `to_screen`.
+
+## Rules
+
+- No logic in `bindings`: translation only. If a translation needs a decision, the decision belongs in `app-core`.
+- FFI records are plain: `String`, integers, `bool`, `Vec`, `Option`, enums. Strict types stay inside Rust.
+- `dispatch` returns `Err(BridgeError)` only for shell bugs (e.g. a malformed key), never for user mistakes – those are part of the `Screen`.
+- Mutex poisoning is recovered (`unwrap_or_else(PoisonError::into_inner)`); the model is always valid because `update` is total.

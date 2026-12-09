@@ -1,0 +1,5 @@
+error[E0599]: no variant, associated function, or constant named `Create` found for enum `GuestCmd` in the current scope
+ --> tests/ui/guest_cannot_create.rs:5:38
+  |
+5 |     let _ = Request::Guest(GuestCmd::Create);
+  |                                      ^^^^^^ variant, associated function, or constant not found in `GuestCmd`

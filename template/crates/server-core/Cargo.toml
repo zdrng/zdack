@@ -1,0 +1,19 @@
+[package]
+name = "server-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "The server's state machine: every business decision, nothing else."
+
+# Core crate: only other core crates as runtime dependencies. See zdack.toml.
+[dependencies]
+domain = { path = "../domain" }
+
+[dev-dependencies]
+testkit = { path = "../testkit" }
+trybuild = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+---
+name: feature
+description: Use in a zdack project to implement a feature whose specification is already written and red. Turns red checks green in the core, then wires shell and bridge, without touching the spec.
+argument-hint: "[feature]"
+---
+
+# zdack: from red to green
+
+Feature: $ARGUMENTS
+(If the line above still shows a placeholder, use what the user asked for in their message.)
+
+Precondition: `/zdack:spec` has run – properties approved, types in place, the model check red on a new F property. If not, run the spec step first.
+
+## Rules for this step
+
+- **`spec.rs` is read-only.** If the implementation seems to need a spec change, stop and ask the user, explaining which property and why.
+- Never weaken lints, tests, the teeth test or `verify.sh`. A failing check means the code is wrong until proven otherwise.
+- No business rule outside the core crates.
+
+## 1. Core
+
+- Implement the new arms in `decide`/`apply` (server) or `update`/`view` (app). Pure, total, panic-free; `checked_*` arithmetic; exhaustive `match`.
+- Use the existing patterns: witnesses for data-dependent permissions, `Untrusted` → parse, idempotency for mutations.
+- Loop: `cargo test --release -p <core>` until green. Read the counterexample: `testkit` prints the **shortest** input sequence and the violated property.
+
+## 2. Shell
+
+- **Server:** add the route/handler in `server-shell`: wrap input in `Untrusted`, parse, build the `Envelope` (idempotency key from the header), call `decide`/`apply`, map errors to status codes. No `if` about business rules.
+- **Bridge:** mirror new events/effects/screen fields in `bindings` (the exhaustive matches show where), then regenerate Kotlin (see `references/bridge.md`).
+- **Kotlin:** handle new sealed-class cases in `when` without `else`; render new `Screen` fields; execute new effects in `EffectRunner`. See `references/shell-kotlin.md`.
+
+## 3. Prove more, where it pays
+
+- Kani harness for properties over large ranges (counters, amounts, IDs).
+- `cargo mutants --package <core>`: a surviving mutant outside `spec.rs` means a missing property or boundary test – propose it to the user (spec change → approval).
+
+## 4. Done
+
+Run `/zdack:verify` (or `scripts/verify.sh`). Finish only when green.
+
+Final report:
+- what was implemented, by crate
+- for each new property: **guaranteed by types / exhaustively checked (bounded) / symbolically proven / tested**
+- what is unproven (shell code, Kotlin not compiled here, Kani not installed, …)

@@ -1,0 +1,17 @@
+{
+  "name": "zdack",
+  "displayName": "zdack",
+  "version": "0.2.0",
+  "description": "Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.",
+  "author": "zdrng",
+  "license": "MIT",
+  "repository": "https://github.com/zdrng/zdack",
+  "keywords": ["rust", "formal-verification", "correct-by-construction", "kani", "model-checking", "uniffi", "kotlin", "compose"],
+  "commands": {
+    "spec": "Specification first: approved I/P/F properties, types, red checks, teeth test",
+    "feature": "Turn the red checks green: core, then shell, then bridge",
+    "verify": "Run the Definition of Done and fix causes, never symptoms",
+    "new": "Create a new zdack project from the template",
+    "review": "Score an existing project and write a phased migration plan"
+  }
+}

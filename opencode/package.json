@@ -1,0 +1,7 @@
+{
+  "name": "zdack-opencode",
+  "private": true,
+  "type": "module",
+  "main": "zdack.js",
+  "description": "OpenCode adapter for zdack. Loaded from the zdack checkout; see README.md."
+}

@@ -1,0 +1,111 @@
+---
+name: zdack
+description: Use for any Rust work in a project with a zdack.toml, or when the user wants correct-by-construction code. Rust core (types, spec, model checking, Kani) with thin shells (HTTP, Kotlin/Compose, web).
+---
+
+# zdack – correct by construction
+
+zdack builds applications where a human reads **only the specification**. Whether the code satisfies it is decided by the compiler, the model checker and the provers – not by a code review.
+
+In this order:
+1. **Invalid states are unrepresentable** (types).
+2. **What cannot be represented needs no check.** What still needs checking is an executable property in `spec.rs`.
+3. **Every property is checked by a machine**, for *all* inputs where possible.
+
+Speed is secondary. More types, more code and longer builds beat a single possible invalid state.
+
+## The shape of every zdack project
+
+```
+zdack.toml               marks the project; lists the core crates (hooks activate only here)
+crates/
+  domain/                shared types: one definition of every rule        (core: no_std)
+  server-core/           server state machine: decide/apply + spec          (core: no_std)
+  app-core/              app state machine: update/view + spec               (core: no_std)
+  server-shell/          HTTP + storage around server-core. No decisions.
+  bindings/              UniFFI bridge: app-core → Kotlin/Swift. No decisions.
+  bindgen/               build-time tool that generates the Kotlin/Swift code
+  testkit/               model checker (dev-dependency only)
+apps/android/            Kotlin/Compose shell: renders the Screen, runs effects
+scripts/verify.sh        Definition of Done
+```
+
+- **The core is always Rust.** Core crates are `#![cfg_attr(not(test), no_std)]`, have no runtime dependencies except other core crates, and contain all business logic.
+- **Shells are free to choose** (axum, Compose, React, Leptos …) and stay dumb: parse input, call the core, render output, execute effects.
+- **Server core:** `decide(&State, &Envelope) -> Result<Vec<Event>, Error>` and `apply(State, &Event) -> State`.
+- **App core (Elm-style):** `update(Model, &Event) -> (Model, Vec<Effect>)` and `view(&Model) -> ViewModel`. Effects (HTTP calls) are **data**; the shell executes them and sends the result back as an event.
+- **The bridge** exposes exactly three things to a UI: events in, a plain `Screen` record out, effects to execute. Rules are never duplicated in Kotlin or TypeScript: the shell asks the core.
+
+The reference implementation is the template that ships with zdack: `template/` in the zdack installation, i.e. `../../template` relative to this skill's folder. When unsure how something is meant, read it there.
+
+## References (read when needed)
+
+- `references/patterns.md` – every pattern with code that compiles under the zdack lints. **Read before writing the first domain type.**
+- `references/bridge.md` – the core ↔ shell protocol and how to add an event, an effect or a screen field.
+- `references/shell-kotlin.md` – rules for the Kotlin/Compose shell.
+- `references/tooling.md` – verification ladder, tools, maturity, installation.
+
+## Hard rules
+
+**Always**
+- Domain values are newtypes with a private field, created only by parsing `Untrusted<T>` (or `nutype` for standard cases).
+- One ID type per entity (`UserId`, `TodoId`), never a bare integer in a signature.
+- Secrets are `Secret<T>`: no `Display`, redacted `Debug`, explicit `expose()`.
+- States are enums carrying data (`Remote<T>`, `OrderState`), never `bool` flags plus related `Option` fields.
+- Permissions are capability types (`Authenticated`); data-dependent permissions (ownership, funds) are witnesses bound to the state by a lifetime (`Owns<'s>`). Events are created from proofs, not from raw IDs.
+- Mutating commands carry an `IdempotencyKey`; a retry is a no-op.
+- Lists that must not be empty are `NonEmpty<T>`; quantities carry their unit (`Cents`, `Duration`).
+- `match` is exhaustive without `_` on enums. Errors are enums. Foreign and missing resources are indistinguishable (`NotFound`).
+- Arithmetic uses `checked_*`/`saturating_*`; conversions use `From`/`TryFrom`.
+- `BTreeMap`/`BTreeSet` in state (determinism, `Ord` for the model checker).
+
+**Never**
+- `unsafe`, `unwrap`, `expect`, `panic!`, `[]` indexing or `as` casts in production code (the lints enforce this).
+- `#[allow(..)]`. Exceptions only as `#[expect(lint, reason = "…")]`, narrow, with a real reason.
+- Relaxing lints, weakening `verify.sh`, deleting or commenting out tests, harnesses or teeth checks to get green.
+- Changing `spec.rs` without the user's explicit approval. The zdack hook will ask; state in plain words what changes and why.
+- Working around a compiler error by making a field `pub`, a constructor public, or cloning to escape a witness borrow. Such an error usually means the code attempts what the design forbids. Re-examine the design.
+- Business rules in a shell. If Kotlin or TypeScript needs to know whether something is valid, the core says so in the `Screen`.
+
+## The specification
+
+`spec.rs` (one per core crate) is the only file the user must read. Each property is a `#[must_use] pub fn … -> bool` with a one-sentence doc comment and an identifier:
+
+- **I…** invariants – hold in every reachable state
+- **P…** safety – nothing bad happens
+- **F…** progress – the intended thing actually happens
+
+`check_step(implementation, before, input) -> Result<(), &'static str>` judges one step and names the first violated property. Because it takes the implementation as a parameter, the spec can judge deliberately broken implementations.
+
+**Progress is mandatory.** A core that does nothing satisfies every safety property. Every command or event gets at least one P and one F property, and `spec_has_teeth` in `model_check.rs` must show that broken implementations (no-op, permissive, forgets idempotency …) are caught.
+
+## Workflow
+
+New behaviour always goes **spec first**:
+
+1. `/zdack:spec` – describe the feature, formulate I/P/F properties, get approval, add inputs as types with a no-op arm, extend the model-check world and the teeth test. Result: everything compiles, the new F properties are **red**.
+2. `/zdack:feature` – implement until green: core logic, then shell, then bridge.
+3. `/zdack:verify` – the Definition of Done; `--full` before merge.
+
+Other commands: `/zdack:new` (create a project), `/zdack:review` (assess an existing project and plan its migration).
+
+The steps are the skills `spec`, `feature`, `verify`, `new` and `review` that ship with zdack. How the user starts them depends on the agent: `/zdack:spec` in Claude Code, Gemini CLI and Mistral Vibe, `/zdack-spec` in OpenCode, the `spec` skill of the zdack plugin in Codex. When a step says "run `/zdack:verify`", use whatever starts that skill here, or follow its `SKILL.md` directly.
+
+## The zdack hooks (when zdack is installed as a plugin or extension)
+
+- **Session start:** injects the compact rules.
+- **Spec and rule protection:** edits to `spec.rs`, `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of a `Cargo.toml` require the user's approval. Claude Code asks the user directly. In Codex, Gemini CLI, OpenCode and Mistral Vibe the edit is refused with an explanation: describe the change in plain words, ask the user to reply `zdack approve`, end the turn, and apply exactly that change once they have. The approval lasts until the end of that turn.
+- **Quick check:** after every Rust edit, clippy runs on the touched crate; errors come back immediately.
+- **Stop gate:** finishing is refused while `scripts/verify.sh --quick` is red (at most 3 times, then the user is warned).
+
+A hook asking for approval is not an obstacle to route around. If a hook blocks, fix the cause or ask the user.
+
+## Honesty about limits
+
+Use these terms exactly, in every final report:
+- **guaranteed by types** – the compiler rejects the opposite, backed by a trybuild case
+- **exhaustively checked (bounded)** – the model checker visited every state of the small world
+- **symbolically proven** – a Kani harness ran successfully (say so only if it ran)
+- **tested** – property or unit tests
+
+Always unproven: shells, HTTP/DB/UI libraries, the bridge's FFI layer, the compiler, the OS, and anything in a skipped verify step (e.g. "Kani not installed").

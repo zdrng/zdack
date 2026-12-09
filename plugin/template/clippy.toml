@@ -1,0 +1,21 @@
+# Place in the workspace root.
+# In tests, unwrap/expect/panic/indexing are allowed: a panic IS the failure there.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+# No hash-based state in the domain (nondeterministic order).
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "use BTreeMap: deterministic order, Hash/Ord for state comparison" },
+  { path = "std::collections::HashSet", reason = "use BTreeSet: deterministic order" },
+]
+
+# Hidden inputs (time, randomness, environment) belong in the shell and are
+# passed into the core as parameters.
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "pass time into the core as a parameter (e.g. a `Now` newtype)" },
+  { path = "std::time::Instant::now", reason = "pass time into the core as a parameter" },
+  { path = "std::env::var", reason = "parse configuration once in the shell and pass it on typed" },
+  { path = "std::process::exit", reason = "return errors as values" },
+]

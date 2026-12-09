@@ -1,0 +1,99 @@
+# Tool Catalog (as of December 2026)
+
+Versions are reference points from the time of writing. Check `cargo search <crate>` before use.
+
+## The verification ladder
+
+Each level catches errors the previous one cannot. Levels 0–4 are standard for every backend, level 5 is for especially critical cores.
+
+| Level | What | Tool | Guarantee | Cost |
+|---|---|---|---|---|
+| 0 | Types | rustc + patterns from `patterns.md` | invalid states are unrepresentable | low, on every build |
+| 1 | Strictness | clippy lints, `no_std` core, `overflow-checks` | no panics, no silent overflows, no hidden inputs | low |
+| 2 | Tests | proptest, trybuild, boundary tests | properties for many inputs; type guarantees stay in place | medium |
+| 3 | Model checking | `testkit::explore` (`model_check.rs`) + teeth test | **all** states of a small world; the spec rejects broken implementations | medium |
+| 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
+| 4b | Test quality | cargo-mutants | the specification actually detects bugs | high (CI) |
+| 5 | Deductive | Verus, Aeneas→Lean, Creusot | unbounded proofs | high, critical cores only |
+
+## A. Types & construction
+
+| Crate | Purpose | Notes |
+|---|---|---|
+| **nutype** (0.8) | Newtypes with `sanitize`/`validate`, serde included | Default choice for domain values. Never enable the `new_unchecked` feature. |
+| **refined** (0.3) | Predicate in the type: `Refinement<u8, ClosedInterval<0,100>>` | When the bound should appear in the signature. `implication`/`arithmetic` require nightly, `optimized` uses `unsafe` → avoid both. |
+| **bon** (3.10) | Typestate builders: missing required field = compiler error | Instead of constructors with many parameters. |
+| **thiserror** (2) | Error enums | Errors are enums, never `String`/`anyhow` in the core. `anyhow` at most in `main`. |
+| `core::num::NonZero*` | Numbers ≠ 0 | Part of std. |
+
+## B. Compiler strictness
+
+- Template `Cargo.toml`: lint set (panics, arithmetic, wildcards, `#[allow]` forbidden)
+- Template `clippy.toml`: hidden inputs forbidden (`SystemTime::now`, `env::var`), `HashMap` forbidden
+- Core crates (listed in `zdack.toml`): `#![cfg_attr(not(test), no_std)]` + no runtime dependencies except other core crates → I/O is **technically impossible**
+- `[profile.release] overflow-checks = true`
+
+## C. Boundaries: generate types instead of writing them
+
+Everything coming from outside is translated **once**, at the boundary, into strict types.
+
+| Boundary | Tool | What it guarantees |
+|---|---|---|
+| SQL | **sqlx** (0.9) `query!`/`query_as!` | SQL is checked at compile time against the real schema (syntax, column types, nullability). For CI: `cargo sqlx prepare` produces `.sqlx/` (offline mode); commit it. |
+| JSON Schema → Rust | **typify** | Types via `build.rs`, `import_types!` or `cargo typify`. |
+| OpenAPI → client | **progenitor** | Typed client from OpenAPI 3.0. |
+| Rust → OpenAPI (server) | e.g. **utoipa** or **dropshot** | The spec is generated from the code, so the two cannot drift apart. |
+| Authorization | **cedar-policy** + **cedar-policy-symcc** | Policies separate from code; the symbolic compiler proves properties (e.g. "the policy never allows X") with counterexamples. Cedar itself is modeled and proven in Lean. |
+
+**Rule:** Generated code is never edited by hand. When the schema changes, regenerate, and the compiler shows every affected place.
+
+## D. Tests that check more than examples
+
+| Tool | Purpose |
+|---|---|
+| **proptest** (1.x) | Properties over random inputs with shrinking (minimal counterexample). |
+| **trybuild** (1.x) | Negative proofs: forbidden code does not compile, with an exactly compared error message. |
+| **cargo-mutants** (27.x) | Deliberately injects bugs and checks whether tests/specification catch them. Exposes missing progress properties. `.cargo/mutants.toml`: exclude `spec.rs` and `proofs.rs`. |
+| **bolero** (optional) | One harness for fuzzing, property tests and Kani at once. |
+| **cargo-fuzz** (optional) | Coverage-guided fuzzing of parsers (`FromUntrusted` impls). |
+| **loom** (shell) | Exhaustively permutes thread interleavings for code with locks/atomics. |
+| **shuttle** (shell) | Randomized concurrency testing with reproducible schedules; scales further than loom. |
+
+## E. Formal verification
+
+| Tool | Approach | Maturity | When |
+|---|---|---|---|
+| **Kani** (0.68) | Bit-precise model checker (CBMC) on plain Rust; `kani::any()` = all values | Production use (AWS, Firecracker, Rust std verification). Function contracts still unstable (`-Z function-contracts`). | **Default.** Harnesses in `proofs.rs` behind `#[cfg(kani)]`. Needs its own nightly toolchain (`cargo kani setup`). |
+| **Verus** | Deductive, SMT-based; specs and proofs in Rust syntax (`verus!`, `requires`/`ensures`) | Active (Microsoft Research and others), proven on systems software; a lot of research on AI-generated Verus proofs. Supports a subset of Rust. | Critical cores (money, authorization decisions) when unbounded proofs are needed. |
+| **Aeneas / hax → Lean** | Translates safe Rust into pure Lean 4; proofs in Lean | Production use in cryptography (Microsoft SymCrypt). hax 0.4 has a Lean backend via Charon/Aeneas. | When proofs should stay separate from the code (code remains plain Rust). |
+| **Creusot** | Deductive via Why3 | Active, monthly releases (0.9, Jan 2026), still experimental. | Alternative to Verus for safe Rust. |
+| **Flux** | Refinement types (`i32{v: v > 0}`) as attributes | Research stage, needs a pinned nightly. | Watch. Conceptually ideal for this approach. |
+| Rust-native contracts | `#[requires]`/`#[ensures]` in the compiler | Nightly only, experimental (tracking issue #128044). | Watch. |
+| ~~Prusti~~ | – | No longer maintained. | Do not use. |
+
+## F. Bridge and shells
+
+| Tool | Purpose |
+|---|---|
+| **UniFFI** (0.33) | Generates Kotlin/Swift bindings from Rust types. Used by Mozilla in Firefox for Android/iOS. MPL-2.0. |
+| **cargo-ndk** | Builds the bridge for Android ABIs into `jniLibs`. |
+| **Gobley** / Ubique `uniffi-kotlin-multiplatform-bindings` | UniFFI for Kotlin Multiplatform (Android + iOS from Kotlin). |
+| **wasm-bindgen** + **tsify** | Web shell: `app-core` as WebAssembly with TypeScript types (zdack v2 profile). |
+| **detekt**, **Konsist** | Kotlin lints and architecture tests (as unit tests). |
+| **typescript-eslint** (`strict-type-checked`), branded types (Zod 4, Valibot, Effect, ArkType) | TypeScript shells (v2 profile). |
+
+## G. Supply chain
+
+| Tool | Purpose |
+|---|---|
+| **cargo-deny** (0.22) | Security advisories (RustSec), licenses, banned crates, wildcard versions, unknown sources. While building zdack it found a real advisory in `serde_json 1.0.154` and an unmaintained transitive dependency of UniFFI's code generator (documented as a scoped `ignore` in the template's `deny.toml`). |
+| cargo-vet (optional) | Track human audits of dependencies. |
+| cargo-semver-checks (optional) | Only for published libraries. |
+
+## Installation (one-time)
+
+```bash
+cargo install --locked cargo-deny cargo-mutants
+cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC
+cargo install --locked sqlx-cli --no-default-features --features postgres   # if using sqlx
+```

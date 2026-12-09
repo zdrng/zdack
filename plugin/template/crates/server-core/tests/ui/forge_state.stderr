@@ -1,0 +1,5 @@
+error[E0616]: field `next_id` of struct `State` is private
+ --> tests/ui/forge_state.rs:4:7
+  |
+4 |     s.next_id = 0;
+  |       ^^^^^^^ private field

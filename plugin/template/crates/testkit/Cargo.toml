@@ -1,0 +1,13 @@
+[package]
+name = "testkit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "zdack test kit: a breadth-first model checker with shortest counterexamples. Dev-dependency only."
+
+[dependencies]
+
+[lints]
+workspace = true

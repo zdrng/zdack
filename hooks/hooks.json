@@ -1,0 +1,66 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "name": "zdack-rules",
+            "type": "command",
+            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini session-start",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "zdack-approve",
+            "type": "command",
+            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini prompt",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": "write_file|replace|run_shell_command",
+        "hooks": [
+          {
+            "name": "zdack-guard",
+            "type": "command",
+            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini pre-tool",
+            "timeout": 15000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "write_file|replace",
+        "hooks": [
+          {
+            "name": "zdack-quick-check",
+            "type": "command",
+            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini post-tool",
+            "timeout": 300000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "zdack-verify-gate",
+            "type": "command",
+            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini stop",
+            "timeout": 900000
+          }
+        ]
+      }
+    ]
+  }
+}

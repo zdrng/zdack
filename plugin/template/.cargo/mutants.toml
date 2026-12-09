@@ -1,0 +1,3 @@
+# The specification and the checkers are not mutated:
+# no test can detect a weakened specification – that is why a human reviews it.
+exclude_globs = ["**/spec.rs", "**/proofs.rs", "**/model_check.rs", "**/props.rs", "crates/testkit/**", "crates/bindings/**", "crates/bindgen/**", "crates/server-shell/**"]

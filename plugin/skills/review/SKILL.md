@@ -1,0 +1,62 @@
+---
+name: review
+description: Assess an existing project against the zdack principles and write a phased migration plan in which every phase ends green.
+disable-model-invocation: true
+argument-hint: "[path or area to focus on]"
+---
+
+# zdack: review and migration plan
+
+Focus: $ARGUMENTS
+(If the line above still shows a placeholder, use what the user asked for in their message.)
+
+Read-only until the user accepts the plan. Do not change code in this step.
+
+## 1. Inventory
+
+- Languages and layout. zdack requires a **Rust core**; for a non-Rust backend the plan starts by extracting one area into a new Rust core behind the existing API.
+- Where business decisions live today (handlers, services, UI code, SQL), and where I/O is mixed into them.
+- Existing tests: unit, property-based, integration; CI.
+
+## 2. Measure (Rust projects)
+
+Run clippy with the zdack lint set **without editing any file**, and count findings per lint:
+
+```bash
+cargo clippy --workspace --all-targets --message-format=short -- \
+  -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::indexing_slicing \
+  -W clippy::arithmetic_side_effects -W clippy::as_conversions -W clippy::wildcard_enum_match_arm \
+  -W clippy::allow_attributes -W clippy::iter_over_hash_type -W clippy::pedantic 2>&1 \
+  | grep -oE 'clippy::[a-z_]+' | sort | uniq -c | sort -rn
+```
+
+Then look for, with file:line examples:
+- primitive obsession: `String`/`u32`/`i64` for emails, money, IDs, titles in signatures
+- `bool` flags and clusters of `Option` fields that encode a state
+- authorization as `if user.is_admin` checks instead of capability values; ownership checks far from the action
+- raw request data reaching business logic; secrets in `Debug`/logs
+- money or quantities as floats; unchecked arithmetic
+- missing idempotency on mutating endpoints
+- hash-map iteration in state, hidden time/randomness/env reads in logic
+- `unsafe`
+
+## 3. Score
+
+Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · idempotency · spec + model checking · lints/CI · supply chain.
+
+## 4. Plan
+
+Phases, ordered by risk reduction per effort. **Every phase ends with a green build and can be the last one.** For each phase: goal, concrete steps (with files), done-criterion, rough size (S/M/L).
+
+Default skeleton, adapt to the findings:
+0. **Safety net** – `zdack.toml`, `scripts/verify.sh`, `cargo-deny`, CI running it.
+1. **Lints** – adopt the zdack lint set as warnings, fix by category (most dangerous first: panics, arithmetic, casts), then switch to deny. No mass `#[expect]`.
+2. **Vocabulary** – a `domain` crate with `Untrusted`, `Secret`, typed IDs, units, the first newtypes; push parsing to the boundary.
+3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F, model check, teeth test.
+4. **Thin the shell** – route that area's handlers through the core; delete the old logic.
+5. **Next areas** – repeat 3–4 by risk.
+6. **Proof depth** – Kani harnesses and `cargo mutants` in CI; app core and bridge if there is a UI.
+
+## 5. Deliver
+
+Write the review to `ZDACK_REVIEW.md` in the project root (findings with file:line, scores, plan), then summarize the top three risks and phase 0–1 in the reply. Ask whether to start phase 0.

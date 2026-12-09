@@ -1,0 +1,5 @@
+error[E0616]: field `0` of struct `Untrusted` is private
+ --> tests/ui/peek_untrusted.rs:4:29
+  |
+4 |     let _peek: String = raw.0;
+  |                             ^ private field

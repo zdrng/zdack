@@ -1,0 +1,11 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/forge_title.rs:3:18
+  |
+3 |     let _title = domain::Title(String::new());
+  |                  ^^^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/title.rs
+  |
+  | pub struct Title(String);
+  |                  ^^^^^^ private field

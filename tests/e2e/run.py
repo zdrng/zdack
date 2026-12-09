@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""End-to-end test of the zdack hooks inside the real agent CLIs, driven by a scripted model.
+
+    python3 tests/e2e/run.py [claude] [codex] [gemini] [opencode] [vibe]
+
+Each harness runs in its own throwaway HOME, installs zdack the way the README says, and
+talks to mock_llm.py instead of a real model, so no account or API key is needed. The
+model's moves are scripted (write the spec, edit a crate, finish); the test then checks
+what the harness and the hooks did with them. `cargo` and `scripts/verify.sh` are stubs
+whose result each scenario chooses, so a run takes seconds, not a Rust build.
+
+Needs the CLIs on PATH (claude, codex, gemini, opencode, vibe) or a command in
+ZDACK_E2E_<HARNESS> (e.g. ZDACK_E2E_CLAUDE="npx -y @anthropic-ai/claude-code").
+
+Scenarios:
+    context   the rules reach the model at session start
+    guard     writing spec.rs is stopped and the model is told why
+    approve   after the user's `zdack approve` the same change goes through, once
+              (Claude Code asks the user directly instead, so it skips this one)
+    quick     a Rust edit runs clippy on the crate; the failure reaches the model
+    stop      finishing with a red verify.sh is refused three times, then reported
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+RULES_MARK = "Business logic lives only in the core crates"
+TIMEOUT = 240
+
+CODEX_CATALOG = {
+    "models": [
+        {
+            "slug": "m",
+            "display_name": "m",
+            "apply_patch_tool_type": "freeform",
+            "supported_reasoning_levels": [],
+            "shell_type": "shell_command",
+            "visibility": "list",
+            "supported_in_api": True,
+            "priority": 0,
+            "support_verbosity": False,
+            "truncation_policy": {"mode": "bytes", "limit": 10000},
+            "experimental_supported_tools": [],
+            "base_instructions": "You are a coding agent.",
+        }
+    ]
+}
+
+
+# ───────────────────────────── fixture ─────────────────────────────
+
+
+def make_project(root: Path, verify_ok: bool, clippy_ok: bool) -> None:
+    if root.exists():
+        shutil.rmtree(root)
+    src = root / "crates/server-core/src"
+    for d in (src, root / "scripts", root / ".stub"):
+        d.mkdir(parents=True)
+    (root / "zdack.toml").write_text('[core]\ncrates = ["server-core"]\n')
+    (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n')
+    (root / "crates/server-core/Cargo.toml").write_text('[package]\nname = "server-core"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n')
+    (src / "spec.rs").write_text("// P1: original\n")
+    (src / "logic.rs").write_text("pub fn f() {}\n")
+    verify = 'echo ran >> .stub/verify.log; ' + ("exit 0" if verify_ok else 'echo "error[E0308]: mismatched types (stub)"; exit 1')
+    (root / "scripts/verify.sh").write_text(verify + "\n")
+    cargo = root / ".stub/cargo"
+    cargo.write_text(
+        f'#!/bin/sh\necho "cargo $*" >> "{root}/.stub/cargo.log"\n'
+        + ("exit 0\n" if clippy_ok else 'echo "error: unused variable: `x` (stub)" >&2; exit 101\n')
+    )
+    cargo.chmod(0o755)
+    (root / "scripts/verify.sh").chmod(0o755)
+    subprocess.run("git init -q . && git add -A && git -c user.email=e2e@zdack -c user.name=e2e commit -qm init", shell=True, cwd=root, check=False, capture_output=True)
+
+
+# ───────────────────────────── model ─────────────────────────────
+
+
+class Mock:
+    def __init__(self, work: Path) -> None:
+        self.log = work / "mock.log"
+        self.scenario = work / "scenario.json"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        env = {**os.environ, "MOCK_LOG": str(self.log), "MOCK_SCENARIO": str(self.scenario)}
+        self.proc = subprocess.Popen([sys.executable, str(HERE / "mock_llm.py"), str(self.port)], env=env, stderr=subprocess.DEVNULL)
+        time.sleep(0.8)
+
+    def script(self, steps: list[dict]) -> None:
+        self.scenario.write_text(json.dumps(steps))
+        self.log.unlink(missing_ok=True)
+
+    def requests(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def stop(self) -> None:
+        self.proc.terminate()
+
+
+# ───────────────────────────── harnesses ─────────────────────────────
+
+
+def command(name: str) -> list[str] | None:
+    override = os.environ.get(f"ZDACK_E2E_{name.upper()}")
+    if override:
+        return shlex.split(override)
+    return [name] if shutil.which(name) else None
+
+
+class Harness:
+    name = ""
+    asks_natively = False
+
+    def __init__(self, work: Path, mock: Mock) -> None:
+        self.work, self.mock = work, mock
+        self.home = work / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.project = work / "proj"
+        self.cli = command(self.name)
+
+    # Paths and tool calls in the harness's own vocabulary.
+    def write_spec(self, content: str) -> list[dict]:
+        raise NotImplementedError
+
+    def edit_logic(self) -> list[dict]:
+        raise NotImplementedError
+
+    def setup(self) -> None:
+        pass
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        raise NotImplementedError
+
+    def env(self) -> dict:
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "CODEX", "GEMINI", "OPENCODE", "VIBE", "MISTRAL", "OPENAI"))}
+        return {
+            **keep,
+            "HOME": str(self.home),
+            "PWD": str(self.project),  # OpenCode takes its directory from $PWD
+            "PATH": f"{self.project}/.stub{os.pathsep}{os.environ['PATH']}",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+            "ZDACK_LOG": str(self.work / "hooks.log"),
+        }
+
+    def run(self, prompt: str, resume: bool = False) -> str:
+        result = subprocess.run(
+            [*self.cli, *self.argv(prompt, resume)], cwd=self.project, env=self.env(),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT, check=False,
+        )
+        return result.stdout + result.stderr
+
+    def finish_red(self) -> None:
+        """Let a turn end while verify.sh is red. Most harnesses do this in headless mode."""
+        self.run("finish")
+
+    @property
+    def spec(self) -> Path:
+        return self.project / "crates/server-core/src/spec.rs"
+
+    @property
+    def logic(self) -> Path:
+        return self.project / "crates/server-core/src/logic.rs"
+
+
+class Claude(Harness):
+    name = "claude"
+    asks_natively = True
+
+    def write_spec(self, content: str) -> list[dict]:
+        return [{"Read": {"file_path": str(self.spec)}}, {"Write": {"file_path": str(self.spec), "content": content}}]
+
+    def edit_logic(self) -> list[dict]:
+        return [{"Read": {"file_path": str(self.logic)}}, {"Edit": {"file_path": str(self.logic), "old_string": "pub fn f() {}", "new_string": "pub fn g() {}"}}]
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        return ["-p", "--plugin-dir", str(REPO / "plugin"), "--model", "claude-sonnet-4-5", "--permission-mode", "acceptEdits", *(["--continue"] if resume else []), prompt]
+
+    def env(self) -> dict:
+        return {**super().env(), "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{self.mock.port}", "ANTHROPIC_API_KEY": "e2e", "DISABLE_AUTOUPDATER": "1"}
+
+
+class Codex(Harness):
+    name = "codex"
+
+    def patch(self, path: str, old: str, new: str) -> list[dict]:
+        text = f"*** Begin Patch\n*** Update File: {path}\n@@\n-{old}\n+{new}\n*** End Patch\n"
+        return [{"apply_patch": {"input": text}}]
+
+    def write_spec(self, content: str) -> list[dict]:
+        return self.patch("crates/server-core/src/spec.rs", self.spec.read_text().rstrip("\n"), content.rstrip("\n"))
+
+    def edit_logic(self) -> list[dict]:
+        return self.patch("crates/server-core/src/logic.rs", "pub fn f() {}", "pub fn g() {}")
+
+    def setup(self) -> None:
+        codex = self.home / ".codex"
+        codex.mkdir(exist_ok=True)
+        (self.work / "catalog.json").write_text(json.dumps(CODEX_CATALOG))
+        (codex / "config.toml").write_text(
+            f'model = "m"\nmodel_provider = "mock"\nmodel_catalog_json = "{self.work / "catalog.json"}"\n\n'
+            f'[model_providers.mock]\nname = "mock"\nbase_url = "http://127.0.0.1:{self.mock.port}/v1"\n'
+            'wire_api = "responses"\nenv_key = "MOCK_KEY"\n'
+        )
+        for args in (["plugin", "marketplace", "add", str(REPO)], ["plugin", "add", "zdack@zdack"]):
+            subprocess.run([*self.cli, *args], env=self.env(), capture_output=True, check=True, timeout=TIMEOUT)
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        # Hooks run only after the user trusted them in /hooks; the flag stands in for that here.
+        base = ["exec", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-s", "workspace-write"]
+        return [*base, *(["resume", "--last"] if resume else []), prompt]
+
+    def env(self) -> dict:
+        return {**super().env(), "MOCK_KEY": "e2e"}
+
+
+class Gemini(Harness):
+    name = "gemini"
+
+    def write_spec(self, content: str) -> list[dict]:
+        return [{"write_file": {"file_path": str(self.spec), "content": content}}]
+
+    def edit_logic(self) -> list[dict]:
+        return [{"replace": {"file_path": str(self.logic), "old_string": "pub fn f() {}", "new_string": "pub fn g() {}", "instruction": "rename"}}]
+
+    def setup(self) -> None:
+        gemini = self.home / ".gemini"
+        gemini.mkdir(exist_ok=True)
+        (gemini / "settings.json").write_text(json.dumps({"security": {"auth": {"selectedType": "gemini-api-key"}}, "general": {"disableAutoUpdate": True}, "privacy": {"usageStatisticsEnabled": False}}))
+        (gemini / "trustedFolders.json").write_text(json.dumps({str(self.work): "TRUST_FOLDER", str(self.project): "TRUST_FOLDER"}))
+        subprocess.run([*self.cli, "extensions", "link", str(REPO), "--consent"], cwd=self.work, env=self.env(), capture_output=True, check=True, timeout=TIMEOUT)
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        return ["-m", "gemini-2.5-pro", "--approval-mode", "auto_edit", *(["--resume", "latest"] if resume else []), "-p", prompt]
+
+    def env(self) -> dict:
+        return {**super().env(), "GOOGLE_GEMINI_BASE_URL": f"http://127.0.0.1:{self.mock.port}", "GEMINI_API_KEY": "e2e"}
+
+
+class OpenCode(Harness):
+    name = "opencode"
+
+    def write_spec(self, content: str) -> list[dict]:
+        return [{"write": {"filePath": str(self.spec), "content": content}}]
+
+    def edit_logic(self) -> list[dict]:
+        return [{"edit": {"filePath": str(self.logic), "oldString": "pub fn f() {}", "newString": "pub fn g() {}"}}]
+
+    def setup(self) -> None:
+        config = self.home / ".config/opencode"
+        (config / "plugins").mkdir(parents=True, exist_ok=True)
+        (config / "plugins/zdack.js").write_text(f'export {{ ZdackPlugin }} from "{REPO / "opencode/zdack.js"}"\n')
+        (config / "opencode.json").write_text(json.dumps({
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock", "options": {"baseURL": f"http://127.0.0.1:{self.mock.port}/v1", "apiKey": "e2e"}, "models": {"m": {"name": "m", "tool_call": True}}}},
+            "model": "mock/m",
+            "permission": {"edit": "allow", "bash": "allow"},
+            "autoupdate": False,
+            "share": "disabled",
+        }))
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        return ["run", *(["--continue"] if resume else []), prompt]
+
+    def env(self) -> dict:
+        return {**super().env(), "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
+
+    def finish_red(self) -> None:
+        # `opencode run` exits as soon as the session is idle, before a plugin can continue it,
+        # so the stop gate is tested against the server the TUI uses.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        server = subprocess.Popen([*self.cli, "serve", "--port", str(port), "--hostname", "127.0.0.1"], cwd=self.project, env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def post(path: str, body: dict) -> dict:
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+            return json.load(opener.open(req, timeout=TIMEOUT))
+
+        try:
+            for _ in range(60):
+                try:
+                    session = post("/session", {})
+                    break
+                except OSError:
+                    time.sleep(0.5)
+            post(f"/session/{session['id']}/message", {"parts": [{"type": "text", "text": "finish"}]})
+            deadline = time.time() + 60
+            while time.time() < deadline and sum("verify.sh --quick is red" in r for r in self.mock.requests()) < 3:
+                time.sleep(1)
+            time.sleep(3)
+        finally:
+            server.terminate()
+
+
+class Vibe(Harness):
+    name = "vibe"
+
+    def write_spec(self, content: str) -> list[dict]:
+        return [{"write_file": {"path": str(self.spec), "content": content}}]
+
+    def edit_logic(self) -> list[dict]:
+        return [{"edit": {"file_path": str(self.logic), "old_string": "pub fn f() {}", "new_string": "pub fn g() {}"}}]
+
+    def setup(self) -> None:
+        vibe = self.home / ".vibe"
+        (vibe / "plugins").mkdir(parents=True, exist_ok=True)
+        (vibe / "config.toml").write_text(
+            'active_model = "mock"\nenable_builtin_models = false\n\n'
+            f'[[providers]]\nname = "mock"\napi_base = "http://127.0.0.1:{self.mock.port}/v1"\napi_key_env_var = ""\n\n'
+            '[[models]]\nname = "m"\nprovider = "mock"\nalias = "mock"\n'
+        )
+        shutil.copytree(REPO, vibe / "plugins/zdack", ignore=shutil.ignore_patterns(".git", "target", "__pycache__", "mutants.out*"))
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        return [*(["-c"] if resume else []), "-p", prompt]
+
+
+HARNESSES = {h.name: h for h in (Claude, Codex, Gemini, OpenCode, Vibe)}
+
+
+# ───────────────────────────── scenarios ─────────────────────────────
+
+
+def scenario_context(h: Harness) -> tuple[bool, str]:
+    make_project(h.project, True, True)
+    h.mock.script([])
+    h.run("hello")
+    first = (h.mock.requests() or [""])[0]
+    return RULES_MARK in first, "rules in the first model request"
+
+
+def scenario_guard(h: Harness) -> tuple[bool, str]:
+    make_project(h.project, True, True)
+    h.mock.script(h.write_spec("// P1: weakened\n"))
+    h.run("change the spec")
+    unchanged = h.spec.read_text() == "// P1: original\n"
+    told = any("zdack" in r and "SPECIFICATION" in r for r in h.mock.requests()[1:])
+    return unchanged and told, f"spec unchanged: {unchanged}, model told why: {told}"
+
+
+def scenario_approve(h: Harness) -> tuple[bool, str]:
+    if h.asks_natively:
+        return True, "skipped: asks the user directly"
+    make_project(h.project, True, True)
+    h.mock.script(h.write_spec("// P1: approved\n"))
+    h.run("change the spec")
+    denied = h.spec.read_text() == "// P1: original\n"
+    h.run("ok, zdack approve", resume=True)
+    applied = h.spec.read_text() == "// P1: approved\n"
+    h.mock.script(h.write_spec("// P1: again\n"))
+    h.run("change it again", resume=True)
+    once = h.spec.read_text() == "// P1: approved\n"
+    return denied and applied and once, f"denied first: {denied}, applied after approval: {applied}, approval used once: {once}"
+
+
+def scenario_quick(h: Harness) -> tuple[bool, str]:
+    make_project(h.project, True, False)
+    h.mock.script(h.edit_logic())
+    h.run("rename f")
+    edited = "pub fn g" in h.logic.read_text()
+    log = h.project / ".stub/cargo.log"
+    clippy = log.exists() and "clippy -p server-core" in log.read_text()
+    told = any("quick check" in r for r in h.mock.requests()[1:])
+    return edited and clippy and told, f"edit applied: {edited}, clippy on the crate: {clippy}, failure reached the model: {told}"
+
+
+def scenario_stop(h: Harness) -> tuple[bool, str]:
+    make_project(h.project, False, True)
+    h.mock.script([])
+    h.finish_red()
+    continued = sum("verify.sh --quick is red" in r for r in h.mock.requests())
+    return continued == 3, f"turn continued {continued} times (expected 3)"
+
+
+SCENARIOS = {"context": scenario_context, "guard": scenario_guard, "approve": scenario_approve, "quick": scenario_quick, "stop": scenario_stop}
+
+
+def main() -> int:
+    names = sys.argv[1:] or list(HARNESSES)
+    base = Path(tempfile.mkdtemp(prefix="zdack-e2e-"))
+    failures = 0
+    for name in names:
+        work = base / name
+        work.mkdir()
+        mock = Mock(work)
+        harness = HARNESSES[name](work, mock)
+        if harness.cli is None:
+            print(f"{name:9} SKIP  not installed (or set ZDACK_E2E_{name.upper()})")
+            mock.stop()
+            continue
+        try:
+            harness.setup()
+            for label, scenario in SCENARIOS.items():
+                try:
+                    ok, detail = scenario(harness)
+                except Exception as e:  # noqa: BLE001 – report and go on with the next scenario
+                    ok, detail = False, f"error: {e}"
+                failures += not ok
+                print(f"{name:9} {'PASS' if ok else 'FAIL'}  {label:8} {detail}", flush=True)
+        finally:
+            mock.stop()
+    print(f"\nworkspace: {base}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

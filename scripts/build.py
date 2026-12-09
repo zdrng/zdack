@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Generate every harness adapter from the single source of truth.
+
+    python3 scripts/build.py           write the generated files
+    python3 scripts/build.py --check   fail if a generated file is missing or stale
+
+Source of truth (edit these):
+    zdack.json            name, version, description, commands
+    rules.md              the compact rule set (session context, template AGENTS.md)
+    hooks/zdack_hooks.py  the hook engine for every harness
+    skills/               the skills
+    template/             the reference project
+    opencode/zdack.js     the OpenCode plugin (hand-written, reads the files above at runtime)
+
+Generated (never edit by hand; committed so every harness installs straight from git):
+    The repository root is a Gemini CLI extension and a Mistral Vibe plugin:
+    gemini-extension.json             Gemini CLI extension
+    hooks/hooks.json                  Gemini CLI hooks (fixed location)
+    commands/zdack/*.toml             Gemini CLI commands (/zdack:spec …)
+    plugin.json                       Agent Plugins 1.0 manifest (Mistral Vibe)
+    ai.mistral.vibe/hooks.toml        Mistral Vibe hooks
+
+    plugin/ is a self-contained Claude Code and Codex plugin (both refuse the root: Claude Code
+    would read the Gemini hooks/hooks.json, Codex ignores hooks next to a root plugin.json):
+    plugin/.claude-plugin/plugin.json, plugin/hooks/hooks.json             Claude Code
+    plugin/.codex-plugin/plugin.json, plugin/hooks/codex-hooks.json        Codex
+    plugin/{hooks/zdack_hooks.py, rules.md, skills/, template/}           copies
+    .claude-plugin/marketplace.json   Claude Code marketplace -> ./plugin
+    .agents/plugins/marketplace.json  Codex marketplace -> ./plugin
+
+    template/AGENTS.md, CLAUDE.md, GEMINI.md
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+META = json.loads((ROOT / "zdack.json").read_text(encoding="utf-8"))
+NAME = META["name"]
+SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_modules", "__pycache__", ".git"}
+GENERATED_DIRS = ["plugin", "commands"]
+
+ENGINE = "hooks/zdack_hooks.py"
+EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
+# Seconds a hook may run: clippy after an edit, verify.sh at the end of a turn.
+TIMEOUT = {"session-start": 10, "prompt": 10, "pre-tool": 15, "post-tool": 300, "stop": 900}
+
+
+def dump(obj: object) -> str:
+    return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+
+def author() -> dict:
+    return {"name": META["author"]}
+
+
+# ───────────────────────────── Claude Code ─────────────────────────────
+
+
+def claude_hooks() -> dict:
+    def entry(event: str, matcher: str | None = None) -> list[dict]:
+        hook = {
+            "type": "command",
+            "command": f'python3 "${{CLAUDE_PLUGIN_ROOT}}/{ENGINE}" claude {event}',
+            "timeout": TIMEOUT[event],
+        }
+        return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
+
+    return {
+        "description": "zdack: rules at session start, spec and rule protection, clippy after Rust edits, verify gate before finishing",
+        "hooks": {
+            "SessionStart": entry("session-start", "startup|resume|clear|compact"),
+            "PreToolUse": entry("pre-tool", "Edit|Write|MultiEdit|Bash"),
+            "PostToolUse": entry("post-tool", "Edit|Write|MultiEdit"),
+            "Stop": entry("stop"),
+        },
+    }
+
+
+def claude_plugin() -> dict:
+    return {
+        "name": NAME,
+        "version": META["version"],
+        "description": META["description"],
+        "author": author(),
+        "repository": META["repository"],
+        "license": META["license"],
+        "keywords": META["keywords"],
+    }
+
+
+def claude_marketplace() -> dict:
+    return {
+        "name": NAME,
+        "owner": author(),
+        "metadata": {"description": META["description"], "version": META["version"]},
+        "plugins": [
+            {
+                "name": NAME,
+                "source": "./plugin",
+                "description": META["description"],
+                "version": META["version"],
+                "category": "development",
+                "keywords": META["keywords"],
+            }
+        ],
+    }
+
+
+# ───────────────────────────── Codex + Mistral Vibe ─────────────────────────────
+
+
+def codex_hooks() -> dict:
+    def entry(event: str) -> list[dict]:
+        return [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f'python3 "$PLUGIN_ROOT/{ENGINE}" codex {event}',
+                        "timeout": TIMEOUT[event],
+                    }
+                ]
+            }
+        ]
+
+    return {
+        "hooks": {
+            "SessionStart": entry("session-start"),
+            "UserPromptSubmit": entry("prompt"),
+            "PreToolUse": entry("pre-tool"),
+            "PostToolUse": entry("post-tool"),
+            "Stop": entry("stop"),
+        }
+    }
+
+
+def vibe_plugin() -> dict:
+    """Agent Plugins 1.0 manifest at the repository root, read by Mistral Vibe."""
+    return {
+        "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        "name": NAME,
+        "version": META["version"],
+        "description": META["description"],
+        "author": author(),
+        "repository": META["repository"],
+        "license": META["license"],
+        "keywords": META["keywords"],
+        "extensions": {"ai.mistral.vibe": {"schemaVersion": 1, "displayName": META["displayName"]}},
+    }
+
+
+def codex_plugin() -> dict:
+    return {
+        "name": NAME,
+        "version": META["version"],
+        "description": META["description"],
+        "author": author(),
+        "repository": META["repository"],
+        "license": META["license"],
+        "keywords": META["keywords"],
+        "hooks": "./hooks/codex-hooks.json",
+        "interface": {
+            "displayName": META["displayName"],
+            "shortDescription": "Correct-by-construction Rust: types, spec, model checking, Kani",
+            "developerName": META["author"],
+            "category": "Coding",
+        },
+    }
+
+
+def codex_marketplace() -> dict:
+    return {
+        "name": NAME,
+        "interface": {"displayName": META["displayName"]},
+        "plugins": [
+            {
+                "name": NAME,
+                "source": {"source": "local", "path": "./plugin"},
+                "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                "category": "Coding",
+            }
+        ],
+    }
+
+
+def vibe_hooks() -> str:
+    hooks = [
+        ("rules", "session_start", None, "session-start", "Inject the zdack rules in zdack projects"),
+        ("approve", "pre_agent", "main", "prompt", "Record the user's `zdack approve` for a pending spec or rule change"),
+        ("guard", "pre_tool", "re:edit|write_file|search_replace|bash|process_start", "pre-tool", "Guard spec.rs and the rule files"),
+        ("quick-check", "post_tool", "re:edit|write_file|search_replace", "post-tool", "Run clippy on the crate after a Rust edit"),
+        ("verify-gate", "post_agent", "main", "stop", "Refuse to finish while scripts/verify.sh --quick is red"),
+    ]
+    lines = ["# Generated by scripts/build.py. Do not edit.", ""]
+    for name, kind, match, event, description in hooks:
+        lines += [
+            "[[hooks]]",
+            f'name = "{name}"',
+            f'type = "{kind}"',
+            *([f'match = "{match}"'] if match else []),
+            f"command = 'python3 \"$PLUGIN_ROOT/{ENGINE}\" vibe {event}'",
+            f"timeout = {float(TIMEOUT[event])}",
+            f'description = "{description}"',
+            "",
+        ]
+    return "\n".join(lines)
+
+
+# ───────────────────────────── Gemini CLI ─────────────────────────────
+
+
+def gemini_extension() -> dict:
+    return {"name": NAME, "version": META["version"], "description": META["description"]}
+
+
+def gemini_hooks() -> dict:
+    def entry(event: str, name: str, matcher: str | None = None) -> list[dict]:
+        hook = {
+            "name": f"zdack-{name}",
+            "type": "command",
+            "command": f'python3 "${{extensionPath}}${{/}}hooks${{/}}zdack_hooks.py" gemini {event}',
+            "timeout": TIMEOUT[event] * 1000,
+        }
+        return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
+
+    return {
+        "hooks": {
+            "SessionStart": entry("session-start", "rules"),
+            "BeforeAgent": entry("prompt", "approve"),
+            "BeforeTool": entry("pre-tool", "guard", "write_file|replace|run_shell_command"),
+            "AfterTool": entry("post-tool", "quick-check", "write_file|replace"),
+            "AfterAgent": entry("stop", "verify-gate"),
+        }
+    }
+
+
+def gemini_command(skill: str, description: str) -> str:
+    prompt = (
+        f"Activate the `{skill}` skill of the zdack extension and follow it exactly.\n\n"
+        "User input: {{args}}"
+    )
+    return f"# Generated by scripts/build.py. Do not edit.\ndescription = {json.dumps(description)}\nprompt = '''\n{prompt}\n'''\n"
+
+
+# ───────────────────────────── template ─────────────────────────────
+
+
+def agents_md() -> str:
+    rules = (ROOT / "rules.md").read_text(encoding="utf-8").strip()
+    return (
+        "<!-- Generated from zdack's rules.md. -->\n# Agent rules\n\n" + rules + "\n\n"
+        "Without the zdack plugin, read the zdack skill before Rust work and run `scripts/verify.sh` "
+        "before you say you are done.\n"
+    )
+
+
+def plugin_readme() -> str:
+    return (
+        f"# {META['displayName']} for Claude Code and Codex\n\n{META['description']}\n\n"
+        "This folder is generated by `scripts/build.py` from the repository root. It bundles the skills "
+        "(`spec`, `feature`, `verify`, `new`, `review` and the main `zdack` skill), the hook engine that "
+        "protects `spec.rs` and the rule files, runs clippy after Rust edits and refuses to finish while "
+        "`scripts/verify.sh --quick` is red, and the reference template.\n\n"
+        f"Installation, commands and limits: {META['repository']}\n"
+    )
+
+
+# ───────────────────────────── assembly ─────────────────────────────
+
+
+def files_under(directory: Path) -> list[Path]:
+    out = []
+    for path in sorted(directory.rglob("*")):
+        rel = path.relative_to(directory)
+        if any(part in SKIP or part.startswith("mutants.out") for part in rel.parts):
+            continue
+        if path.is_file():
+            out.append(path)
+    return out
+
+
+def outputs() -> dict[str, bytes]:
+    out: dict[str, str | bytes] = {
+        "plugin.json": dump(vibe_plugin()),
+        ".agents/plugins/marketplace.json": dump(codex_marketplace()),
+        "ai.mistral.vibe/hooks.toml": vibe_hooks(),
+        "gemini-extension.json": dump(gemini_extension()),
+        "hooks/hooks.json": dump(gemini_hooks()),
+        ".claude-plugin/marketplace.json": dump(claude_marketplace()),
+        "template/AGENTS.md": agents_md(),
+        "template/CLAUDE.md": "@AGENTS.md\n",
+        "template/GEMINI.md": "@AGENTS.md\n",
+        "plugin/README.md": plugin_readme(),
+        "plugin/.claude-plugin/plugin.json": dump(claude_plugin()),
+        "plugin/hooks/hooks.json": dump(claude_hooks()),
+        "plugin/.codex-plugin/plugin.json": dump(codex_plugin()),
+        "plugin/hooks/codex-hooks.json": dump(codex_hooks()),
+    }
+    for skill, description in META["commands"].items():
+        out[f"commands/zdack/{skill}.toml"] = gemini_command(skill, description)
+
+    # The Claude Code / Codex plugin is self-contained: engine, rules, skills and template are copied.
+    copies = [ROOT / ENGINE, ROOT / "rules.md", ROOT / "LICENSE"]
+    copies += files_under(ROOT / "skills") + files_under(ROOT / "template")
+    for path in copies:
+        out[f"plugin/{path.relative_to(ROOT).as_posix()}"] = path.read_bytes()
+    for generated in ("template/AGENTS.md", "template/CLAUDE.md", "template/GEMINI.md"):
+        out[f"plugin/{generated}"] = out[generated]
+    return {k: v.encode() if isinstance(v, str) else v for k, v in out.items()}
+
+
+def stale_extras(wanted: dict[str, bytes]) -> list[Path]:
+    """Files inside fully generated directories that the build no longer produces."""
+    extras = []
+    for directory in GENERATED_DIRS:
+        base = ROOT / directory
+        if base.is_dir():
+            for path in files_under(base):
+                if path.relative_to(ROOT).as_posix() not in wanted:
+                    extras.append(path)
+    return extras
+
+
+def main() -> int:
+    check = "--check" in sys.argv[1:]
+    wanted = outputs()
+    differing = [rel for rel, content in wanted.items() if not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != content]
+    extras = stale_extras(wanted)
+
+    if check:
+        for rel in differing:
+            print(f"stale: {rel}")
+        for path in extras:
+            print(f"extra: {path.relative_to(ROOT)}")
+        if differing or extras:
+            print("Generated files are out of date. Run: python3 scripts/build.py")
+            return 1
+        print(f"all {len(wanted)} generated files are up to date")
+        return 0
+
+    for rel in differing:
+        target = ROOT / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(wanted[rel])
+        source = ROOT / rel.removeprefix("plugin/")
+        if rel.startswith("plugin/") and source.is_file():
+            shutil.copymode(source, target)
+    for path in extras:
+        path.unlink()
+    print(f"wrote {len(differing)} files, removed {len(extras)}, {len(wanted)} generated in total")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,18 @@
+[package]
+name = "domain"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Shared domain types: one definition of every rule, used by server, app and every shell."
+
+# Core crate: no runtime dependencies. See zdack.toml.
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"
+trybuild = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,31 @@
+# cargo-deny: supply-chain checks.  Run: cargo deny check
+[graph]
+all-features = true
+
+[advisories]
+# Known vulnerabilities (RustSec) are errors; so are unmaintained crates.
+unmaintained = "all"
+yanked = "deny"
+# Every ignored advisory needs a reason and a scope. Review them on every dependency update.
+ignore = [
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml: only reached via uniffi_bindgen/askama in the build-time `bindgen` tool; not part of any shipped binary" },
+]
+
+[licenses]
+allow = [
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib",
+  "MPL-2.0",  # UniFFI (bridge). File-level copyleft: changes to MPL files themselves must be shared.
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"            # no `version = "*"`
+allow-wildcard-paths = true   # path dependencies inside the workspace are fine (crates with publish = false)
+# Crates we never want go here:
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

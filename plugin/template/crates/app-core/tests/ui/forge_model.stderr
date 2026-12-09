@@ -1,0 +1,5 @@
+error[E0616]: field `draft` of struct `Model` is private
+ --> tests/ui/forge_model.rs:4:19
+  |
+4 |     let _peek = m.draft;
+  |                   ^^^^^ private field
