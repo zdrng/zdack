@@ -4,6 +4,10 @@
 //! NOTHING that makes a business decision – only `server-core` does that.
 //! Every handler follows the same flow:
 //!   HTTP → Untrusted input → parse → Envelope → decide/apply (core) → HTTP
+//!
+//! Every request that reaches the core is logged as ONE JSON line: the git sha of this binary,
+//! the parsed `Envelope` and the outcome. With the same sha, the log replays exactly
+//! (see `references/operations.md` of the zdack skill).
 
 use axum::{
     Json, Router,
@@ -20,6 +24,13 @@ use server_core::{
     decide, list_for,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The commit this binary (and so its core) was built from. CI sets it:
+/// `GIT_SHA=$(git rev-parse --short HEAD) cargo build --release`.
+const GIT_SHA: &str = match option_env!("GIT_SHA") {
+    Some(sha) => sha,
+    None => "dev",
+};
 
 #[derive(Debug)]
 struct App {
@@ -91,7 +102,16 @@ fn to_request(actor: Actor, cmd: UserCmd) -> Result<Request, Response> {
 fn run(app: &App, headers: &HeaderMap, cmd: UserCmd) -> Result<Vec<Event>, Response> {
     let key = idempotency_key(headers)?;
     let request = to_request(actor(app, headers), cmd)?;
-    lock(app)?.execute(&Envelope { key, request }).map_err(|e| {
+    let envelope = Envelope { key, request };
+    let outcome = {
+        let mut store = lock(app)?;
+        let outcome = store.execute(&envelope);
+        // Logged while the store is locked, so the log order is the order of execution: replay
+        // depends on it. `Secret` and `Untrusted` redact themselves in `Debug`.
+        tracing::info!(git_sha = GIT_SHA, input = ?envelope, outcome = ?outcome, "request");
+        outcome
+    };
+    outcome.map_err(|e| {
         let code = match e {
             DecideError::NotFound => StatusCode::NOT_FOUND,
             DecideError::IdSpaceExhausted => StatusCode::INSUFFICIENT_STORAGE,
@@ -195,6 +215,8 @@ async fn log(Ax(app): Ax<Shared>, headers: HeaderMap, Json(body): Json<LogBody>)
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    tracing_subscriber::fmt().json().flatten_event(true).init();
+
     // Demo sessions. Real app: issue tokens at login, store only hashes.
     let mut sessions = Sessions::default();
     sessions.insert(Secret::new("alice-token".to_owned()), UserId::from_raw(1));
@@ -213,12 +235,6 @@ async fn main() -> std::io::Result<()> {
         .with_state(app);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
-    #[expect(
-        clippy::print_stdout,
-        reason = "startup message of a demo server; real app: tracing"
-    )]
-    {
-        println!("listening on http://127.0.0.1:3000");
-    }
+    tracing::info!(git_sha = GIT_SHA, "listening on http://127.0.0.1:3000");
     axum::serve(listener, router).await
 }

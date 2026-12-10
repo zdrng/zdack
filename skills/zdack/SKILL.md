@@ -44,6 +44,7 @@ The reference implementation is the template that ships with zdack: `template/` 
 - `references/bridge.md` – the core ↔ shell protocol and how to add an event, an effect or a screen field.
 - `references/shell-kotlin.md` – rules for the Kotlin/Compose shell.
 - `references/tooling.md` – verification ladder, tools, maturity, installation.
+- `references/operations.md` – logging, replay, audit trail, transactions and external systems.
 
 ## Hard rules
 
@@ -99,6 +100,16 @@ The steps are the skills `spec`, `feature`, `verify`, `new` and `review` that sh
 - **Stop gate:** finishing is refused while `scripts/verify.sh --quick` is red (at most 3 times, then the user is warned).
 
 A hook asking for approval is not an obstacle to route around. If a hook blocks, fix the cause or ask the user.
+
+## Running in production
+
+Read `references/operations.md` before writing a shell that talks to a database, writes logs, or calls an external service.
+
+- The core never logs and never reads a clock or randomness. Time and outside values enter through the `Envelope`. Logs are the events, errors and effects the core returns.
+- The shell writes one structured line per request: `git_sha`, the parsed `Envelope`, the outcome. The sha is baked in at build time by CI (`option_env!("GIT_SHA")`).
+- Events are the audit log. Store them append-only, in the same transaction as the projections.
+- A production log is replayable. An incident becomes a core test: red means fix the code, green-but-wrong means a missing property for `/zdack:spec`.
+- With a database, `decide` takes a `Facts` slice, not the whole world. Each request is one transaction: load facts, decide, write. Steps that must be atomic together are one command. External systems use a core state machine plus an outbox.
 
 ## Honesty about limits
 

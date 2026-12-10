@@ -39,6 +39,9 @@ Then look for, with file:line examples:
 - missing idempotency on mutating endpoints
 - hash-map iteration in state, hidden time/randomness/env reads in logic
 - `unsafe`
+- **Replayable logs:** one structured line per request with the git sha, the parsed input and the outcome. No logging inside the core.
+- **Atomic requests:** loading facts, deciding and writing happen in one transaction, or with optimistic versioning. Idempotency keys are protected by a unique constraint.
+- **Audit trail:** events are stored append-only, in the same transaction as the state they change.
 
 ## 3. Score
 
