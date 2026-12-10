@@ -11,7 +11,7 @@ use crate::update::update;
 use alloc::vec;
 use alloc::vec::Vec;
 use domain::{IdempotencyKey, Title, TodoId, Untrusted};
-use testkit::{Bounds, Failure, Stats, assert_caught, assert_holds, explore};
+use testkit::{Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore};
 
 const BOUNDS: Bounds = Bounds {
     max_depth: 7,
@@ -137,6 +137,58 @@ fn spec_has_teeth() {
     assert_caught("double_submit", check_with(broken_double_submit));
     assert_caught("wrong_title", check_with(broken_wrong_title));
     assert_caught("trusts_stale", check_with(broken_trusts_stale));
+}
+
+// ───────────── The frame has teeth ─────────────
+// Each broken implementation below does what was asked and one thing more that the spec does not
+// name. Every I, P and F property still holds; the event's frame property must catch it.
+
+/// "Typing dismisses the error": typing also clears the banner.
+fn broken_typing_dismisses_banner(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let (mut m, effects) = update(m, e);
+    if matches!(e, Event::DraftChanged(_)) {
+        m.banner = None;
+    }
+    (m, effects)
+}
+
+/// A double fetch: after a successful create, the list reload is asked for twice.
+fn broken_reloads_twice(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let (m, effects) = update(m, e);
+    let effects = effects
+        .into_iter()
+        .flat_map(|eff| match eff {
+            Effect::Http {
+                call: ApiCall::ListTodos,
+                ..
+            } if matches!(
+                e,
+                Event::HttpDone {
+                    result: ApiResult::Created,
+                    ..
+                }
+            ) =>
+            {
+                vec![eff.clone(), eff]
+            }
+            other @ Effect::Http { .. } => vec![other],
+        })
+        .collect();
+    (m, effects)
+}
+
+#[test]
+fn frame_has_teeth() {
+    assert_caught_by(
+        "typing_dismisses_banner: an unrelated model change",
+        "U2",
+        check_with(broken_typing_dismisses_banner),
+    );
+    assert_caught_by(
+        "reloads_twice: an extra effect",
+        "U6",
+        check_with(broken_reloads_twice),
+    );
 }
 
 // ───────────── Boundaries the small world never reaches ─────────────

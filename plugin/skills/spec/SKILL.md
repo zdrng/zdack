@@ -1,6 +1,6 @@
 ---
 name: spec
-description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F properties, failing (red) checks and a teeth test, before any logic is written.
+description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U properties, failing (red) checks and a teeth test, before any logic is written.
 argument-hint: "[feature description]"
 ---
 
@@ -26,9 +26,11 @@ Write them in plain sentences first, grouped and numbered, continuing the existi
 - **I…** invariants that must hold in every state
 - **P…** safety: who may do what, what must never happen, retries, foreign data
 - **F…** progress: what must actually happen when the rules allow it
+- **U…** frame: what the step may change; everything else stays exactly as it was
 
 Checklist for every new command/event:
 - at least one P and one F property
+- its frame (U), by default, in plain words for the user: "Complete changes only the status of this todo (and records the request's key)", "Typing changes only the draft". Name the places at the granularity the user thinks in (this todo's status, not "the todo"; the counter; the idempotency record), and, in an app core, the effects the event may ask for, each at most once. A refused request and a retry change nothing.
 - who may trigger it (capability) and what a guest/foreigner gets (`NotFound`, no effect)
 - what a retry with the same idempotency key does
 - what a rejected request changes (nothing)
@@ -51,8 +53,10 @@ Checklist for every new query (reads go through the core too):
 ## 4. Encode the properties
 
 - Add each property to `spec.rs` as `#[must_use] pub fn … -> bool` with its identifier and sentence as doc comment, and add it to the list in `check_step` (writes) or `check_query` (reads). (The zdack hook asks the user to approve this edit – expected.)
+- Frame properties are arms of `footprint` (its `match` is exhaustive, so the new variant does not compile without one): the rule's identifier and name, and its `Place`s (and effects). Its sentence goes into the list on `changes_only`. A new kind of place (a new state field some step may change) is a new `Place` variant with its line in `changes_only`'s `outside`. Never widen a footprint to make a check green without the user's approval: a wider frame is a weaker spec.
 - In `decide`/`update`, give every new variant the **no-op arm** (`Ok(vec![])` / `(m, vec![])`). Never `todo!()` – it is forbidden and would panic.
 - `model_check.rs`: add the new inputs to `all_requests()`/`all_queries()`/`all_events()`; keep the world small (it must finish in seconds).
+- Extend `frame_has_teeth` with at least one implementation that does what the new command asks plus one side change the frame forbids (another item touched, another field of the same item, a counter bumped, a key recorded on a refusal, an extra effect), asserted with `assert_caught_by(name, "U…", …)`. Write side changes into `apply` or a store (via `check_commit`) as well as into `decide`: state changes happen there.
 - Extend `spec_has_teeth` when a new kind of mistake becomes possible (e.g. a broken implementation that skips the new permission check). Every new query gets at least a broken implementation that leaks foreign items (caught by the visibility P) and one that returns nothing (caught by the F).
 - Boundary tests for values the small world cannot reach; a Kani harness in `proofs.rs` for properties over whole value ranges.
 
@@ -66,6 +70,6 @@ If the main model check is already green, the new F properties do not demand any
 
 ## 6. Report
 
-- the approved properties (identifier + sentence) and which are guaranteed by types
+- the approved properties (identifier + sentence, frames included) and which are guaranteed by types
 - what is red and why (the expected failing property)
 - next step: `/zdack:feature`

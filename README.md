@@ -11,7 +11,7 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 ## What you get
 
 - **A Rust core per side** (`server-core`, `app-core`): pure, total state machines with no I/O, no panics and no runtime dependencies. Every read and every write goes through the core (complete mediation): a shell cannot construct an event, change the state or read it, and queries are core functions with their own spec properties. Decision and commit are atomic by construction: the state lives in a core-owned ledger, `decide` only ever sees `&State`, and a decision can be committed only by the transaction it was made in; the persisted journal comes back only through a restore that decides every entry again.
-- **A specification per core** (`spec.rs`): invariants (I), safety (P) and progress (F) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations.
+- **A specification per core** (`spec.rs`): invariants (I), safety (P), progress (F) and frame (U: every step changes only what it names, nothing else) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations.
 - **A shared vocabulary** (`domain`): `Untrusted<T>`, `Secret<T>`, one ID type per entity, `NonEmpty<T>`, `Cents`, `IdempotencyKey`, all with property tests and compile-fail tests.
 - **Thin shells:** an axum HTTP server, and a UniFFI bridge with a Kotlin/Compose Android shell that only renders the `Screen` the core returns and executes the effects it asks for.
 - **Strict tooling:** a lint set that forbids panics, unchecked arithmetic, `as` casts, wildcard matches and `#[allow]`; cargo-deny; Kani harnesses; mutation testing; one `scripts/verify.sh` as the Definition of Done.
@@ -75,7 +75,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Step | Claude Code, Copilot CLI, Gemini CLI, Vibe | OpenCode | Codex |
 |---|---|---|---|
 | Create a project from the template, green from the first minute | `/zdack:new [dir] [shells]` | `/zdack-new` | skill `new` |
-| Specification first: I/P/F properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
+| Specification first: I/P/F/U properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |

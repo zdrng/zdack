@@ -215,6 +215,15 @@ pub(crate) fn advance(next_id: u32, id: TodoId) -> u32 {
     next_id.max(id.get().saturating_add(1))
 }
 
+/// The todo after it was completed: done, with the same owner and title. What `apply` does to
+/// the one todo a completion names (U2: a completion changes only that todo's status).
+pub(crate) fn completed(todo: &Todo) -> Todo {
+    Todo {
+        done: true,
+        ..todo.clone()
+    }
+}
+
 /// Decides which events an envelope produces. Pure, total and read-only: it sees `&State`.
 /// Shells reach it only through `Tx::decide`, on the snapshot of their transaction.
 ///
@@ -284,7 +293,7 @@ pub(crate) fn apply(mut s: State, e: &Event) -> State {
         }
         EventKind::Completed { id, .. } => {
             if let Some(t) = s.todos.get_mut(id) {
-                t.done = true;
+                *t = completed(t);
             }
         }
         EventKind::Deleted { id, .. } => {

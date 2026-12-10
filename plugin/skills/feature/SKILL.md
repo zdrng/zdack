@@ -22,6 +22,7 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 - Implement the new arms in `decide`/`apply` or `query` (server) or `update`/`view` (app). Pure, total, panic-free; `checked_*` arithmetic; exhaustive `match`.
 - Use the existing patterns: witnesses for data-dependent permissions, `Untrusted` → parse, idempotency for mutations.
 - Loop: `cargo test --release -p <core>` until green. Read the counterexample: `testkit` prints the **shortest** input sequence and the violated property.
+- A red `U…` (frame) property means the step changes something its footprint does not name: a side effect. Remove it. If the change is intended, the frame is too narrow, which is a spec change: stop and ask the user, naming the place and the command.
 
 ## 2. Shell
 

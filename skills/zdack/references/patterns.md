@@ -24,6 +24,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 18. Finding spec gaps with mutation testing
 19. Complete mediation – every read and write goes through the core
 20. Atomic decision – a decision is committed only on the snapshot it was made on
+21. Frame properties – every step changes only what it names
 
 ---
 
@@ -290,6 +291,8 @@ fn spec_has_teeth() {
 }
 ```
 
+`frame_has_teeth` does the same for side effects: each broken implementation does what was asked plus one change the spec does not name, and must be caught by that command's frame property (pattern 21).
+
 Two more explorations check the commit path and the journal (pattern 20): two clients' requests interleaved against the real ledger and against a non-atomic store, and every real or forged journal entry against restore. `testkit::assert_caught_by(name, "P4", …)` asserts that a broken implementation is caught by the intended property, not by accident.
 
 Add explicit boundary tests for values the small world never reaches (`u32::MAX`, maximum lengths) and Kani harnesses for whole value ranges. Kani proves value-level lemmas (the counter arithmetic, extracted into its own function), not whole steps over the state: see "Kani in practice" in `tooling.md`.
@@ -309,7 +312,7 @@ pub enum Event  { …, HttpDone { id: RequestId, result: ApiResult } }   // … 
 - `ViewModel::can_submit` is a spec property: "the button is enabled exactly when pressing it does something".
 - The shell supplies randomness (idempotency keys) and time as event data.
 
-App spec examples: no double submit, creates what the user typed, stale responses ignored, every effect tracked, loaded data never thrown away, a failed first load stops the spinner.
+App spec examples: no double submit, creates what the user typed, every effect tracked, loaded data never thrown away, a failed first load stops the spinner. Frames (pattern 21): typing changes only the draft; a stale response changes nothing; each event asks for no effect but the ones its footprint lists.
 
 ## 17. Negative proofs with `trybuild`
 
@@ -504,3 +507,62 @@ Why each part is needed:
 **Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal format in the shell (the exhaustive matches show where), and the journal is persisted before the commit applies.
 
 What this does not cover: a shell can drop its ledger and start from `Ledger::default()` (a reset), or skip persisting; the core cannot tell that memory or a disk went away. A reset that keeps writing to the old journal is caught at the next start as soon as the second history disagrees with the first (an ID issued again: `OtherEvents`; a key used again: `Retry`); durability itself is the storage's and tested.
+
+## 21. Frame properties – every step changes only what it names
+
+**When:** Always, for every command and every app event. I/P/F properties say what must happen and what must never happen; they do not say "and nothing else". An implementation that completes todo 1 and also renames todo 2, resets a counter, records the key of a refused request, or sends a request twice passes all of them. Specification languages call this the frame problem (Dafny `modifies`, JML `assignable`, TLA+ `UNCHANGED`, Event-B). In zdack the frame is a property kind of its own: **U…**, for "unchanged".
+
+**Declared once per command, checked by one generic function:**
+
+```rust
+pub enum Place { Todo(TodoId), Done(TodoId), Deleted(TodoId), Key(IdempotencyKey), NextId }
+pub struct Footprint { pub rule: &'static str, pub places: Vec<Place> }
+
+/// Exhaustive over commands: a new command does not compile without its frame.
+pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
+    let refused = Footprint { rule: "U5 refused_changes_nothing", places: vec![] };
+    if out.is_err() || before.is_key_used(env.key) { return refused; }
+    let key = Place::Key(env.key);
+    match &env.request {
+        Request::User(who, UserCmd::Complete { id }) if owned_by(who, id) => Footprint {
+            rule: "U2 complete_changes_only_its_status",
+            places: vec![Place::Done(*id), key],
+        },
+        // … one arm per command; a refused one (foreign, missing, no ID left) is `refused`
+    }
+}
+
+/// Before and after are equal once the footprint's places are blanked out in both.
+pub fn changes_only(fp: &Footprint, before: &State, after: &State) -> bool {
+    outside(before, &fp.places) == outside(after, &fp.places)
+}
+fn outside(s: &State, places: &[Place]) -> State {   // exhaustive over `Place`
+    let mut rest = s.clone();
+    for place in places {
+        match place {
+            Place::Done(id) => { if let Some(t) = rest.todos.get_mut(id) { t.done = false; } }
+            Place::Key(key) => { rest.used_keys.remove(key); }
+            // … one line per place
+        }
+    }
+    rest
+}
+
+// in check_commit (server) and check_step (app):
+let frame = footprint(before, env, out);
+(changes_only(&frame, before, after), frame.rule),
+```
+
+Why it is shaped this way:
+- **Forgetting is impossible.** A new command is a compile error in `footprint`. A new state field (or a new field of a todo) is compared by `changes_only` unless a place blanks it, so the first step that changes it makes the model check red, naming the frame. Default: unchanged.
+- **The rules decide the footprint, not the implementation.** It is computed from the state before and the request: a complete of a foreign or missing todo has an empty footprint even if an implementation "accepts" it with nothing but its key. It narrows to nothing when the implementation itself rejected (that was P6, "a rejected request changes nothing"; it is U5 now).
+- **Granularity is what a human means.** "Complete changes only the status of this todo": `Done(id)`, not the whole todo. `Todo(id)` for a todo that appears or disappears, `Deleted(id)` for its tombstone, `Key(key)` for the idempotency record, `NextId` for the counter. The sentences go on `changes_only`, one per `U…`, in plain words.
+- **Frames constrain, P and F demand.** A frame says only what may change. That the status becomes `true` is F2; that a retry decides nothing is P8; that a retry changes nothing is its frame (U5).
+- **The app core adds effects.** An app footprint also lists the effects the event may return, each at most once: `effects ⊆ footprint.effects` as a multiset. "Pressing add starts at most one create request, with exactly what was typed": `effects: vec![Effect::Http { id: next, call: CreateTodo { title, key } }]`.
+- **Reads have no frame.** `query(&State, …)` and `view(&Model)` cannot change anything: guaranteed by types. **The journal's frame is F6**: an entry for a refused request, a retry or a second copy does not restore.
+
+**Teeth.** `frame_has_teeth` in `model_check.rs` runs broken implementations that do what was asked plus one side change, each asserted with `assert_caught_by(name, "U…", …)`. Side changes are written where they happen: into `decide` (extra events: a "complete all"), into `apply` (completing also retitles; every key also bumps the counter), into a store via `check_commit` (keeps the key of a rejected request; burns an ID from a sequence on a refusal), and into `update` (typing dismisses the banner; a reload asked for twice).
+
+**Kani.** Prove the frame rules that are per-value: `completed(&Todo) -> Todo` changes only `done` (`completing_changes_only_the_status`). That a step touches no other entry of a `BTreeMap` is the model checker's; `apply` over a two-entry map ran for minutes under Kani without finishing.
+
+**Rule:** Every command and every app event has a frame property, declared as an arm of `footprint`, with its sentence on `changes_only`, and at least one side change in `frame_has_teeth` caught by it. A red frame property is a side effect: remove it. Widening a footprint is a spec change and needs the user's approval: a wider frame is a weaker spec.

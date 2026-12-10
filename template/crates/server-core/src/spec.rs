@@ -7,13 +7,17 @@
 //! * `I…` invariants – hold in every reachable state
 //! * `P…` safety     – nothing bad happens
 //! * `F…` progress   – the intended thing actually happens
+//! * `U…` frame      – nothing changes that the step does not name ("unchanged")
 //!
 //! Safety alone is not enough: a server that ignores every request satisfies all `P…`.
 //! The "spec has teeth" test in `model_check.rs` proves that the `F…` properties rule
-//! such implementations out.
+//! such implementations out. And `P…`/`F…` alone say what must happen, not what must not
+//! happen besides: the `U…` properties name, for every command, the places in the state it may
+//! change ([`footprint`]); everything else stays exactly as it was ([`changes_only`]).
 //!
 //! Writes are judged by `check_step`, reads by `check_query`. That a read changes nothing is
-//! guaranteed by types: `query` takes `&State` and returns a view, no events.
+//! guaranteed by types: `query` takes `&State` and returns a view, no events. So reads need no
+//! frame property.
 //!
 //! Atomicity: every commit is judged by `check_commit` against the state it lands on, which
 //! need not be the state its decision was made on if a store lets other commits in between.
@@ -28,8 +32,9 @@ use crate::ledger::{Divergence, Entry};
 use crate::logic::{Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
+use alloc::vec;
 use alloc::vec::Vec;
-use domain::TodoId;
+use domain::{IdempotencyKey, TodoId};
 
 /// The result of `decide`.
 pub use crate::logic::Outcome;
@@ -140,11 +145,7 @@ pub fn deleted_stays_deleted(before: &State, after: &State) -> bool {
         .all(|id| after.deleted.contains(id) && !after.todos.contains_key(id))
 }
 
-/// P6 – A rejected request changes nothing (and does not use up its key).
-#[must_use]
-pub fn rejected_changes_nothing(before: &State, out: &Outcome, after: &State) -> bool {
-    out.is_ok() || before == after
-}
+// P6 ("a rejected request changes nothing") is the frame property U5 below.
 
 /// P7 – A view contains only todos the reader owns, exactly as they are stored.
 #[must_use]
@@ -169,11 +170,11 @@ pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> bool {
     }
 }
 
-/// P8 – Idempotency: repeating an accepted request (same key) changes nothing.
+/// P8 – Idempotency: repeating an accepted request (same key) is accepted and decides nothing.
+/// (That it then changes nothing is its frame, U5.)
 #[must_use]
-pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome, after: &State) -> bool {
-    !before.is_key_used(env.key)
-        || (matches!(out, Ok(events) if events.is_empty()) && before == after)
+pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> bool {
+    !before.is_key_used(env.key) || matches!(out, Ok(events) if events.is_empty())
 }
 
 /// P9 – An accepted request uses up its key, so a retry cannot repeat it.
@@ -287,6 +288,123 @@ pub fn journal_restores(replay: Replay, journal: &[Entry], s: &State) -> bool {
         .is_ok_and(|restored| restored == *s)
 }
 
+// ───────────── Frame: what each step may change ─────────────
+
+/// One place in the state a step may change. A step's [`Footprint`] lists them; every other
+/// place must be exactly as it was. A new place needs its own line in [`changes_only`] (the
+/// `match` there is exhaustive), and a new field of `State` or of a todo is unchanged by every
+/// step until a place names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The todo with this ID as a whole: it may appear or disappear.
+    Todo(TodoId),
+    /// Only whether the todo with this ID is done; its owner and title stay.
+    Done(TodoId),
+    /// Whether this ID is on the deleted list.
+    Deleted(TodoId),
+    /// Whether this idempotency key is recorded as used.
+    Key(IdempotencyKey),
+    /// The counter of issued todo IDs.
+    NextId,
+}
+
+/// What one step may change: the frame property that names it, and its places.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// The frame property's identifier and name, reported when it is violated.
+    pub rule: &'static str,
+    /// The places the step may change.
+    pub places: Vec<Place>,
+}
+
+/// The frame of every step, declared per command: which places it may change. It is decided by
+/// the rules, not by what the implementation returned, so a request the rules refuse has an
+/// empty footprint even if an implementation accepts it. Every accepted request also records
+/// its own key (P9); no other key changes. The `match` is exhaustive: a new command does not
+/// compile until its frame is declared here.
+#[must_use]
+pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
+    let refused = Footprint {
+        rule: "U5 refused_changes_nothing",
+        places: vec![],
+    };
+    if out.is_err() || before.is_key_used(env.key) {
+        return refused;
+    }
+    let key = Place::Key(env.key);
+    let owned_by_requester = |id: &TodoId, who: &crate::auth::Authenticated| {
+        before.todo(*id).is_some_and(|t| t.owner == who.user())
+    };
+    match &env.request {
+        Request::User(_, UserCmd::Create { .. }) if before.next_id != u32::MAX => Footprint {
+            rule: "U1 create_changes_only_the_new_todo",
+            places: vec![
+                Place::Todo(TodoId::from_raw(before.next_id)),
+                Place::NextId,
+                key,
+            ],
+        },
+        Request::User(who, UserCmd::Complete { id }) if owned_by_requester(id, who) => Footprint {
+            rule: "U2 complete_changes_only_its_status",
+            places: vec![Place::Done(*id), key],
+        },
+        Request::User(who, UserCmd::Delete { id }) if owned_by_requester(id, who) => Footprint {
+            rule: "U3 delete_changes_only_its_todo",
+            places: vec![Place::Todo(*id), Place::Deleted(*id), key],
+        },
+        Request::Guest(GuestCmd::Log { .. }) | Request::User(_, UserCmd::Log { .. }) => Footprint {
+            rule: "U4 logging_changes_only_its_key",
+            places: vec![key],
+        },
+        Request::User(
+            _,
+            UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. },
+        ) => refused,
+    }
+}
+
+/// The state with every place of `places` blanked out: what a step with this footprint must
+/// leave exactly as it was.
+fn outside(s: &State, places: &[Place]) -> State {
+    let mut rest = s.clone();
+    for place in places {
+        match place {
+            Place::Todo(id) => {
+                rest.todos.remove(id);
+            }
+            Place::Done(id) => {
+                if let Some(t) = rest.todos.get_mut(id) {
+                    t.done = false;
+                }
+            }
+            Place::Deleted(id) => {
+                rest.deleted.remove(id);
+            }
+            Place::Key(key) => {
+                rest.used_keys.remove(key);
+            }
+            Place::NextId => rest.next_id = 0,
+        }
+    }
+    rest
+}
+
+/// The frame check behind every `U…` property: a step changes nothing outside its footprint.
+/// Before and after are equal once the footprint's places are blanked out in both.
+///
+/// * U1 – Creating a todo changes only: the new todo (under the counter's ID), the ID counter,
+///   and the request's key.
+/// * U2 – The owner completing a todo changes only: that todo's status, and the request's key.
+/// * U3 – The owner deleting a todo changes only: that todo (it is removed and put on the
+///   deleted list), and the request's key.
+/// * U4 – Logging changes only the request's key.
+/// * U5 – A refused request (a foreign or missing todo, no ID left, or rejected by the
+///   implementation) and a retry change nothing, not even the key.
+#[must_use]
+pub fn changes_only(footprint: &Footprint, before: &State, after: &State) -> bool {
+    outside(before, &footprint.places) == outside(after, &footprint.places)
+}
+
 // ───────────── Restore ─────────────
 
 /// The events a journal entry stores.
@@ -364,6 +482,7 @@ pub fn check_commit(
     after: &State,
 ) -> Result<(), &'static str> {
     let req = &env.request;
+    let frame = footprint(before, env, out);
     let checks: [(bool, &'static str); 14] = [
         (ids_consistent(before), "I1 ids_consistent (before)"),
         (guest_only_logs(req, out), "P1 guest_only_logs"),
@@ -374,11 +493,7 @@ pub fn check_commit(
             deleted_stays_deleted(before, after),
             "P5 deleted_stays_deleted",
         ),
-        (
-            rejected_changes_nothing(before, out, after),
-            "P6 rejected_changes_nothing",
-        ),
-        (retry_is_noop(before, env, out, after), "P8 retry_is_noop"),
+        (retry_is_noop(before, env, out), "P8 retry_is_noop"),
         (accepted_uses_key(env, out, after), "P9 accepted_uses_key"),
         (create_works(before, env, after), "F1 create_works"),
         (
@@ -390,6 +505,7 @@ pub fn check_commit(
             logging_is_recorded(before, env, out),
             "F4 logging_is_recorded",
         ),
+        (changes_only(&frame, before, after), frame.rule),
         (ids_consistent(after), "I1 ids_consistent (after)"),
     ];
     match checks.iter().find(|(ok, _)| !ok) {

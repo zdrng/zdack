@@ -79,16 +79,19 @@ The reference implementation is the template that ships with zdack: `template/` 
 - **I…** invariants – hold in every reachable state
 - **P…** safety – nothing bad happens
 - **F…** progress – the intended thing actually happens
+- **U…** frame – nothing changes that the step does not name. The letter is for "unchanged", after TLA+'s `UNCHANGED` (the frame problem: Dafny's `modifies`, JML's `assignable`). Without it, a step that completes todo 1 and also renames todo 2 or bumps a counter satisfies every I/P/F property.
+
+Frame properties are declared, not written one by one: `footprint(before, input) -> Footprint` names, per command or event, the places of the state it may change (`Place::Done(id)`, `Place::Key(key)`, `Place::NextId`, …) and, in an app core, the effects it may return; one generic check, `changes_only`, blanks those places out in the state before and after and requires the rest to be equal. The `match` in `footprint` is exhaustive, so a new command does not compile until its frame is declared; a new state field is unchanged by every step until a place names it, so forgetting it makes the model check red instead of letting a side effect through. The footprint is decided by the rules, not by what the implementation returned: a request the rules refuse has an empty footprint even if an implementation accepts it. Reads need no frame property: `query(&State, …)` and `view(&Model)` cannot change anything (guaranteed by types). The journal's frame is F6: an extra entry does not restore.
 
 `check_step(implementation, before, input) -> Result<(), &'static str>` judges one step and names the first violated property. `check_commit(before, input, outcome, after)` judges a commit against the state it lands on (atomicity), `check_query(implementation, state, query)` one read, `check_replay(restore, state, entry)` one restored journal entry. Because both take the implementation as a parameter, the spec can judge deliberately broken implementations.
 
-**Progress is mandatory.** A core that does nothing satisfies every safety property. Every command or event gets at least one P and one F property, every query a visibility P ("a view contains only what the reader may see") and an F ("the owner sees their own"), checked by `check_query`; and `spec_has_teeth` in `model_check.rs` must show that broken implementations (no-op, permissive, forgets idempotency, a query that leaks foreign items, a query that returns nothing …) are caught. The concurrency model must show that a non-atomic store (decide on a snapshot, commit later onto a changed state) is caught while the real ledger passes, and the restore model that a restore trusting the storage is caught.
+**Progress is mandatory.** A core that does nothing satisfies every safety property. Every command or event gets at least one P and one F property and its frame (U), every query a visibility P ("a view contains only what the reader may see") and an F ("the owner sees their own"), checked by `check_query`; and `spec_has_teeth` in `model_check.rs` must show that broken implementations (no-op, permissive, forgets idempotency, a query that leaks foreign items, a query that returns nothing …) are caught, and `frame_has_teeth` that implementations with one side change too many (another todo touched, another field of the same todo, a counter bumped, a key recorded for a refused request, an effect asked for twice) are caught by the frame property named for it. The concurrency model must show that a non-atomic store (decide on a snapshot, commit later onto a changed state) is caught while the real ledger passes, and the restore model that a restore trusting the storage is caught.
 
 ## Workflow
 
 New behaviour always goes **spec first**:
 
-1. `/zdack:spec` – describe the feature, formulate I/P/F properties, get approval, add inputs as types with a no-op arm, extend the model-check world and the teeth test. Result: everything compiles, the new F properties are **red**.
+1. `/zdack:spec` – describe the feature, formulate I/P/F/U properties, get approval, add inputs as types with a no-op arm, extend the model-check world and the teeth test. Result: everything compiles, the new F properties are **red**.
 2. `/zdack:feature` – implement until green: core logic, then shell, then bridge.
 3. `/zdack:verify` – the Definition of Done; `--full` before merge.
 

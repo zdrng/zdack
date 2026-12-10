@@ -14,8 +14,8 @@
 use crate::auth::Authenticated;
 use crate::ledger::{Claim, Entry};
 use crate::logic::{
-    DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete, decide_guest,
-    delete, issue_id, owns,
+    DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete, completed,
+    decide_guest, delete, issue_id, owns,
 };
 use crate::model::Todo;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, visible};
@@ -220,4 +220,22 @@ fn a_journal_claim_names_exactly_the_decided_request() {
             kani::panic("restore rebuilt another request");
         }
     }
+}
+
+// ───────────── Frame: an event changes only what its command's footprint names ─────────────
+
+/// U2 at the value level, for EVERY owner and done flag: completing a todo changes only its
+/// status, never its owner or title. (That it touches no other todo, no counter and no key is
+/// `changes_only` in every reachable state of the model checker: `apply` over a two-entry
+/// `BTreeMap` does not finish under Kani within minutes.)
+#[kani::proof]
+#[kani::unwind(3)]
+fn completing_changes_only_the_status() {
+    let before = Todo {
+        owner: UserId::from_raw(kani::any()),
+        title: title(),
+        done: kani::any(),
+    };
+    let after = completed(&before);
+    assert!(after.done && after.owner == before.owner && after.title == before.title);
 }

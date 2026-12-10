@@ -6,11 +6,18 @@
 //! * `I…` invariants – hold in every reachable state
 //! * `P…` safety     – nothing bad happens
 //! * `F…` progress   – the intended thing actually happens
+//! * `U…` frame      – nothing changes that the event does not name ("unchanged"): the model
+//!   changes only in the event's [`footprint`], and `update` asks for no effect the footprint
+//!   does not list ([`changes_only`])
+//!
+//! `view` takes `&Model` and returns a `ViewModel`: that rendering changes nothing is
+//! guaranteed by types, so it needs no frame property.
 
-use crate::model::{ApiCall, ApiResult, Effect, Event, Model, Pending, Remote};
+use crate::model::{ApiCall, ApiResult, Draft, Effect, Event, Model, Pending, Remote, RequestId};
 use crate::view::view;
+use alloc::vec;
 use alloc::vec::Vec;
-use domain::{Title, Untrusted};
+use domain::{Title, TodoId, Untrusted};
 
 /// The shape of an `update` function. The spec can judge any implementation,
 /// including deliberately broken ones (see the teeth test).
@@ -64,26 +71,7 @@ pub fn creates_what_user_typed(before: &Model, event: &Event, effects: &[Effect]
     })
 }
 
-/// P3 – A response nobody is waiting for changes nothing.
-#[must_use]
-pub fn stale_responses_ignored(
-    before: &Model,
-    event: &Event,
-    after: &Model,
-    effects: &[Effect],
-) -> bool {
-    match event {
-        Event::HttpDone { id, .. } if !before.pending.contains_key(id) => {
-            before == after && effects.is_empty()
-        }
-        Event::HttpDone { .. }
-        | Event::Started
-        | Event::RefreshPressed
-        | Event::DraftChanged(_)
-        | Event::SubmitPressed { .. }
-        | Event::CompletePressed { .. } => true,
-    }
-}
+// P3 ("a response nobody is waiting for changes nothing") is the frame property U8 below.
 
 /// P4 – Every effect gets a fresh ID that the app then waits for, with the matching purpose.
 #[must_use]
@@ -238,9 +226,10 @@ pub fn complete_works(before: &Model, event: &Event, effects: &[Effect]) -> bool
     sent.as_slice() == [&ApiCall::CompleteTodo { id: *id, key: *key }]
 }
 
-/// F8 – A successful completion marks exactly that todo as done and nothing else.
+/// F8 – A successful completion marks that todo as done in the loaded list. (That it changes
+/// nothing else is its frame, U7.)
 #[must_use]
-pub fn completion_marks_only_its_todo(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn completion_marks_its_todo(before: &Model, event: &Event, after: &Model) -> bool {
     let Event::HttpDone {
         id,
         result: ApiResult::Completed,
@@ -251,13 +240,13 @@ pub fn completion_marks_only_its_todo(before: &Model, event: &Event, after: &Mod
     let Some(Pending::Complete(target)) = before.pending.get(id) else {
         return true;
     };
-    let (Remote::Loaded(old), Remote::Loaded(new)) = (&before.todos, &after.todos) else {
+    let Remote::Loaded(old) = &before.todos else {
         return true;
     };
-    old.len() == new.len()
-        && old.iter().zip(new.iter()).all(|(o, n)| {
-            o.id == n.id && o.title == n.title && n.done == (o.done || o.id == *target)
-        })
+    !old.iter().any(|t| t.id == *target)
+        || matches!(&after.todos, Remote::Loaded(new)
+            if new.iter().filter(|t| t.id == *target).all(|t| t.done)
+                && new.iter().any(|t| t.id == *target))
 }
 
 /// F9 – While the first load is running, the screen shows a spinner.
@@ -280,6 +269,178 @@ pub fn failed_load_stops_spinner(before: &Model, event: &Event, after: &Model) -
         || (!view(after).loading && view(after).banner.is_some())
 }
 
+// ───────────── Frame: what each event may change ─────────────
+
+/// One place in the model an event may change. An event's [`Footprint`] lists them; every other
+/// place must be exactly as it was. A new place needs its own line in [`changes_only`] (the
+/// `match` there is exhaustive), and a new field of `Model` is unchanged by every event until a
+/// place names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The list as a whole: whether it is loading, loaded or failed, and its items.
+    List,
+    /// Only whether this loaded todo is done; its title and position stay.
+    Done(TodoId),
+    /// The input field's text.
+    Draft,
+    /// Whether the input field's error is shown.
+    DraftError,
+    /// The request with this ID: it may start waiting or stop waiting.
+    Request(RequestId),
+    /// The counter of issued request IDs.
+    NextRequest,
+    /// The error banner.
+    Banner,
+}
+
+/// What one event may change: the frame property that names it, its places, and the effects it
+/// may ask for (each at most once).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// The frame property's identifier and name, reported when it is violated.
+    pub rule: &'static str,
+    /// The places the event may change.
+    pub places: Vec<Place>,
+    /// The effects the event may return, each at most once. No other effect.
+    pub effects: Vec<Effect>,
+}
+
+/// The frame of every event: which places it may change and which effects it may ask for. A
+/// new request always gets the counter's ID. The `match` is exhaustive: a new event does not
+/// compile until its frame is declared here.
+#[must_use]
+pub fn footprint(before: &Model, event: &Event) -> Footprint {
+    let next = RequestId::from_raw(before.next_request);
+    let request = |call: ApiCall| Effect::Http { id: next, call };
+    match event {
+        Event::Started | Event::RefreshPressed => Footprint {
+            rule: "U1 loading_changes_only_the_list",
+            places: vec![Place::List, Place::Request(next), Place::NextRequest],
+            effects: vec![request(ApiCall::ListTodos)],
+        },
+        Event::DraftChanged(_) => Footprint {
+            rule: "U2 typing_changes_only_the_draft",
+            places: vec![Place::Draft, Place::DraftError],
+            effects: vec![],
+        },
+        Event::SubmitPressed { key } => Footprint {
+            rule: "U3 submitting_changes_only_the_draft",
+            places: vec![
+                Place::Draft,
+                Place::DraftError,
+                Place::Request(next),
+                Place::NextRequest,
+            ],
+            effects: draft_title(before)
+                .map(|title| request(ApiCall::CreateTodo { title, key: *key }))
+                .into_iter()
+                .collect(),
+        },
+        Event::CompletePressed { id, key } => Footprint {
+            rule: "U4 ticking_changes_only_its_request",
+            places: vec![Place::Request(next), Place::NextRequest],
+            effects: vec![request(ApiCall::CompleteTodo { id: *id, key: *key })],
+        },
+        Event::HttpDone { id, result } => {
+            let done = Place::Request(*id);
+            match before.pending.get(id) {
+                Some(Pending::List) => Footprint {
+                    rule: "U5 list_response_changes_only_the_list",
+                    places: vec![done, Place::List, Place::Banner],
+                    effects: vec![],
+                },
+                Some(Pending::Create) if matches!(result, ApiResult::Created) => Footprint {
+                    rule: "U6 create_response_changes_only_the_banner",
+                    places: vec![
+                        done,
+                        Place::Banner,
+                        Place::List,
+                        Place::Request(next),
+                        Place::NextRequest,
+                    ],
+                    effects: vec![request(ApiCall::ListTodos)],
+                },
+                Some(Pending::Create) => Footprint {
+                    rule: "U6 create_response_changes_only_the_banner",
+                    places: vec![done, Place::Banner],
+                    effects: vec![],
+                },
+                Some(Pending::Complete(todo)) => Footprint {
+                    rule: "U7 completion_response_changes_only_its_todo",
+                    places: if matches!(result, ApiResult::Completed) {
+                        vec![done, Place::Done(*todo), Place::Banner]
+                    } else {
+                        vec![done, Place::Banner]
+                    },
+                    effects: vec![],
+                },
+                None => Footprint {
+                    rule: "U8 stale_response_changes_nothing",
+                    places: vec![],
+                    effects: vec![],
+                },
+            }
+        }
+    }
+}
+
+/// The model with every place of `places` blanked out: what an event with this footprint must
+/// leave exactly as it was.
+fn outside(m: &Model, places: &[Place]) -> Model {
+    let mut rest = m.clone();
+    for place in places {
+        match place {
+            Place::List => rest.todos = Remote::NotAsked,
+            Place::Done(id) => {
+                if let Remote::Loaded(items) = &mut rest.todos {
+                    for t in items.iter_mut().filter(|t| t.id == *id) {
+                        t.done = false;
+                    }
+                }
+            }
+            Place::Draft => rest.draft = Draft::default(),
+            Place::DraftError => rest.show_draft_error = false,
+            Place::Request(id) => {
+                rest.pending.remove(id);
+            }
+            Place::NextRequest => rest.next_request = 0,
+            Place::Banner => rest.banner = None,
+        }
+    }
+    rest
+}
+
+/// The frame check behind every `U…` property: the model is equal before and after once the
+/// footprint's places are blanked out in both, and every effect returned is one the footprint
+/// lists, no more often than it lists it.
+///
+/// * U1 – Opening the screen or refreshing changes only the list (it may start loading) and
+///   starts at most one list request.
+/// * U2 – Typing changes only the draft and whether its error is shown, and asks for nothing.
+/// * U3 – Pressing "add" changes only the draft and its error, and starts at most one create
+///   request, with exactly what was typed and this press's key.
+/// * U4 – Ticking a todo changes nothing but starting at most one completion request for it.
+/// * U5 – A list response changes only that request (no longer pending), the list and the
+///   banner, and asks for nothing.
+/// * U6 – A create response changes only that request and the banner; a successful one also
+///   starts at most one list reload (the list may show its spinner).
+/// * U7 – A completion response changes only that request and the banner, and a successful one
+///   also that todo's status; it asks for nothing.
+/// * U8 – A response nobody is waiting for changes nothing and asks for nothing.
+#[must_use]
+pub fn changes_only(
+    footprint: &Footprint,
+    before: &Model,
+    after: &Model,
+    effects: &[Effect],
+) -> bool {
+    let count = |list: &[Effect], e: &Effect| list.iter().filter(|x| *x == e).count();
+    outside(before, &footprint.places) == outside(after, &footprint.places)
+        && effects
+            .iter()
+            .all(|e| count(effects, e) <= count(&footprint.effects, e))
+}
+
 // ───────────── Everything together ─────────────
 
 /// Judges one step of an implementation. `Err` names the first violated property.
@@ -288,6 +449,7 @@ pub fn failed_load_stops_spinner(before: &Model, event: &Event, after: &Model) -
 /// The identifier and name of the violated property.
 pub fn check_step(update: Update, before: &Model, event: &Event) -> Result<(), &'static str> {
     let (after, effects) = update(before.clone(), event);
+    let frame = footprint(before, event);
     let checks: [(bool, &'static str); 19] = [
         (pending_ids_issued(&after), "I1 pending_ids_issued"),
         (no_duplicate_requests(&after), "I2 no_duplicate_requests"),
@@ -298,10 +460,6 @@ pub fn check_step(update: Update, before: &Model, event: &Event) -> Result<(), &
         (
             creates_what_user_typed(before, event, &effects),
             "P2 creates_what_user_typed",
-        ),
-        (
-            stale_responses_ignored(before, event, &after, &effects),
-            "P3 stale_responses_ignored",
         ),
         (
             effects_are_tracked(before, &after, &effects),
@@ -339,8 +497,8 @@ pub fn check_step(update: Update, before: &Model, event: &Event) -> Result<(), &
         ),
         (complete_works(before, event, &effects), "F7 complete_works"),
         (
-            completion_marks_only_its_todo(before, event, &after),
-            "F8 completion_marks_only_its_todo",
+            completion_marks_its_todo(before, event, &after),
+            "F8 completion_marks_its_todo",
         ),
         (
             first_load_shows_spinner(before, &after, &effects),
@@ -350,6 +508,7 @@ pub fn check_step(update: Update, before: &Model, event: &Event) -> Result<(), &
             failed_load_stops_spinner(before, event, &after),
             "F10 failed_load_stops_spinner",
         ),
+        (changes_only(&frame, before, &after, &effects), frame.rule),
     ];
     match checks.iter().find(|(ok, _)| !ok) {
         Some((_, name)) => Err(name),

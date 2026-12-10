@@ -3,9 +3,10 @@ zdack project (this repository contains a zdack.toml). Load the `zdack` skill fo
 - Shells (HTTP, DB, UI, bindings) parse input, call the core, render output, execute effects. No decisions.
 - Complete mediation: every read and every write goes through the core. Shells never read or change state themselves.
 - Decide and commit are atomic by construction: decide gets only &State/&Facts; state changes only by applying events inside the core; a decision is committed only by the transaction it was made in.
+- No side effect the spec does not name: every command and event declares its frame (footprint in spec.rs); everything outside it stays unchanged.
 - Raw input enters as Untrusted<T> and becomes a domain type only by parsing. Secrets are Secret<T>.
 - Invalid states must be unrepresentable: newtypes, enums with data, capabilities, witnesses, typestate.
 - spec.rs is the contract. Every change to it needs the user's explicit approval: show the change in plain words first.
 - Never weaken lints, tests, scripts/verify.sh or the spec to get green. Exceptions only as #[expect(lint, reason = "...")].
-- New behaviour: spec first (I/P/F properties + teeth test, red), then types, logic, checks, shell (green).
+- New behaviour: spec first (I/P/F/U properties + teeth test, red), then types, logic, checks, shell (green).
 - Done means scripts/verify.sh is green. Report what is guaranteed by types, exhaustively checked, symbolically proven, only tested, and unproven.

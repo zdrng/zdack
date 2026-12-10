@@ -11,7 +11,7 @@
 use crate::auth::{Actor, Authenticated, Sessions};
 use crate::ledger::{Claim, Divergence, Entry, Ledger, replay};
 use crate::logic::{
-    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all, decide,
+    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply, apply_all, decide,
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
@@ -247,6 +247,143 @@ fn spec_has_teeth() {
     assert_caught(
         "query_tells_foreign_apart",
         check_with(decide, broken_query_tells_foreign_apart),
+    );
+}
+
+// ───────────── The frame has teeth ─────────────
+// Each broken implementation below does what was asked and one thing more that the spec does not
+// name. Every P and F property still holds; the command's frame property must catch it.
+
+/// A whole step as an implementation performs it: what it decided, and the state it left.
+fn check_steps(
+    step: impl Fn(&State, &Envelope) -> (Outcome, State),
+) -> Result<Stats, Failure<State, Envelope>> {
+    explore(
+        State::default(),
+        &all_envelopes(),
+        BOUNDS,
+        |s, env| step(s, env).1,
+        |s, env| {
+            let (out, after) = step(s, env);
+            spec::check_commit(s, env, &out, &after).map_err(Into::into)
+        },
+    )
+}
+
+/// The real `decide`, committed with the given `apply`.
+fn decided_and_applied_by(
+    apply: fn(State, &Event) -> State,
+    s: &State,
+    env: &Envelope,
+) -> (Outcome, State) {
+    let out = decide(s, env);
+    let after = match &out {
+        Ok(events) => events.iter().fold(s.clone(), apply),
+        Err(_) => s.clone(),
+    };
+    (out, after)
+}
+
+/// "Complete all": completing a todo also completes the requester's other open todos.
+fn broken_completes_siblings(s: &State, env: &Envelope) -> Outcome {
+    let mut events = decide(s, env)?;
+    if let Request::User(who, UserCmd::Complete { id }) = &env.request {
+        if !events.is_empty() {
+            let siblings = s
+                .todos
+                .iter()
+                .filter(|(other, t)| *other != id && t.owner == who.user() && !t.done);
+            for (other, _) in siblings {
+                events.push(Event::new(EventKind::Completed {
+                    id: *other,
+                    by: who.user(),
+                }));
+            }
+        }
+    }
+    Ok(events)
+}
+
+/// Swallows a refusal: a complete or delete of a foreign or missing todo is "accepted" with
+/// nothing but its key, so a retry later is silently a no-op.
+fn broken_swallows_refusal(s: &State, env: &Envelope) -> Outcome {
+    match decide(s, env) {
+        Err(DecideError::NotFound) => Ok(vec![Event::new(EventKind::KeyUsed { key: env.key })]),
+        other @ (Ok(_) | Err(DecideError::IdSpaceExhausted)) => other,
+    }
+}
+
+/// Completing marks the title as well as the status ("✓ t").
+fn broken_apply_retitles(s: State, e: &Event) -> State {
+    let mut s = apply(s, e);
+    if let EventKind::Completed { id, .. } = e.kind() {
+        if let Some(t) = s.todos.get_mut(id) {
+            t.title = Untrusted::new("✓ t".to_owned()).parse().unwrap();
+        }
+    }
+    s
+}
+
+/// Counts requests in the ID counter: every recorded key also advances `next_id`.
+fn broken_apply_counts_requests(s: State, e: &Event) -> State {
+    let mut s = apply(s, e);
+    if let EventKind::KeyUsed { .. } = e.kind() {
+        s.next_id = s.next_id.saturating_add(1);
+    }
+    s
+}
+
+/// A store that writes the key into its table of used keys before deciding, and keeps it when
+/// the request is refused.
+fn store_keeps_refused_key(s: &State, env: &Envelope) -> (Outcome, State) {
+    let (out, mut after) = decided_and_applied_by(apply, s, env);
+    if out.is_err() {
+        after.used_keys.insert(env.key);
+    }
+    (out, after)
+}
+
+/// A store that takes an ID from its sequence before deciding, and does not give it back when
+/// the request is refused (as a database sequence is not rolled back).
+fn store_burns_an_id_on_refusal(s: &State, env: &Envelope) -> (Outcome, State) {
+    let (out, mut after) = decided_and_applied_by(apply, s, env);
+    if out.is_err() {
+        after.next_id = after.next_id.saturating_add(1);
+    }
+    (out, after)
+}
+
+#[test]
+fn frame_has_teeth() {
+    assert_caught_by(
+        "completes_siblings: touches another todo",
+        "U2",
+        check_with(broken_completes_siblings, query),
+    );
+    assert_caught_by(
+        "apply_retitles: changes another field of the same todo",
+        "U2",
+        check_steps(|s, env| decided_and_applied_by(broken_apply_retitles, s, env)),
+    );
+    assert_caught_by(
+        "apply_counts_requests: bumps a counter on a log",
+        "U4",
+        check_steps(|s, env| decided_and_applied_by(broken_apply_counts_requests, s, env)),
+    );
+    assert_caught_by(
+        "swallows_refusal: records the key of a refused request",
+        "U5",
+        check_with(broken_swallows_refusal, query),
+    );
+    assert_caught_by(
+        "store_keeps_refused_key: records the key of a rejected request",
+        "U5",
+        check_steps(store_keeps_refused_key),
+    );
+    assert_caught_by(
+        "store_burns_an_id_on_refusal: bumps a counter on a rejected request",
+        "U5",
+        check_steps(store_burns_an_id_on_refusal),
     );
 }
 
