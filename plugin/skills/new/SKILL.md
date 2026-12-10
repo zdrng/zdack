@@ -26,6 +26,7 @@ If not given in the arguments, ask once:
   - no server → delete `crates/server-core`, `crates/server-shell`
   - no app → delete `crates/app-core`, `crates/bindings`, `crates/bindgen`, `apps/`
 - Update `zdack.toml` (`crates = [...]`) to the remaining core crates. Keep `domain` and `testkit` always.
+- Keep `[zdack] version` in `zdack.toml` as the template has it: that is the installed zdack version, the one this project is aligned with. `/zdack:upgrade` compares against it later.
 - Set package names/descriptions if the user wants their own names; keep the directory layout.
 - Keep `AGENTS.md` (the project rules, read by Codex, Copilot CLI, OpenCode and Mistral Vibe) and the one-line `CLAUDE.md` and `GEMINI.md` that point to it.
 - Make `scripts/verify.sh` executable. Initialize git if the directory is not a repository, with a `.gitignore` containing `/target` and `mutants.out*`.

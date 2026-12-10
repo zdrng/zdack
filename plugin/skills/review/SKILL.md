@@ -12,6 +12,8 @@ Focus: $ARGUMENTS
 
 Read-only until the user accepts the plan. Do not change code in this step.
 
+If the project already has a `zdack.toml` whose `[zdack] version` is older than the installed zdack (or has none), say so and suggest `/zdack:upgrade` for the changes zdack made since; this review covers the rest.
+
 ## 1. Inventory
 
 - Languages and layout. zdack requires a **Rust core**; for a non-Rust backend the plan starts by extracting one area into a new Rust core behind the existing API.
@@ -52,7 +54,7 @@ Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · p
 Phases, ordered by risk reduction per effort. **Every phase ends with a green build and can be the last one.** For each phase: goal, concrete steps (with files), done-criterion, rough size (S/M/L).
 
 Default skeleton, adapt to the findings:
-0. **Safety net** – `zdack.toml`, `scripts/verify.sh`, `cargo-deny`, CI running it.
+0. **Safety net** – `zdack.toml` (with `[zdack] version` set to the installed zdack version, from the template's `zdack.toml`), `scripts/verify.sh`, `cargo-deny`, CI running it.
 1. **Lints** – adopt the zdack lint set as warnings, fix by category (most dangerous first: panics, arithmetic, casts), then switch to deny. No mass `#[expect]`.
 2. **Vocabulary** – a `domain` crate with `Untrusted`, `Secret`, typed IDs, units, the first newtypes; push parsing to the boundary.
 3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F, model check, teeth test.

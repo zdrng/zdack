@@ -79,6 +79,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
+| Bring a zdack project up to the installed zdack version, one migration note at a time; every change ends green | `/zdack:upgrade [version]` | `/zdack-upgrade` | skill `upgrade` |
 
 The main `zdack` skill loads for Rust work in any repository that contains a `zdack.toml`. In OpenCode the rules and the paths of all skills are added to the system prompt instead.
 
@@ -88,7 +89,7 @@ All hooks are silent outside repositories with a `zdack.toml`.
 
 | Hook | Effect |
 |---|---|
-| Session start | Injects the compact rule set |
+| Session start | Injects the compact rule set, and one line when the project's zdack version differs from the installed one (older: run `/zdack:upgrade`; newer: update zdack) |
 | Spec protection | Any edit to a `spec.rs` needs your approval, including edits through shell commands and patches |
 | Rule protection | Edits to `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of any `Cargo.toml` need your approval |
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
@@ -125,7 +126,23 @@ plugin/                 a self-contained Claude Code, Codex and Copilot CLI plug
 .agents/plugins/        Codex marketplace → plugin/
 ```
 
+`scripts/build.py` also stamps the version from `zdack.json` into two sources: the engine's `VERSION` line and `[zdack] version` in `template/zdack.toml`. Bump the version only in `zdack.json`.
+
 The engine is called as `zdack_hooks.py <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `create`, `str_replace_editor`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
+
+## Versions and migration notes
+
+`/zdack:new` copies the template once; afterwards a project goes its own way. Its `zdack.toml` records the zdack version it is aligned with (`[zdack] version`; a project without it counts as 0.2.0, the first published version), and the session-start hook says when the installed zdack is newer or older. `/zdack:upgrade` brings a project forward: there is deliberately no migration script or codemod, because projects diverge too much. The agent reads the Markdown migration notes of every version between the project's and the installed one (`skills/upgrade/migrations/<version>.md`, shipped with every adapter) and applies them oldest first, one change at a time, each ending with `scripts/verify.sh` green.
+
+**Rule for maintainers:** every change to the template, `rules.md` or the patterns and references that existing projects should adopt adds a section to the migration note of the version being prepared (create `skills/upgrade/migrations/<next version>.md` with the first such change, and bump `zdack.json` in the same release). Each section says:
+
+- **What and why** – the change and the reason;
+- **Already there?** – concrete things to look for, so a project that adopted it in its own form is recognized;
+- **Steps** – for a project that diverged from the template, with pointers to the template files and references to read;
+- **Protected files** – which ones it touches (they go through the normal approval flow);
+- **Done when** – `scripts/verify.sh` green, plus anything to observe.
+
+Upkeep that only the template itself needed (re-blessed compile-fail fixtures for a new compiler, a lockfile bump) is advice at the end of the note, not a section.
 
 ## Tests
 

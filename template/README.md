@@ -3,7 +3,7 @@
 Created from the zdack template. A todo app that shows every zdack pattern end to end; replace it feature by feature with `/zdack:spec` and `/zdack:feature`.
 
 ```
-zdack.toml               core crates + allowed dependencies (hooks activate here)
+zdack.toml               zdack version, core crates + allowed dependencies (hooks activate here)
 crates/
   domain/                Untrusted, Secret, typed IDs, Title, NonEmpty, Cents, IdempotencyKey
   server-core/           decide/apply, spec.rs (I1, P1–P9, F1–F4), model check, teeth test, Kani

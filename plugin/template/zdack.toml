@@ -1,5 +1,11 @@
 # Marks this repository as a zdack project. The zdack hooks only activate where this file exists.
 
+[zdack]
+# The zdack version this project is aligned with: /zdack:new writes the installed version, and
+# /zdack:upgrade raises it after applying that version's migration notes. Without it, a project
+# counts as 0.2.0, the first published version.
+version = "0.3.0"
+
 [core]
 # Provable crates: no_std, no runtime dependencies except other core crates.
 crates = ["domain", "server-core", "app-core"]
