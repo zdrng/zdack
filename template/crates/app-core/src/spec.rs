@@ -17,6 +17,14 @@
 //! this device, so there is no other user whose data could show. The server core's N1 and N2
 //! cover what the server tells this user.
 //!
+//! Stale answers: answers can arrive in another order than their requests were sent. A list that
+//! was asked for before a change the app has since confirmed (a create, a completion, a reopen)
+//! may be older than that change. The app knows the order of its own requests (their IDs), so it
+//! never shows such a list (P10); it asks for the list again, once (F13, U11). This is about the
+//! app's own changes only: the server never tells the app anything it did not ask for, so a
+//! change made elsewhere (another device, another user of a shared list) shows only after the
+//! next refresh or reload.
+//!
 //! Validation, as in the server core: every property returns a [`Verdict`] (`NotApplicable` when
 //! its premise does not hold), and the model checker fails on a property that never applied in
 //! the explored world (vacuous). Every kind of event comes to every kind of reaction
@@ -78,6 +86,39 @@ const fn about(p: Pending) -> About {
 pub fn no_duplicate_requests(m: &Model) -> Verdict {
     let count = |a: About| m.pending.values().filter(|p| about(**p) == a).count();
     Verdict::every(m.pending.values().map(|p| count(about(*p)) <= 1))
+}
+
+/// I3 – The latest confirmed change is never ahead of the request counter: every request the app
+/// sends from now on comes after every change it has confirmed.
+#[must_use]
+pub fn last_change_issued(m: &Model) -> Verdict {
+    Verdict::of(m.last_change <= m.next_request)
+}
+
+/// Whether the request with this ID was sent before the latest change the app confirmed.
+fn sent_before_last_change(m: &Model, id: RequestId) -> bool {
+    id.get() < m.last_change
+}
+
+/// Whether `event` confirms a change the app asked for: a create, completion or reopen in flight
+/// answered with its success.
+fn confirms_a_change(before: &Model, event: &Event) -> bool {
+    let Event::HttpDone { id, result } = event else {
+        return false;
+    };
+    matches!(
+        (before.pending.get(id), result),
+        (Some(Pending::Create), ApiResult::Created)
+            | (Some(Pending::Complete(_)), ApiResult::Completed)
+            | (Some(Pending::Reopen(_)), ApiResult::Reopened)
+    )
+}
+
+/// Whether `event` is a list answer to a list request in flight that was sent before the latest
+/// confirmed change: a stale list.
+fn stale_list(before: &Model, event: &Event) -> bool {
+    matches!(event, Event::HttpDone { id, result: ApiResult::Todos(_) }
+        if before.pending.get(id) == Some(&Pending::List) && sent_before_last_change(before, *id))
 }
 
 /// Whether this todo is loaded with this status.
@@ -167,6 +208,23 @@ pub fn loaded_data_is_kept(before: &Model, after: &Model) -> Verdict {
     )
 }
 
+/// P9 – A confirmed change is remembered: once a create, completion or reopen is confirmed,
+/// every request sent so far counts as sent before it, and none sent later does.
+#[must_use]
+pub fn confirmations_are_recorded(before: &Model, event: &Event, after: &Model) -> Verdict {
+    Verdict::when(
+        confirms_a_change(before, event),
+        after.last_change == before.next_request,
+    )
+}
+
+/// P10 – The screen never shows a list older than a change the app has already confirmed: a
+/// list answer to a request sent before the latest confirmed change leaves the list as it was.
+#[must_use]
+pub fn no_stale_list_shown(before: &Model, event: &Event, after: &Model) -> Verdict {
+    Verdict::when(stale_list(before, event), after.todos == before.todos)
+}
+
 // ───────────── Progress ─────────────
 
 /// F1 – A valid draft is sent exactly once and the input is cleared.
@@ -202,7 +260,8 @@ pub fn invalid_submit_explains(
     )
 }
 
-/// F3 – A loaded list is shown exactly as received.
+/// F3 – A loaded list is shown exactly as received, unless it was asked for before the latest
+/// confirmed change (then P10 and F13).
 #[must_use]
 pub fn list_is_shown(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone {
@@ -222,8 +281,22 @@ pub fn list_is_shown(before: &Model, event: &Event, after: &Model) -> Verdict {
         .map(|t| (t.id, t.title.as_str().into(), t.done))
         .collect();
     Verdict::when(
-        before.pending.get(id) == Some(&Pending::List),
+        before.pending.get(id) == Some(&Pending::List) && !sent_before_last_change(before, *id),
         shown == received,
+    )
+}
+
+/// F13 – A list answer to a request sent before the latest confirmed change asks for the list
+/// again (once: U11). With F4 (a created todo reloads the list), F8 and F12 (a confirmed
+/// completion or reopen marks its todo), this is the progress half of P10: after a confirmed
+/// change, and with no further event but the answers, the list the screen ends up showing was
+/// asked for after the change or has it marked: it contains the change. Checked over every reachable state by
+/// `model_check::confirmed_changes_end_in_a_fresh_list`.
+#[must_use]
+pub fn stale_list_is_reloaded(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    Verdict::when(
+        stale_list(before, event) && before.next_request != u64::MAX,
+        calls(effects).any(|c| *c == ApiCall::ListTodos),
     )
 }
 
@@ -396,11 +469,13 @@ pub enum Place {
     NextRequest,
     /// The error banner.
     Banner,
+    /// The moment of the latest confirmed change (which requests were sent before it).
+    LastChange,
 }
 
 /// The frame properties, one per kind of arm of [`footprint`]. Listed so that the model checker
 /// reports one it never reaches as vacuous; a rule missing here is still checked.
-pub const FRAMES: [&str; 10] = [U1, U2, U3, U4, U5, U6, U7, U8, U9, U10];
+pub const FRAMES: [&str; 11] = [U1, U2, U3, U4, U5, U6, U7, U8, U9, U10, U11];
 const U1: &str = "U1 loading_changes_only_the_list";
 const U2: &str = "U2 typing_changes_only_the_draft";
 const U3: &str = "U3 submitting_changes_only_the_draft";
@@ -411,6 +486,7 @@ const U7: &str = "U7 completion_response_changes_only_its_todo";
 const U8: &str = "U8 stale_response_changes_nothing";
 const U9: &str = "U9 unticking_changes_only_its_request";
 const U10: &str = "U10 reopen_response_changes_only_its_todo";
+const U11: &str = "U11 stale_list_response_changes_only_its_reload";
 
 /// What one event may change: the frame property that names it, its places, and the effects it
 /// may ask for (each at most once).
@@ -468,6 +544,11 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
         Event::HttpDone { id, result } => {
             let done = Place::Request(*id);
             match before.pending.get(id) {
+                Some(Pending::List) if stale_list(before, event) => Footprint {
+                    rule: U11,
+                    places: vec![done, Place::Request(next), Place::NextRequest],
+                    effects: vec![request(ApiCall::ListTodos)],
+                },
                 Some(Pending::List) => Footprint {
                     rule: U5,
                     places: vec![done, Place::List, Place::Banner],
@@ -478,6 +559,7 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                     places: vec![
                         done,
                         Place::Banner,
+                        Place::LastChange,
                         Place::List,
                         Place::Request(next),
                         Place::NextRequest,
@@ -492,7 +574,7 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                 Some(Pending::Complete(todo)) => Footprint {
                     rule: U7,
                     places: if matches!(result, ApiResult::Completed) {
-                        vec![done, Place::Done(*todo), Place::Banner]
+                        vec![done, Place::Done(*todo), Place::Banner, Place::LastChange]
                     } else {
                         vec![done, Place::Banner]
                     },
@@ -501,7 +583,7 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                 Some(Pending::Reopen(todo)) => Footprint {
                     rule: U10,
                     places: if matches!(result, ApiResult::Reopened) {
-                        vec![done, Place::Done(*todo), Place::Banner]
+                        vec![done, Place::Done(*todo), Place::Banner, Place::LastChange]
                     } else {
                         vec![done, Place::Banner]
                     },
@@ -538,6 +620,7 @@ fn outside(m: &Model, places: &[Place]) -> Model {
             }
             Place::NextRequest => rest.next_request = 0,
             Place::Banner => rest.banner = None,
+            Place::LastChange => rest.last_change = 0,
         }
     }
     rest
@@ -554,15 +637,19 @@ fn outside(m: &Model, places: &[Place]) -> Model {
 ///   request, with exactly what was typed and this press's key.
 /// * U4 – Ticking a todo changes nothing but starting at most one completion request for it.
 /// * U5 – A list response changes only that request (no longer pending), the list and the
-///   banner, and asks for nothing.
+///   banner, and asks for nothing (a stale list answer: U11).
 /// * U6 – A create response changes only that request and the banner; a successful one also
-///   starts at most one list reload (the list may show its spinner).
+///   records the confirmed change and starts at most one list reload (the list may show its
+///   spinner).
 /// * U7 – A completion response changes only that request and the banner, and a successful one
-///   also that todo's status; it asks for nothing.
+///   also that todo's status and the record of the confirmed change; it asks for nothing.
 /// * U8 – A response nobody is waiting for changes nothing and asks for nothing.
 /// * U9 – Unticking a todo changes nothing but starting at most one reopen request for it.
 /// * U10 – A reopen response changes only that request and the banner, and a successful one
-///   also that todo's status; it asks for nothing.
+///   also that todo's status and the record of the confirmed change; it asks for nothing.
+/// * U11 – A list answer to a request sent before the latest confirmed change changes only that
+///   request (no longer pending) and starts at most one list reload; the list and the banner
+///   stay as they were.
 #[must_use]
 pub fn changes_only(
     footprint: &Footprint,
@@ -713,8 +800,9 @@ const X3: &str = "X3 add_asks_only_for_a_create";
 /// X4 – Ticking a todo either asks for its completion or does nothing at all; unticking one either
 /// asks for its reopen or does nothing at all.
 const X4: &str = "X4 ticking_asks_for_its_change_or_nothing";
-/// X5 – A response asks for nothing, except a successful create, which asks for the list.
-const X5: &str = "X5 only_a_created_todo_reloads_the_list";
+/// X5 – A response asks for nothing, except a successful create and a stale list (F13), which
+/// ask for the list.
+const X5: &str = "X5 only_a_created_todo_or_a_stale_list_reloads_the_list";
 
 /// What a kind of event can never come to, by its `X…` statement; `None`: it can, and the model
 /// checker must reach it. Exhaustive, without a catch-all: a new event or result does not compile
@@ -737,17 +825,14 @@ pub const fn ruled_out(input: Input, reaction: Reaction) -> Option<&'static str>
         | (SubmitPressed, Ignored | Changed | Asks(Create))
         | (CompletePressed, Ignored | Asks(Complete))
         | (ReopenPressed, Ignored | Asks(Reopen))
-        | (Response(Created), Asks(List)) => None,
+        | (Response(Created | Todos), Asks(List)) => None,
         (DraftChanged, Asks(List | Create | Complete | Reopen)) => Some(X1),
         (Started | RefreshPressed, Changed | Asks(Create | Complete | Reopen)) => Some(X2),
         (SubmitPressed, Asks(List | Complete | Reopen)) => Some(X3),
         (CompletePressed, Changed | Asks(List | Create | Reopen))
         | (ReopenPressed, Changed | Asks(List | Create | Complete)) => Some(X4),
-        (
-            Response(Todos | Completed | Reopened | Failed),
-            Asks(List | Create | Complete | Reopen),
-        )
-        | (Response(Created), Asks(Create | Complete | Reopen)) => Some(X5),
+        (Response(Completed | Reopened | Failed), Asks(List | Create | Complete | Reopen))
+        | (Response(Created | Todos), Asks(Create | Complete | Reopen)) => Some(X5),
     }
 }
 
@@ -766,7 +851,20 @@ pub struct Intended {
 
 /// Every question answered "intended". The catalogue lists these as answered, and fails on a note
 /// whose question no longer comes up (the behaviour changed: the note is stale).
-pub const INTENDED: &[Intended] = &[];
+pub const INTENDED: &[Intended] = &[
+    Intended {
+        question: "ignored opening the screen",
+        answer: "A list load is already running in the background and brings the current list; \
+                 a second one would ask for the same. That nothing on screen shows the \
+                 background load is accepted.",
+    },
+    Intended {
+        question: "ignored refreshing",
+        answer: "A list load is already running in the background and brings the current list; \
+                 a second one would ask for the same. That nothing on screen shows the \
+                 background load is accepted.",
+    },
+];
 
 // ───────────── Everything together ─────────────
 
@@ -794,9 +892,22 @@ pub fn judge_step(
         .iter()
         .filter(|rule| **rule != frame.rule)
         .map(|rule| (Verdict::NotApplicable, *rule));
-    let checks: [(Verdict, &'static str); 22] = [
+    let checks: [(Verdict, &'static str); 26] = [
         (pending_ids_issued(after), "I1 pending_ids_issued"),
         (no_duplicate_requests(after), "I2 no_duplicate_requests"),
+        (last_change_issued(after), "I3 last_change_issued"),
+        (
+            confirmations_are_recorded(before, event, after),
+            "P9 confirmations_are_recorded",
+        ),
+        (
+            no_stale_list_shown(before, event, after),
+            "P10 no_stale_list_shown",
+        ),
+        (
+            stale_list_is_reloaded(before, event, effects),
+            "F13 stale_list_is_reloaded",
+        ),
         (
             no_double_submit(before, event, effects),
             "P1 no_double_submit",

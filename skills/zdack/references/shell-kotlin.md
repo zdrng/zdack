@@ -10,6 +10,7 @@ The Kotlin shell renders, forwards and executes. Nothing else. The template's
 | Draw `Screen` exactly as received | Decide whether a button is enabled or input is valid |
 | Send `UiEvent`s for user actions | Filter, sort or transform business data |
 | Execute `HttpEffect`s, map status codes to `CallResult` | Retry with a new idempotency key |
+| Send every `CallResult` back, in the order it arrives | Cancel, drop or reorder answers (the core decides which are stale) |
 | Generate random UUIDs for idempotency keys | Keep its own copy of business state |
 | Platform concerns: navigation, permissions, storage of the auth token | Call the server outside an `HttpEffect` |
 

@@ -46,6 +46,13 @@ impl RequestId {
     pub const fn get(self) -> u64 {
         self.0
     }
+
+    /// Whether this request was sent before the moment the request counter stood at `counter`:
+    /// IDs are issued in order, so exactly the lower ones were.
+    #[must_use]
+    pub const fn sent_before(self, counter: u64) -> bool {
+        self.0 < counter
+    }
 }
 
 /// A todo as the app knows it.
@@ -204,6 +211,10 @@ pub struct Model {
     pub(crate) show_draft_error: bool,
     pub(crate) pending: BTreeMap<RequestId, Pending>,
     pub(crate) next_request: u64,
+    /// The request counter when the app last confirmed a change (a create, a completion or a
+    /// reopen): every request with a lower ID was sent before that change, so a list it brings
+    /// may not contain it (stale).
+    pub(crate) last_change: u64,
     pub(crate) banner: Option<ApiFailure>,
 }
 

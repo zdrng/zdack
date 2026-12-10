@@ -46,6 +46,7 @@ cargo run -p bindgen --bin uniffi-bindgen -- generate \
 ## Rules
 
 - No logic in `bindings`: translation only. If a translation needs a decision, the decision belongs in `app-core`.
+- Every answer goes back as `HttpDone`, late or out of order ones too: the shell never cancels, drops or reorders them. Whether an answer is stale (a list asked for before a change the core has since confirmed) is the core's decision, from the order of its request IDs (`references/patterns.md`, section 16).
 - FFI records are plain: `String`, integers, `bool`, `Vec`, `Option`, enums. Strict types stay inside Rust.
 - `dispatch` returns `Err(BridgeError)` only for shell bugs (e.g. a malformed key), never for user mistakes – those are part of the `Screen`.
 - Mutex poisoning is recovered (`unwrap_or_else(PoisonError::into_inner)`); the model is always valid because `update` is total.

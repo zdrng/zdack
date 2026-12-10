@@ -323,11 +323,12 @@ pub enum Event  { …, HttpDone { id: RequestId, result: ApiResult } }   // … 
 ```
 
 - Pending requests are tracked by `RequestId`; a response nobody waits for is ignored.
+- **Stale answers.** Answers can arrive in another order than their requests left. IDs are issued in order, so the core knows which request came first: on every confirmed change (a create, completion or reopen) it records the counter (`Model::last_change`), and a list answer to a request with a lower ID (`RequestId::sent_before`) is stale: it may lack the change. A stale list is not shown; the core asks for the list once more instead. A change confirmed while a list load is in flight starts no reload of its own (at most one list load is in flight): that load comes back stale and reloads. Spec: P9 (a confirmation is recorded), P10 (the screen never shows a list older than a change the app has confirmed), F13 (a stale list is reloaded), frame U11 (at most one reload, the list and banner stay), I3; `model_check::confirmed_changes_end_in_a_fresh_list` answers everything in flight from every reachable state and checks that the screen ends with a list asked for after the latest change. This is client-side ordering only, no server push: a change made elsewhere shows after the next refresh. The shell must deliver every answer, late ones included (`references/bridge.md`).
 - `ApiCall::CreateTodo { title: Title, .. }` – a create cannot carry an invalid title (trybuild case).
 - `ViewModel::can_submit` is a spec property: "the button is enabled exactly when pressing it does something".
 - The shell supplies randomness (idempotency keys) and time as event data.
 
-App spec examples: no double submit, creates what the user typed, every effect tracked, loaded data never thrown away, a failed first load stops the spinner. Frames (pattern 21): typing changes only the draft; a stale response changes nothing; each event asks for no effect but the ones its footprint lists.
+App spec examples: no double submit, creates what the user typed, every effect tracked, loaded data never thrown away, no list older than a confirmed change shown, a failed first load stops the spinner. Frames (pattern 21): typing changes only the draft; a response nobody waits for changes nothing; a stale list changes only its reload; each event asks for no effect but the ones its footprint lists.
 
 ## 17. Negative proofs with `trybuild`
 

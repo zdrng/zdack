@@ -248,8 +248,87 @@ fn broken_trusts_stale(mut m: Model, e: &Event) -> (Model, Vec<Effect>) {
     update(m, e)
 }
 
+/// Whether `e` answers a list request of `m` with a list.
+fn list_answer(m: &Model, e: &Event) -> Option<(RequestId, Vec<TodoItem>)> {
+    match e {
+        Event::HttpDone {
+            id,
+            result: ApiResult::Todos(items),
+        } if m.pending.get(id) == Some(&Pending::List) => Some((*id, items.clone())),
+        Event::Started
+        | Event::RefreshPressed
+        | Event::DraftChanged(_)
+        | Event::SubmitPressed { .. }
+        | Event::CompletePressed { .. }
+        | Event::ReopenPressed { .. }
+        | Event::HttpDone { .. } => None,
+    }
+}
+
+/// The core before stale answers were handled: every list answer is shown, even one asked for
+/// before a change the app has since confirmed (the completed todo shows as open again).
+fn broken_shows_stale_list(mut m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    if let Some((id, items)) = list_answer(&m, e) {
+        m.pending.remove(&id);
+        m.todos = Remote::Loaded(items);
+        m.banner = None;
+        return (m, vec![]);
+    }
+    update(m, e)
+}
+
+/// Discards a stale list but never asks for a fresh one: the list on screen may lack a todo the
+/// app created.
+fn broken_never_reloads(mut m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    if let Some((id, _)) = list_answer(&m, e) {
+        if id.sent_before(m.last_change) {
+            m.pending.remove(&id);
+            return (m, vec![]);
+        }
+    }
+    update(m, e)
+}
+
+/// A double fetch: a stale list asks for its reload twice.
+fn broken_stale_reloads_twice(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let stale = list_answer(&m, e).is_some_and(|(id, _)| id.sent_before(m.last_change));
+    let (m, effects) = update(m, e);
+    if stale {
+        let twice = effects.iter().chain(&effects).cloned().collect();
+        return (m, twice);
+    }
+    (m, effects)
+}
+
+/// Forgets a confirmed completion: the list asked for before it is not recognized as stale.
+fn broken_forgets_confirmation(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let before = m.last_change;
+    let completed = matches!(e, Event::HttpDone { id, result: ApiResult::Completed }
+        if matches!(m.pending.get(id), Some(Pending::Complete(_))));
+    let (mut m, effects) = update(m, e);
+    if completed {
+        m.last_change = before;
+    }
+    (m, effects)
+}
+
 #[test]
 fn spec_has_teeth() {
+    assert_caught_by(
+        "shows_stale_list: a list asked for before a confirmed completion is shown",
+        "P10",
+        check_with(broken_shows_stale_list),
+    );
+    assert_caught_by(
+        "never_reloads: a stale list is discarded and nothing reloads",
+        "F13",
+        check_with(broken_never_reloads),
+    );
+    assert_caught_by(
+        "forgets_confirmation: a confirmed completion is not recorded",
+        "P9",
+        check_with(broken_forgets_confirmation),
+    );
     assert_caught("noop", check_with(broken_noop));
     assert_caught("double_submit", check_with(broken_double_submit));
     assert_caught("wrong_title", check_with(broken_wrong_title));
@@ -363,6 +442,132 @@ fn frame_has_teeth() {
         "reloads_twice: an extra effect",
         "U6",
         check_with(broken_reloads_twice),
+    );
+    assert_caught_by(
+        "stale_reloads_twice: an extra effect",
+        "U11",
+        check_with(broken_stale_reloads_twice),
+    );
+}
+
+// ───────────── After a confirmed change, the list ends up fresh (F13) ─────────────
+
+/// The answer the server gives to a request in flight, if it does what was asked.
+fn success(kind: Pending) -> ApiResult {
+    match kind {
+        Pending::List => ApiResult::Todos(vec![item(false)]),
+        Pending::Create => ApiResult::Created,
+        Pending::Complete(_) => ApiResult::Completed,
+        Pending::Reopen(_) => ApiResult::Reopened,
+    }
+}
+
+/// How answering everything in flight ends, with success and in one order (oldest or newest
+/// request first), when the user does nothing more: `Some(true)` if every list owed was shown,
+/// `Some(false)` if a list owed is never shown, `None` if the answers do not run out within
+/// `rounds`. A list is owed when a create is confirmed, and when a completion or reopen is
+/// confirmed while a list is in flight (that list may be older than the change); it is shown when
+/// a list asked for after the latest confirmed change arrives and the screen shows it. The
+/// moment of each confirmation during the run is recorded here, not read from the app.
+fn settles(update: Update, start: &Model, newest_first: bool, rounds: usize) -> Option<bool> {
+    let mut m = start.clone();
+    let mut mark = start.last_change;
+    let mut owed = start
+        .pending
+        .iter()
+        .any(|(id, kind)| *kind == Pending::List && id.get() < mark);
+    for _ in 0..rounds {
+        let next = if newest_first {
+            m.pending.iter().next_back()
+        } else {
+            m.pending.iter().next()
+        };
+        let Some((id, kind)) = next.map(|(id, kind)| (*id, *kind)) else {
+            return Some(!owed);
+        };
+        let result = success(kind);
+        let answer = Event::HttpDone {
+            id,
+            result: result.clone(),
+        };
+        let at = m.next_request;
+        m = update(m, &answer).0;
+        match kind {
+            Pending::List => {
+                if id.get() >= mark && m.todos == Remote::Loaded(success_items(&result)) {
+                    owed = false;
+                }
+            }
+            Pending::Create => {
+                mark = at;
+                owed = true;
+            }
+            Pending::Complete(_) | Pending::Reopen(_) => {
+                mark = at;
+                owed = owed || m.is_pending(Pending::List);
+            }
+        }
+    }
+    None
+}
+
+/// The items of a list answer (none for any other answer).
+fn success_items(result: &ApiResult) -> Vec<TodoItem> {
+    match result {
+        ApiResult::Todos(items) => items.clone(),
+        ApiResult::Created | ApiResult::Completed | ApiResult::Reopened | ApiResult::Failed(_) => {
+            vec![]
+        }
+    }
+}
+
+/// The first reachable state from which a list owed after a confirmed change is never shown, or
+/// the answers never run out, in either order: its trace.
+fn stale_list_left(update: Update) -> Option<Vec<Event>> {
+    let worlds = match testkit::reachable(Model::default(), &all_events(), BOUNDS, |m, e| {
+        update(m.clone(), e).0
+    }) {
+        Ok(worlds) => worlds,
+        Err(failure) => panic!("the world: {failure:?}"),
+    };
+    worlds.into_iter().find_map(|world| {
+        let rounds = world
+            .state
+            .pending
+            .len()
+            .saturating_mul(2)
+            .saturating_add(2);
+        [false, true]
+            .into_iter()
+            .any(|newest_first| settles(update, &world.state, newest_first, rounds) != Some(true))
+            .then_some(world.trace)
+    })
+}
+
+/// F13 over the whole world, bounded: from every reachable state, once every request in flight
+/// is answered with success (oldest or newest first) and the user does nothing more, the answers
+/// run out and the screen ends with a list asked for after the latest confirmed change. (A
+/// completion or reopen with no list in flight is marked on the list itself, F8 and F12.)
+#[test]
+fn confirmed_changes_end_in_a_fresh_list() {
+    assert_eq!(
+        stale_list_left(update),
+        None,
+        "a stale list stays on screen"
+    );
+}
+
+/// The check above has teeth: an app that shows a stale list, and one that never reloads after
+/// one, each leave a stale list on screen.
+#[test]
+fn fresh_list_check_has_teeth() {
+    assert!(
+        stale_list_left(broken_shows_stale_list).is_some(),
+        "shows_stale_list not caught"
+    );
+    assert!(
+        stale_list_left(broken_never_reloads).is_some(),
+        "never_reloads not caught"
     );
 }
 

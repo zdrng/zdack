@@ -64,7 +64,7 @@ pub fn update(mut m: Model, event: &Event) -> (Model, Vec<Effect>) {
         }
         Event::HttpDone { id, result } => match m.pending.remove(id) {
             None => vec![], // stale or unknown response: ignore
-            Some(kind) => finish(&mut m, kind, result),
+            Some(kind) => finish(&mut m, *id, kind, result),
         },
     };
     (m, effects)
@@ -100,26 +100,34 @@ fn start(m: &mut Model, kind: Pending, call: ApiCall) -> Vec<Effect> {
     vec![Effect::Http { id, call }]
 }
 
-/// A confirmed status change: this todo is `done` (or open) in the loaded list, and the banner
-/// goes.
+/// A change the app asked for is confirmed: every request sent so far was sent before it (a list
+/// one brings may not contain it), and the banner goes.
+fn confirmed(m: &mut Model) {
+    m.last_change = m.next_request;
+    m.banner = None;
+}
+
+/// A confirmed status change: this todo is `done` (or open) in the loaded list.
 fn mark(m: &mut Model, id: TodoId, done: bool) {
     if let Remote::Loaded(items) = &mut m.todos {
         for t in items.iter_mut().filter(|t| t.id == id) {
             t.done = done;
         }
     }
-    m.banner = None;
+    confirmed(m);
 }
 
-fn finish(m: &mut Model, kind: Pending, result: &ApiResult) -> Vec<Effect> {
+fn finish(m: &mut Model, request: RequestId, kind: Pending, result: &ApiResult) -> Vec<Effect> {
     match (kind, result) {
+        // Asked for before a change confirmed since: it may lack the change. Ask again instead.
+        (Pending::List, ApiResult::Todos(_)) if request.sent_before(m.last_change) => load_list(m),
         (Pending::List, ApiResult::Todos(items)) => {
             m.todos = Remote::Loaded(items.clone());
             m.banner = None;
             vec![]
         }
         (Pending::Create, ApiResult::Created) => {
-            m.banner = None;
+            confirmed(m);
             load_list(m)
         }
         (Pending::Complete(id), ApiResult::Completed) => {

@@ -7,7 +7,24 @@
 //! shows that `update` uses them correctly; whole `update` steps over the `BTreeMap` of
 //! pending requests are its job, not Kani's.
 
+use crate::model::RequestId;
 use crate::update::issue_request;
+
+/// I3, P10 and F13, for EVERY counter and EVERY moment of a confirmed change no later than it:
+/// a request issued now never counts as sent before that change (a reload is never stale), and a
+/// request counts as sent before a change confirmed at counter `next` exactly when its ID is
+/// below `next`, i.e. exactly when it was issued before the change.
+#[kani::proof]
+fn a_request_is_stale_exactly_when_it_was_sent_before_the_change() {
+    let next: u64 = kani::any();
+    let change: u64 = kani::any();
+    kani::assume(change <= next);
+    if let Some((id, _)) = issue_request(next) {
+        assert!(!id.sent_before(change));
+    }
+    let earlier: u64 = kani::any();
+    assert!(RequestId::from_raw(earlier).sent_before(next) == (earlier < next));
+}
 
 /// I1 and "every effect is tracked", for EVERY counter value: a request receives exactly the
 /// counter as its ID and the counter moves above it, so every pending ID stays below the

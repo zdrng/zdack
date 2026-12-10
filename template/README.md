@@ -7,7 +7,7 @@ zdack.toml               zdack version, core crates + allowed dependencies (hook
 crates/
   domain/                Untrusted, Secret, typed IDs, Title, NonEmpty, Cents, IdempotencyKey
   server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P12, F1–F9, U1–U6, N1–N2, D1, X1–X5), model checks (with vacuity and outcome coverage), teeth tests, Kani, incident.rs (log lines as tests), catalogue.rs (outcomes and open questions)
-  app-core/              update/view, spec.rs (I1–I2, P1–P8, F1–F12, U1–U10, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
+  app-core/              update/view, spec.rs (I1–I3, P1–P10, F1–F13, U1–U11, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
   server-shell/          axum HTTP shell (Idempotency-Key header, bearer tokens, a replayable JSON request log, JSON-lines journal, `replay`)
   bindings/              UniFFI bridge → Kotlin/Swift
   bindgen/               uniffi-bindgen tool (build time only)
