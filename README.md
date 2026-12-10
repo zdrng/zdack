@@ -134,6 +134,8 @@ python3 -m unittest discover -s tests        # engine, every agent's payloads an
 python3 tests/e2e/run.py                     # the real agent CLIs against a scripted model
 ```
 
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust, cargo-deny, cargo-mutants, Python), pinned by `flake.lock`. Kani is not included.
+
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
