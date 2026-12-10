@@ -4,7 +4,7 @@ The core is deterministic: the same state and the same envelope give the same re
 
 ## 1. The determinism contract
 
-- The core never reads a clock, a random source, the environment or the network. It cannot, because it is `no_std`.
+- The core never reads a clock, a random source, the environment or the network. It cannot, because it is `no_std`, and `verify.sh` checks the compiled core too: linked into one WebAssembly module, it must import nothing (`tooling.md`, "The core imports nothing").
 - Anything like that is an input. The shell reads the clock and puts the time into the `Envelope`. IDs from outside, random tokens and feature flags go in the same way.
 - `no_std` does not mean no collections. The core uses `alloc`: `Vec`, `String`, `Box`, `BTreeMap`, `BTreeSet`. The shell binary supplies the allocator. Use `BTreeMap`, never `HashMap`. `HashMap` needs OS randomness, and its iteration order differs between runs.
 

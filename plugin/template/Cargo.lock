@@ -292,6 +292,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-probe"
+version = "0.1.0"
+dependencies = [
+ "app-core",
+ "domain",
+ "server-core",
+]
+
+[[package]]
 name = "domain"
 version = "0.1.0"
 dependencies = [

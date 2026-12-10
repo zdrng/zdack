@@ -4,7 +4,7 @@
 
 zdack makes an AI coding agent build applications whose rules are enforced by the Rust compiler, an exhaustive model checker and a symbolic prover, instead of by code review. You read the specification. The machines check the code against it.
 
-Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std`, a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
+Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std` (and compiled to WebAssembly it imports nothing, which `verify.sh` checks), a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
 
 It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one hook engine, a thin adapter per agent.
 
@@ -152,7 +152,7 @@ python3 tests/e2e/run.py                     # the real agent CLIs against a scr
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
-With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust, cargo-deny, cargo-mutants, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` standard library, `lld`, wasm-tools, cargo-deny, cargo-mutants, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
@@ -162,6 +162,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 |---|---|---|
 | Types | rustc, capabilities, witnesses, typestate, trybuild | invalid states are unrepresentable |
 | Strictness | clippy lint set, `no_std` cores | no panics, no silent overflow, no hidden inputs |
+| Binary purity | the cores as one `wasm32v1-none` module (`crates/core-probe`), wasm-tools | the compiled core and its dependencies import nothing: no way to a clock, randomness, files, the network or the environment |
 | Model checking | `testkit::explore`, `testkit::noninterference` + teeth tests | every state of a small world, and every pair of states one user cannot tell apart; the spec has teeth |
 | Properties | proptest | parsers and arithmetic for random inputs |
 | Symbolic | Kani | all values of a type (bounded loops) |
@@ -176,6 +177,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
 - The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim and the completed todo in `server-core`, and the request counter in `app-core`, fourteen harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
+- "The core imports nothing" is a fact about one WebAssembly build of the core, covering the code its probe's exports reach (every entry point the shells use, kept in step by hand; the core crates themselves are checked against `zdack.toml`). It shows that this code has no way to call the outside; it says nothing about the native build the shells link, about the shells, or about what the core computes.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach.
 - Noninterference covers what the core tells a user. Timing, response sizes, headers and log lines are the shell's and unproven.
 

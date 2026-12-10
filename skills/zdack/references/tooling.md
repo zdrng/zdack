@@ -10,6 +10,7 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 |---|---|---|---|---|
 | 0 | Types | rustc + patterns from `patterns.md` | invalid states are unrepresentable | low, on every build |
 | 1 | Strictness | clippy lints, `no_std` core, `overflow-checks` | no panics, no silent overflows, no hidden inputs | low |
+| 1b | Binary purity | `crates/core-probe` for `wasm32v1-none` + wasm-tools | the compiled core, with every dependency, imports nothing: it has no way to reach a clock, randomness, files, the network or the environment | low, about a second |
 | 2 | Tests | proptest, trybuild, boundary tests | properties for many inputs; type guarantees stay in place | medium |
 | 3 | Model checking | `testkit::explore`, `testkit::noninterference` (`model_check.rs`) + teeth tests | **all** states of a small world, and all pairs of them one user cannot tell apart; the spec rejects broken implementations | medium |
 | 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
@@ -30,8 +31,18 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 
 - Template `Cargo.toml`: lint set (panics, arithmetic, wildcards, `#[allow]` forbidden)
 - Template `clippy.toml`: hidden inputs forbidden (`SystemTime::now`, `env::var`), `HashMap` forbidden
-- Core crates (listed in `zdack.toml`): `#![cfg_attr(not(test), no_std)]` + no runtime dependencies except other core crates → I/O is **technically impossible**
+- Core crates (listed in `zdack.toml`): `#![cfg_attr(not(test), no_std)]` + no runtime dependencies except other core crates + `unsafe` forbidden → no source-level way to I/O (and the binary check below confirms it for the compiled core)
 - `[profile.release] overflow-checks = true`
+
+### The core imports nothing (WebAssembly)
+
+`no_std`, the dependency list and the lints are checked in the source. The binary check looks at what the compiler actually produced. In a WebAssembly module every capability is an explicit **import**: a clock, randomness, a file, a socket, an environment variable, a logger, another module's memory. A module with zero imports can only compute on its own memory and return values to whoever calls it.
+
+- **The probe.** `crates/core-probe` (`cdylib`, not shipped, never run) depends on every core crate and on nothing else, and exports functions named after them (`domain_values`, `server_core_write`, `server_core_read`, `app_core_step`) that call the shells' entry points: `Sessions`, `Ledger::transact`/`Tx::decide`/`Tx::commit`, `Ledger::query`, `needs`/`answer`, `Ledger::restore`, `Rerun`, `update`, `view`, the domain parsers and `Cents`. Every input comes from the exports' parameters, and every variant is picked by one, so the optimizer cannot fold the calls away. It brings what a `no_std` module needs without imports: a panic handler that executes `unreachable`, and a bump allocator over the `memory.grow` instruction. Its lint table is the workspace's, word for word, except `unsafe_code = "deny"` (its two pieces of glue, `#[unsafe(no_mangle)]` exports and the `GlobalAlloc` impl, carry `#[expect(unsafe_code, reason = "…")]`; `forbid` cannot be lifted) and `unused_crate_dependencies = "deny"`.
+- **The target.** `wasm32v1-none` has no `std` at all, so a core crate or any of its dependencies that needs `std` fails to build ("can't find crate for `std`"). On this target an `extern` function without a WebAssembly import module is a link error ("undefined symbol"); one with `#[link(wasm_import_module = "…")]`, as `wasm-bindgen` and the WASI bindings declare theirs, is an import. Both fail the step.
+- **`verify.sh`, step "Core imports nothing"** (normal and `--full`, not `--quick`; about a second after the first build): builds a throwaway module whose dependency reads a clock through an import and requires the check to report it (the teeth); checks that the probe depends on exactly the crates in `zdack.toml`, exports a function named after each, and keeps the workspace's lints; builds the probe (and runs clippy on it for that target); lists its imports with `wasm-tools print`, cross-checked against the import count `wasm-tools objdump` reports, and fails naming every import. A missing `wasm-tools`, target or linker is an error, never a skip.
+- **What it shows.** The compiled core and its whole dependency closure, as far as the probe's exports reach it, have no way to call the outside: every effect must leave as a return value (the app core's `Effect`s, the server's events and views).
+- **What it does not show.** Core code that no export reaches is not in the module (add a call for every new public entry point). It says nothing about the native build's linkage (the shells link the core with `std` and the platform's libraries), about the shells, or about what the core computes (that is the spec's job). Memory tricks through `unsafe` are excluded by the lints, not by this check; a module that loops forever or traps still imports nothing.
 
 ## C. Boundaries: generate types instead of writing them
 
@@ -103,7 +114,8 @@ Everything coming from outside is translated **once**, at the boundary, into str
 ## Installation (one-time)
 
 ```bash
-cargo install --locked cargo-deny cargo-mutants
+cargo install --locked cargo-deny cargo-mutants wasm-tools
+rustup target add wasm32v1-none                              # the core as WebAssembly (the Nix shell's rustc has it)
 cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC; not in nixpkgs
 cargo install --locked sqlx-cli --no-default-features --features postgres   # if using sqlx
 ```

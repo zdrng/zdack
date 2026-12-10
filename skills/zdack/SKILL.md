@@ -26,11 +26,13 @@ crates/
   bindings/              UniFFI bridge: app-core → Kotlin/Swift. No decisions.
   bindgen/               build-time tool that generates the Kotlin/Swift code
   testkit/               model checker (dev-dependency only)
+  core-probe/            every core crate in one WebAssembly module (not shipped, never run)
 apps/android/            Kotlin/Compose shell: renders the Screen, runs effects
 scripts/verify.sh        Definition of Done
 ```
 
 - **The core is always Rust.** Core crates are `#![cfg_attr(not(test), no_std)]`, have no runtime dependencies except other core crates, and contain all business logic.
+- **The core can do no I/O, checked twice.** At the source: `no_std`, no dependencies outside `allowed-deps`, `unsafe` forbidden (`verify.sh`, "Core purity"). In the binary: `crates/core-probe` links every core crate into one WebAssembly module for `wasm32v1-none`, a target without `std`, and the module must have **zero imports** (`verify.sh`, "Core imports nothing"). In WebAssembly every way out (clock, randomness, files, network, environment, a logger) is an import, so a module without imports can only compute and hand its results back. That covers the core's whole dependency closure as compiled, including any crate added to `allowed-deps`. It covers only the code the probe's exports reach: **a new public entry point of a core crate gets a call in `core-probe`**, and a new core crate a dependency and an export named after it (`verify.sh` checks both against `zdack.toml`). It says nothing about the native build, about shells, or about what the core computes.
 - **Shells are free to choose** (axum, Compose, React, Leptos …) and stay dumb: parse input, call the core, render output, execute effects.
 - **Server core:** `decide(&State, &Envelope) -> Result<Vec<Event>, Error>` (read-only) and `apply(State, &Event) -> State` (by value) for writes, `query(&State, &QueryEnvelope) -> Result<View, QueryError>` for reads. All three are crate-private: shells hold a core-owned `Ledger` and write through `ledger.transact(|tx| { let d = tx.decide(&env); tx.commit(d, persist) })`, read through `ledger.query`, and start with `Ledger::restore(journal)`.
 - **App core (Elm-style):** `update(Model, &Event) -> (Model, Vec<Effect>)` and `view(&Model) -> ViewModel`. Effects (HTTP calls) are **data**; the shell executes them and sends the result back as an event.

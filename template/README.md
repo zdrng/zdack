@@ -12,6 +12,7 @@ crates/
   bindings/              UniFFI bridge → Kotlin/Swift
   bindgen/               uniffi-bindgen tool (build time only)
   testkit/               breadth-first model checker with shortest counterexamples, and a two-run noninterference check
+  core-probe/            the core crates as one WebAssembly module that must import nothing (not shipped, never run)
 apps/android/            Kotlin/Compose shell (renders Screen, executes effects)
 scripts/verify.sh        Definition of Done
 ```
@@ -19,7 +20,7 @@ scripts/verify.sh        Definition of Done
 ## Run
 
 ```bash
-scripts/verify.sh              # format, lints, core purity, tests, docs, bridge, cargo-deny, Kani if installed
+scripts/verify.sh              # format, lints, core purity, core imports nothing (WebAssembly), tests, docs, bridge, cargo-deny, Kani if installed
 scripts/verify.sh --full       # + Kani mandatory + mutation testing
 cargo run -p server-shell      # http://127.0.0.1:3000, tokens: alice-token, bob-token
 cargo run -p server-shell -- --journal todos.jsonl   # the same, persisted and restored on restart

@@ -25,17 +25,18 @@ If not given in the arguments, ask once:
 - Remove what was not chosen:
   - no server → delete `crates/server-core`, `crates/server-shell`
   - no app → delete `crates/app-core`, `crates/bindings`, `crates/bindgen`, `apps/`
-- Update `zdack.toml` (`crates = [...]`) to the remaining core crates. Keep `domain` and `testkit` always.
+- Update `zdack.toml` (`crates = [...]`) to the remaining core crates. Keep `domain`, `testkit` and `core-probe` always.
+- `crates/core-probe` links the core crates into one WebAssembly module that must import nothing. For a removed core crate, remove its dependency from the probe's `Cargo.toml` and its function and export from `src/lib.rs` (`server_core_write`/`server_core_read`, or `app_core_step`); keep the probe's lint table and its glue (`mod wasm`) unchanged.
 - Keep `[zdack] version` in `zdack.toml` as the template has it: that is the installed zdack version, the one this project is aligned with. `/zdack:upgrade` compares against it later.
 - Set package names/descriptions if the user wants their own names; keep the directory layout.
 - Keep `AGENTS.md` (the project rules, read by Codex, Copilot CLI, OpenCode and Mistral Vibe) and the one-line `CLAUDE.md` and `GEMINI.md` that point to it.
 - Make `scripts/verify.sh` executable. Initialize git if the directory is not a repository, with a `.gitignore` containing `/target` and `mutants.out*`.
 
-If stripping to a skeleton: reduce `spec.rs` files to the header comment, an empty `check_step` list and the `Decide`/`Update` type; reduce the state machines to a single `Noop` input; keep `testkit`, the lints and all tooling. Keep `domain` patterns (`Untrusted`, `Secret`, IDs, `NonEmpty`, `Cents`, `IdempotencyKey`) – they are the vocabulary.
+If stripping to a skeleton: reduce `spec.rs` files to the header comment, an empty `check_step` list and the `Decide`/`Update` type; reduce the state machines to a single `Noop` input; reduce the probe's exports to calls of what remains (every core crate keeps at least one export named after it); keep `testkit`, the lints and all tooling. Keep `domain` patterns (`Untrusted`, `Secret`, IDs, `NonEmpty`, `Cents`, `IdempotencyKey`) – they are the vocabulary.
 
 ## 3. Verify
 
-Run `scripts/verify.sh`. It must be green before the first line of business logic. Note which tools are missing (`cargo-deny`, Kani, `cargo-mutants`) and give the install commands.
+Run `scripts/verify.sh`. It must be green before the first line of business logic. Note which tools are missing (`cargo-deny`, `wasm-tools` and the `wasm32v1-none` target, Kani, `cargo-mutants`) and give the install commands (`references/tooling.md`, "Installation"; the zdack Nix dev shell has all but Kani).
 
 ## 4. Report
 

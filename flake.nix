@@ -42,6 +42,11 @@
                 cargo-deny
                 cargo-mutants
                 git # cargo-deny fetches the RustSec advisory database with it
+                # verify.sh "Core imports nothing": nixpkgs' rustc already ships the standard
+                # library for wasm32v1-none and links WebAssembly with `lld`; wasm-tools lists the
+                # module's imports and exports.
+                lld
+                wasm-tools
                 # Hook engine, its tests and scripts/build.py (the hooks need python3 >= 3.9).
                 python3
                 # Runs the hook tests on Python 3.9, the minimum the README promises (nixpkgs no

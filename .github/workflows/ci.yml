@@ -45,7 +45,8 @@ jobs:
             template/target
           key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
-      # Normal mode: formatting, lints, core purity, tests, docs, bridge and supply chain
+      # Normal mode: formatting, lints, core purity, the core as a WebAssembly module with zero
+      # imports (the shell's rustc, lld and wasm-tools), tests, docs, bridge and supply chain
       # (cargo-deny). Kani is not in nixpkgs and not installed here; verify.sh reports it as
       # skipped (it is mandatory only with --full).
       - name: Definition of Done
