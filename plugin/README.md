@@ -1,4 +1,4 @@
-# zdack for Claude Code and Codex
+# zdack for Claude Code, Codex and Copilot CLI
 
 Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.
 

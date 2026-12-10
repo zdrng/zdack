@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test of the zdack hooks inside the real agent CLIs, driven by a scripted model.
 
-    python3 tests/e2e/run.py [claude] [codex] [gemini] [opencode] [vibe]
+    python3 tests/e2e/run.py [claude] [codex] [copilot] [gemini] [opencode] [vibe]
 
 Each harness runs in its own throwaway HOME, installs zdack the way the README says, and
 talks to mock_llm.py instead of a real model, so no account or API key is needed. The
@@ -9,7 +9,7 @@ model's moves are scripted (write the spec, edit a crate, finish); the test then
 what the harness and the hooks did with them. `cargo` and `scripts/verify.sh` are stubs
 whose result each scenario chooses, so a run takes seconds, not a Rust build.
 
-Needs the CLIs on PATH (claude, codex, gemini, opencode, vibe) or a command in
+Needs the CLIs on PATH (claude, codex, copilot, gemini, opencode, vibe) or a command in
 ZDACK_E2E_<HARNESS> (e.g. ZDACK_E2E_CLAUDE="npx -y @anthropic-ai/claude-code").
 
 Scenarios:
@@ -228,6 +228,40 @@ class Codex(Harness):
         return {**super().env(), "MOCK_KEY": "e2e"}
 
 
+class Copilot(Harness):
+    name = "copilot"
+
+    def edit(self, path: Path, old: str, new: str) -> list[dict]:
+        args = {"path": str(path), "old_str": old, "new_str": new}
+        return [{"view": {"path": str(path)}}, {"edit": args, "str_replace_editor": {"command": "str_replace", **args}}]
+
+    def write_spec(self, content: str) -> list[dict]:
+        return self.edit(self.spec, self.spec.read_text(), content)
+
+    def edit_logic(self) -> list[dict]:
+        return self.edit(self.logic, "pub fn f() {}", "pub fn g() {}")
+
+    def setup(self) -> None:
+        for args in (["plugin", "marketplace", "add", str(REPO)], ["plugin", "install", "zdack@zdack"]):
+            subprocess.run([*self.cli, *args], env=self.env(), capture_output=True, check=True, timeout=TIMEOUT)
+
+    def argv(self, prompt: str, resume: bool) -> list[str]:
+        return ["--allow-all", "--no-ask-user", "--no-auto-update", *(["--continue"] if resume else []), "-p", prompt]
+
+    def env(self) -> dict:
+        # Offline BYOK mode: no GitHub login, the model is the mock's OpenAI chat completions endpoint.
+        keep = {k: v for k, v in super().env().items() if not k.startswith(("COPILOT", "GH_", "GITHUB_"))}
+        return {
+            **keep,
+            "COPILOT_HOME": str(self.home / ".copilot"),
+            "COPILOT_OFFLINE": "true",
+            "COPILOT_PROVIDER_BASE_URL": f"http://127.0.0.1:{self.mock.port}/v1",
+            "COPILOT_PROVIDER_TYPE": "openai",
+            "COPILOT_PROVIDER_API_KEY": "e2e",
+            "COPILOT_MODEL": "m",
+        }
+
+
 class Gemini(Harness):
     name = "gemini"
 
@@ -332,7 +366,7 @@ class Vibe(Harness):
         return [*(["-c"] if resume else []), "-p", prompt]
 
 
-HARNESSES = {h.name: h for h in (Claude, Codex, Gemini, OpenCode, Vibe)}
+HARNESSES = {h.name: h for h in (Claude, Codex, Copilot, Gemini, OpenCode, Vibe)}
 
 
 # ───────────────────────────── scenarios ─────────────────────────────

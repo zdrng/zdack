@@ -27,7 +27,7 @@ If not given in the arguments, ask once:
   - no app → delete `crates/app-core`, `crates/bindings`, `crates/bindgen`, `apps/`
 - Update `zdack.toml` (`crates = [...]`) to the remaining core crates. Keep `domain` and `testkit` always.
 - Set package names/descriptions if the user wants their own names; keep the directory layout.
-- Keep `AGENTS.md` (the project rules, read by Codex, OpenCode and Mistral Vibe) and the one-line `CLAUDE.md` and `GEMINI.md` that point to it.
+- Keep `AGENTS.md` (the project rules, read by Codex, Copilot CLI, OpenCode and Mistral Vibe) and the one-line `CLAUDE.md` and `GEMINI.md` that point to it.
 - Make `scripts/verify.sh` executable. Initialize git if the directory is not a repository, with a `.gitignore` containing `/target` and `mutants.out*`.
 
 If stripping to a skeleton: reduce `spec.rs` files to the header comment, an empty `check_step` list and the `Decide`/`Update` type; reduce the state machines to a single `Noop` input; keep `testkit`, the lints and all tooling. Keep `domain` patterns (`Untrusted`, `Secret`, IDs, `NonEmpty`, `Cents`, `IdempotencyKey`) – they are the vocabulary.

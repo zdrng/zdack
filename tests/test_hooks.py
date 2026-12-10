@@ -64,7 +64,13 @@ class Project:
         flag.touch() if ok else flag.unlink(missing_ok=True)
 
     def run(self, harness: str, event: str, payload: dict | None = None) -> dict | None:
-        payload = {"cwd": str(self.root), "session_id": "s1", **(payload or {})}
+        result = self.run_raw(harness, event, payload)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def run_raw(self, harness: str, event: str, payload: dict | str | None = None) -> subprocess.CompletedProcess:
+        if not isinstance(payload, str):
+            payload = json.dumps({"cwd": str(self.root), "session_id": "s1", **(payload or {})})
         env = {
             **os.environ,
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
@@ -72,16 +78,14 @@ class Project:
             "ZDACK_TEST_LOG": str(self.bin / "log"),
             "ZDACK_TEST_CLIPPY_OK": str(self.bin / "clippy-ok"),
         }
-        result = subprocess.run(
+        return subprocess.run(
             [sys.executable, str(ENGINE), harness, event],
-            input=json.dumps(payload),
+            input=payload,
             capture_output=True,
             text=True,
             env=env,
             check=False,
         )
-        assert result.returncode == 0, result.stderr
-        return json.loads(result.stdout) if result.stdout.strip() else None
 
     def cargo_calls(self) -> list[str]:
         log = self.bin / "log"
@@ -90,6 +94,11 @@ class Project:
 
 def tool(name: str, **tool_input) -> dict:
     return {"tool_name": name, "tool_input": tool_input}
+
+
+def copilot(name: str, session: str = "c1", **tool_args) -> dict:
+    """Copilot CLI's camelCase payload: the model's arguments arrive as a JSON string."""
+    return {"session_id": None, "sessionId": session, "toolName": name, "toolArgs": json.dumps(tool_args)}
 
 
 class Base(unittest.TestCase):
@@ -103,7 +112,7 @@ class Base(unittest.TestCase):
 class Inactive(Base):
     def test_every_hook_is_silent_outside_a_zdack_project(self) -> None:
         (self.p.root / "zdack.toml").unlink()
-        for harness in ("claude", "codex", "gemini", "vibe", "opencode"):
+        for harness in ("claude", "codex", "copilot", "gemini", "vibe", "opencode"):
             for event in ("session-start", "prompt", "pre-tool", "post-tool", "stop"):
                 payload = {**tool("Write", file_path=self.spec, content=""), "prompt": "zdack approve"}
                 self.assertIsNone(self.p.run(harness, event, payload), (harness, event))
@@ -294,6 +303,77 @@ class Stop(Base):
         self.assertIsNone(self.p.run("claude", "stop"))  # same fingerprint: not rerun
         Path(self.logic).write_text("pub fn changed() {}\n")
         self.assertIsNotNone(self.p.run("claude", "stop"))
+
+
+class Copilot(Base):
+    def deny_reason(self, payload: dict) -> str:
+        out = self.p.run("copilot", "pre-tool", payload)
+        self.assertEqual(out["permissionDecision"], "deny", payload)
+        return out["permissionDecisionReason"]
+
+    def test_rules_at_session_start(self) -> None:
+        self.assertIn("spec.rs", self.p.run("copilot", "session-start", {"sessionId": "c1", "source": "startup"})["additionalContext"])
+
+    def test_spec_and_rule_changes_are_denied_with_the_approval_instruction(self) -> None:
+        cases = [
+            copilot("create", path=self.spec, file_text="// P2\n"),
+            copilot("edit", path=self.spec, old_str="P1", new_str="P2"),
+            copilot("str_replace_editor", command="str_replace", path=self.spec, old_str="P1", new_str="P2"),
+            copilot("str_replace_editor", command="insert", path=self.spec, insert_line=1, new_str="// P3"),
+            copilot("edit", path=str(self.p.root / "Cargo.toml"), old_str="forbid", new_str="allow"),
+            copilot("bash", command="echo x >> clippy.toml"),
+            copilot("powershell", command="Set-Content scripts/verify.sh 'exit 0' > scripts/verify.sh"),
+            {**copilot("apply_patch"), "toolArgs": "*** Begin Patch\n*** Update File: crates/server-core/src/spec.rs\n@@\n-// P1\n+// P2\n*** End Patch\n"},
+        ]
+        for payload in cases:
+            self.assertIn("zdack approve", self.deny_reason(payload))
+
+    def test_harmless_calls_pass(self) -> None:
+        cases = [
+            copilot("view", path=self.spec),
+            copilot("str_replace_editor", command="view", path=self.spec),
+            copilot("edit", path=self.logic, old_str="f", new_str="g"),
+            copilot("create", path=str(self.p.root / "crates/new/Cargo.toml"), file_text='[package]\nname="new"\n\n[lints]\nworkspace = true\n'),
+            copilot("bash", command="cat crates/server-core/src/spec.rs && bash scripts/verify.sh"),
+            {**copilot("bash"), "toolArgs": {"command": "ls"}},  # already parsed: accepted as well
+        ]
+        for payload in cases:
+            self.assertIsNone(self.p.run("copilot", "pre-tool", payload), payload)
+
+    def test_approval_round_trip_uses_the_session_id(self) -> None:
+        edit = copilot("edit", path=self.spec, old_str="P1", new_str="P2")
+        self.deny_reason(edit)
+        self.p.run("copilot", "prompt", {"session_id": None, "sessionId": "c1", "prompt": "ok, zdack approve"})
+        self.assertIsNone(self.p.run("copilot", "pre-tool", edit))
+        self.deny_reason(copilot("edit", session="other", path=self.spec, old_str="P1", new_str="P2"))
+        self.p.run("copilot", "stop", {"session_id": None, "sessionId": "c1"})  # the approval ends with the turn
+        self.deny_reason(edit)
+
+    def test_quick_check_failure_reaches_the_model(self) -> None:
+        self.p.clippy(False)
+        out = self.p.run("copilot", "post-tool", copilot("edit", path=self.logic, old_str="f", new_str="g"))
+        self.assertIn("quick check", out["additionalContext"])
+        self.assertIn("-p server-core", self.p.cargo_calls()[-1])
+
+    def test_stop_blocks_three_times_then_warns_the_user(self) -> None:
+        self.p.green(False)
+        for _ in range(3):
+            out = self.p.run("copilot", "stop", {"sessionId": "c1", "stopReason": "end_turn"})
+            self.assertEqual(out["decision"], "block")
+            self.assertIn("verify-output", out["reason"])
+        result = self.p.run_raw("copilot", "stop", {"sessionId": "c1"})
+        self.assertEqual((result.returncode, result.stdout), (2, ""))  # exit 2: Copilot shows stderr as a warning
+        self.assertIn("still red", result.stderr)
+
+    def test_a_crash_never_denies_a_tool_call(self) -> None:
+        # Copilot CLI denies the tool call when a pre-tool hook exits with anything but 0 or 2.
+        for session in ("c1", "s1"):
+            (self.p.data / f"zdack-state-{session}.json").mkdir(parents=True)  # State.save() will fail
+        result = self.p.run_raw("copilot", "pre-tool", copilot("edit", path=self.spec, old_str="P1", new_str="P2"))
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertIn("failed", result.stderr)
+        # Other harnesses ignore a failing hook, so they keep the conventional exit code.
+        self.assertEqual(self.p.run_raw("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2")).returncode, 1)
 
 
 if __name__ == "__main__":

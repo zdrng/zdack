@@ -6,7 +6,7 @@ zdack makes an AI coding agent build applications whose rules are enforced by th
 
 Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std`, a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
 
-It works in five agents: **Claude Code, Codex, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one hook engine, a thin adapter per agent.
+It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one hook engine, a thin adapter per agent.
 
 ## What you get
 
@@ -37,6 +37,15 @@ codex plugin add zdack@zdack
 
 Then start `codex`, open `/hooks` and trust the five zdack hooks. Codex runs no plugin hook you have not reviewed.
 
+**GitHub Copilot CLI**
+
+```
+copilot plugin marketplace add zdrng/zdack
+copilot plugin install zdack@zdack
+```
+
+Update with `copilot plugin update zdack`.
+
 **Gemini CLI**
 
 ```
@@ -63,7 +72,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 
 ## Commands
 
-| Step | Claude Code, Gemini CLI, Vibe | OpenCode | Codex |
+| Step | Claude Code, Copilot CLI, Gemini CLI, Vibe | OpenCode | Codex |
 |---|---|---|---|
 | Create a project from the template, green from the first minute | `/zdack:new [dir] [shells]` | `/zdack-new` | skill `new` |
 | Specification first: I/P/F properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
@@ -85,14 +94,14 @@ All hooks are silent outside repositories with a `zdack.toml`.
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
 | Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
 
-**How approval works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open, so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
+**How approval works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open in every mode (Copilot CLI's turns into a plain refusal in `copilot -p`), so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
 
-| | Claude Code | Codex | Gemini CLI | OpenCode | Mistral Vibe |
-|---|---|---|---|---|---|
-| Rules at session start | ✓ | ✓ | ✓ | ✓ (system prompt) | ✓ |
-| Spec and rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
-| Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Stop gate | ✓ | ✓ | ✓ | ✓ in the TUI and server; not in `opencode run` | ✓ |
+| | Claude Code | Codex | Copilot CLI | Gemini CLI | OpenCode | Mistral Vibe |
+|---|---|---|---|---|---|---|
+| Rules at session start | ✓ | ✓ | ✓ | ✓ | ✓ (system prompt) | ✓ |
+| Spec and rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
+| Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Stop gate | ✓ | ✓ | ✓ (the final warning is shown as a hook warning) | ✓ | ✓ in the TUI and server; not in `opencode run` | ✓ |
 
 ## How it is built
 
@@ -111,12 +120,12 @@ hooks/hooks.json        │ the repository root is a Gemini CLI extension
 commands/zdack/*.toml   ┘
 plugin.json             ┐ … and a Mistral Vibe plugin
 ai.mistral.vibe/        ┘
-plugin/                 a self-contained Claude Code and Codex plugin
-.claude-plugin/         Claude Code marketplace → plugin/
+plugin/                 a self-contained Claude Code, Codex and Copilot CLI plugin
+.claude-plugin/         Claude Code and Copilot CLI marketplace → plugin/
 .agents/plugins/        Codex marketplace → plugin/
 ```
 
-The engine is called as `zdack_hooks.py <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
+The engine is called as `zdack_hooks.py <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `create`, `str_replace_editor`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
 
 ## Tests
 
@@ -125,7 +134,7 @@ python3 -m unittest discover -s tests        # engine, every agent's payloads an
 python3 tests/e2e/run.py                     # the real agent CLIs against a scripted model
 ```
 
-The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. Agents that are not installed are skipped.
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
 

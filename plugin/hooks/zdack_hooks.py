@@ -5,7 +5,7 @@ One engine for every supported agent harness:
 
     python3 zdack_hooks.py <harness> <event>   (hook payload as JSON on stdin)
 
-    harness  claude | codex | gemini | vibe | opencode
+    harness  claude | codex | copilot | gemini | vibe | opencode
     event    session-start  inject the compact rule set
              prompt         record the user's `zdack approve` (harnesses without an "ask" decision)
              pre-tool       guard the specification and the rule files
@@ -15,7 +15,8 @@ One engine for every supported agent harness:
 The engine reads each harness's own payload, decides once, and answers in that harness's
 own output protocol. Active only inside repositories that contain a `zdack.toml`; everywhere
 else every hook exits without output. Standard library only. A crash never blocks the
-session: it is reported on stderr and ignored.
+session: it is reported on stderr and ignored (Copilot CLI denies a tool call whose
+pre-tool hook exits non-zero, so for Copilot a crash exits 0).
 
 These hooks are guard rails for a cooperative agent, not a sandbox.
 
@@ -35,9 +36,10 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HARNESSES = ("claude", "codex", "gemini", "vibe", "opencode")
+HARNESSES = ("claude", "codex", "copilot", "gemini", "vibe", "opencode")
 # Harnesses whose pre-tool hook can hand the decision to the user ("ask"). Gemini CLI has an
-# "ask" decision too, but a headless run (`gemini -p`) then waits forever, so it uses the
+# "ask" decision too, but a headless run (`gemini -p`) then waits forever, and Copilot CLI turns
+# "ask" into a bare deny whenever it cannot prompt (`copilot -p`), so both use the
 # `zdack approve` flow like the others.
 ASKS_NATIVELY = {"claude"}
 
@@ -102,7 +104,7 @@ class Hook:
             with open(os.environ["ZDACK_LOG"], "a", encoding="utf-8") as log:
                 log.write(json.dumps({"harness": harness, "event": event, "data": data}) + "\n")
         cwd = str(data.get("cwd") or os.environ.get("GEMINI_PROJECT_DIR") or os.getcwd())
-        session = str(data.get("session_id") or data.get("sessionID") or "default")
+        session = str(data.get("session_id") or data.get("sessionID") or data.get("sessionId") or "default")
         return cls(harness, event, data, cwd, re.sub(r"[^A-Za-z0-9_-]", "_", session)[:120])
 
 
@@ -126,11 +128,13 @@ def short_tool(name: str) -> str:
     return name.rsplit(".", 1)[-1].lower()
 
 
-WRITE_TOOLS = {"write", "write_file", "create_file"}
+WRITE_TOOLS = {"write", "write_file", "create_file", "create"}
 REPLACE_TOOLS = {"edit", "replace", "str_replace", "search_replace", "str_replace_editor"}
 MULTI_TOOLS = {"multiedit", "multi_edit"}
 PATCH_TOOLS = {"apply_patch", "patch"}
-SHELL_TOOLS = {"bash", "run_shell_command", "shell", "exec_command", "process_start", "local_shell", "shell_command"}
+SHELL_TOOLS = {"bash", "powershell", "run_shell_command", "shell", "exec_command", "process_start", "local_shell", "shell_command"}
+# str_replace_editor (Copilot CLI) names its operation in `command`.
+EDITOR_COMMANDS = {"create": "create", "str_replace": "str_replace"}
 
 
 def first(ti: dict, *keys: str, default=None):
@@ -211,13 +215,26 @@ def apply_patch_text(patch: str, cwd: str) -> list[FileChange]:
 def action_of(hook: Hook) -> Action | None:
     """Normalize one tool call of any harness into the files and command it touches."""
     data = hook.data
-    name = str(data.get("tool_name") or data.get("tool") or "")
-    ti = data.get("tool_input") or data.get("args") or {}
-    if isinstance(ti, str):
-        ti = {"command": ti}
+    name = str(data.get("tool_name") or data.get("tool") or data.get("toolName") or "")
+    ti = data.get("tool_input") or data.get("args") or data.get("toolArgs") or {}
+    if isinstance(ti, str):  # Copilot CLI passes the model's arguments as a JSON string
+        try:
+            parsed = json.loads(ti)
+        except ValueError:
+            parsed = None
+        ti = parsed if isinstance(parsed, dict) else {"command": ti}
     if not isinstance(ti, dict):
         return None
     tool = short_tool(name)
+
+    if tool == "str_replace_editor":
+        operation = str(ti.get("command") or "")
+        if operation == "view":
+            return None
+        raw = first(ti, "path", "file_path")
+        if operation not in EDITOR_COMMANDS:  # insert, undo_edit: the result is unknown
+            return Action([FileChange(resolve(hook.cwd, str(raw)))]) if raw else None
+        tool = EDITOR_COMMANDS[operation]
 
     if tool in WRITE_TOOLS or tool in REPLACE_TOOLS or tool in MULTI_TOOLS:
         raw = first(ti, "file_path", "filePath", "path", "absolute_path")
@@ -225,7 +242,7 @@ def action_of(hook: Hook) -> Action | None:
             return None
         path = resolve(hook.cwd, str(raw))
         if tool in WRITE_TOOLS:
-            return Action([FileChange(path, after=str(first(ti, "content", default="")))])
+            return Action([FileChange(path, after=str(first(ti, "content", "file_text", default="")))])
         edits = ti.get("edits") if tool in MULTI_TOOLS else [ti]
         after = apply_replacements(read_text(path), edits if isinstance(edits, list) else [])
         return Action([FileChange(path, after=after)])
@@ -294,6 +311,7 @@ def data_dir() -> Path:
     base = (
         os.environ.get("ZDACK_DATA")
         or os.environ.get("CLAUDE_PLUGIN_DATA")
+        or os.environ.get("COPILOT_PLUGIN_DATA")
         or os.environ.get("PLUGIN_DATA")
         or os.path.join(Path.home(), ".cache", "zdack")
     )
@@ -332,6 +350,8 @@ def out_context(hook: Hook, text: str, event_name: str) -> None:
         emit({"hook_specific_output": {"additional_context": text}})
     if hook.harness == "opencode":
         emit({"context": text})
+    if hook.harness == "copilot":
+        emit({"additionalContext": text})
     emit({"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}})
 
 
@@ -346,6 +366,8 @@ def out_deny(hook: Hook, reason: str) -> None:
                 }
             }
         )
+    if hook.harness == "copilot":
+        emit({"permissionDecision": "deny", "permissionDecisionReason": reason})
     emit({"decision": "deny", "reason": reason})
 
 
@@ -366,13 +388,15 @@ def out_feedback(hook: Hook, text: str) -> None:
         emit({"decision": "block", "reason": text})
     if hook.harness == "gemini":
         emit({"hookSpecificOutput": {"hookEventName": "AfterTool", "additionalContext": text}})
+    if hook.harness == "copilot":
+        emit({"additionalContext": text})
     if hook.harness == "vibe":
         emit({"hook_specific_output": {"additional_context": text}})
     emit({"feedback": text})
 
 
 def out_continue(hook: Hook, text: str) -> None:
-    if hook.harness in ("claude", "codex"):
+    if hook.harness in ("claude", "codex", "copilot"):
         emit({"decision": "block", "reason": text})
     if hook.harness in ("gemini", "vibe"):
         emit({"decision": "deny", "reason": text})
@@ -384,6 +408,9 @@ def out_message(hook: Hook, text: str) -> None:
         emit({"system_message": text})
     if hook.harness == "opencode":
         emit({"message": text})
+    if hook.harness == "copilot":  # no message field: exit code 2 shows stderr to the user as a warning
+        print(text, file=sys.stderr)
+        sys.exit(2)
     emit({"systemMessage": text})
 
 
@@ -611,7 +638,7 @@ def main(argv: list[str]) -> None:
         raise
     except Exception as e:  # noqa: BLE001 – a hook bug must never block the session
         print(f"zdack hook '{argv[1]} {argv[2]}' failed: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(0 if argv[1] == "copilot" else 1)
 
 
 if __name__ == "__main__":

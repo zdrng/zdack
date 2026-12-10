@@ -89,12 +89,12 @@ New behaviour always goes **spec first**:
 
 Other commands: `/zdack:new` (create a project), `/zdack:review` (assess an existing project and plan its migration).
 
-The steps are the skills `spec`, `feature`, `verify`, `new` and `review` that ship with zdack. How the user starts them depends on the agent: `/zdack:spec` in Claude Code, Gemini CLI and Mistral Vibe, `/zdack-spec` in OpenCode, the `spec` skill of the zdack plugin in Codex. When a step says "run `/zdack:verify`", use whatever starts that skill here, or follow its `SKILL.md` directly.
+The steps are the skills `spec`, `feature`, `verify`, `new` and `review` that ship with zdack. How the user starts them depends on the agent: `/zdack:spec` in Claude Code, Copilot CLI, Gemini CLI and Mistral Vibe, `/zdack-spec` in OpenCode, the `spec` skill of the zdack plugin in Codex. When a step says "run `/zdack:verify`", use whatever starts that skill here, or follow its `SKILL.md` directly.
 
 ## The zdack hooks (when zdack is installed as a plugin or extension)
 
 - **Session start:** injects the compact rules.
-- **Spec and rule protection:** edits to `spec.rs`, `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of a `Cargo.toml` require the user's approval. Claude Code asks the user directly. In Codex, Gemini CLI, OpenCode and Mistral Vibe the edit is refused with an explanation: describe the change in plain words, ask the user to reply `zdack approve`, end the turn, and apply exactly that change once they have. The approval lasts until the end of that turn.
+- **Spec and rule protection:** edits to `spec.rs`, `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of a `Cargo.toml` require the user's approval. Claude Code asks the user directly. In Codex, Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe the edit is refused with an explanation: describe the change in plain words, ask the user to reply `zdack approve`, end the turn, and apply exactly that change once they have. The approval lasts until the end of that turn.
 - **Quick check:** after every Rust edit, clippy runs on the touched crate; errors come back immediately.
 - **Stop gate:** finishing is refused while `scripts/verify.sh --quick` is red (at most 3 times, then the user is warned).
 

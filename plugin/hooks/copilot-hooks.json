@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot session-start",
+        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot session-start",
+        "timeoutSec": 10
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot prompt",
+        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot prompt",
+        "timeoutSec": 10
+      }
+    ],
+    "preToolUse": [
+      {
+        "type": "command",
+        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot pre-tool",
+        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot pre-tool",
+        "timeoutSec": 15
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot post-tool",
+        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot post-tool",
+        "timeoutSec": 300
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot stop",
+        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot stop",
+        "timeoutSec": 900
+      }
+    ]
+  }
+}
