@@ -2,16 +2,24 @@
 //!
 //! The world: three drafts (empty, valid, whitespace), one todo, six request IDs, up to 7 steps deep, and
 //! every kind of server answer – including stale, failed and mismatched ones.
+//!
+//! The spec itself is checked too: no property may be vacuous (each one applied at least once),
+//! and every kind of event comes to every kind of reaction the spec does not rule out
+//! (`spec::ruled_out`).
 
 use crate::model::{
     ApiCall, ApiFailure, ApiResult, Effect, Event, Model, Pending, RequestId, TodoItem,
 };
-use crate::spec::{self, Update};
+use crate::spec::{self, Input, Reaction, Update};
 use crate::update::update;
 use alloc::vec;
 use alloc::vec::Vec;
 use domain::{IdempotencyKey, Title, TodoId, Untrusted};
-use testkit::{Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore};
+use testkit::{
+    Bounds, Failure, Sighting, Stats, Survey, assert_applied, assert_caught, assert_caught_by,
+    assert_covered, assert_holds, assert_surveyed, assert_vacuous, coverage, explore, judged,
+    survey,
+};
 
 const BOUNDS: Bounds = Bounds {
     max_depth: 7,
@@ -32,7 +40,7 @@ fn item(done: bool) -> TodoItem {
     }
 }
 
-fn all_events() -> Vec<Event> {
+pub(crate) fn all_events() -> Vec<Event> {
     let mut events = vec![
         Event::Started,
         Event::RefreshPressed,
@@ -84,6 +92,113 @@ fn every_reachable_state_satisfies_the_spec() {
             stats.states, stats.transitions
         );
     }
+}
+
+// ───────────── The spec is not vacuous, and every reaction is reached ─────────────
+// The same world as a survey: every property of every step is judged, and each transition
+// records which properties applied and what its event came to, with the shortest trace.
+
+/// What an event came to: the coverage check's combination of kinds.
+pub(crate) type Case = (Input, Reaction);
+
+/// Every combination of the kinds the spec names.
+pub(crate) fn all_cases() -> Vec<Case> {
+    Input::ALL
+        .into_iter()
+        .flat_map(|input| Reaction::ALL.map(|reaction| (input, reaction)))
+        .collect()
+}
+
+/// The spec's `X…` statement that rules a combination out, if any.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "signature required by `coverage`"
+)]
+pub(crate) const fn ruled_out(case: &Case) -> Option<&'static str> {
+    spec::ruled_out(case.0, case.1)
+}
+
+/// What one event shows on `m`: every property of its step judged, and what it came to.
+pub(crate) fn look(update: Update, m: &Model, e: &Event) -> Result<Vec<Sighting<Case>>, String> {
+    let (after, effects) = update(m.clone(), e);
+    let mut seen = judged(&spec::judge_step(m, e, &after, &effects))?;
+    let reaction = Reaction::of(m, &after, &effects);
+    seen.push(Sighting::Reached((Input::of(e), reaction)));
+    Ok(seen)
+}
+
+fn survey_with(
+    update: Update,
+    events: &[Event],
+) -> Result<Survey<Event, Sighting<Case>>, Failure<Model, Event>> {
+    survey(
+        Model::default(),
+        events,
+        BOUNDS,
+        |m, e| update(m.clone(), e).0,
+        |m, e| look(update, m, e),
+    )
+}
+
+#[test]
+fn no_property_is_vacuous() {
+    let world = assert_surveyed(survey_with(update, &all_events()));
+    assert_applied(world.seen.keys());
+}
+
+/// The vacuity check has teeth: in a world shrunk on purpose (nobody ticks a todo), every
+/// property about completing is reported as never applied.
+#[test]
+fn vacuity_has_teeth() {
+    let no_ticks: Vec<Event> = all_events()
+        .into_iter()
+        .filter(|e| !matches!(e, Event::CompletePressed { .. }))
+        .collect();
+    let world = assert_surveyed(survey_with(update, &no_ticks));
+    assert_vacuous("no ticks", "F7", world.seen.keys());
+    assert_vacuous("no ticks", "F8", world.seen.keys());
+    assert_vacuous("no ticks", "U4", world.seen.keys());
+}
+
+#[test]
+fn every_reaction_is_reached_or_ruled_out() {
+    let world = assert_surveyed(survey_with(update, &all_events()));
+    assert_covered(&[&world], &all_cases(), ruled_out);
+}
+
+/// Wider than X4 allows, inside the frame: ticking a todo that cannot be ticked still uses up a
+/// request ID. U4 lets a tick change the counter (a real tick does), so every I/P/F/U property
+/// holds; X4 says a tick that asks for nothing changes nothing.
+fn broken_tick_burns_an_id(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let (mut m, effects) = update(m, e);
+    if matches!(e, Event::CompletePressed { .. }) && effects.is_empty() {
+        m.next_request = m.next_request.saturating_add(1);
+    }
+    (m, effects)
+}
+
+/// The coverage check has teeth: a world without refreshes misses every reaction to one, and an
+/// implementation that reaches a ruled-out reaction contradicts its `X…`.
+#[test]
+fn coverage_has_teeth() {
+    let no_refresh: Vec<Event> = all_events()
+        .into_iter()
+        .filter(|e| !matches!(e, Event::RefreshPressed))
+        .collect();
+    let world = assert_surveyed(survey_with(update, &no_refresh));
+    let missing = coverage(&[&world], &all_cases(), ruled_out).missing;
+    assert!(
+        missing.contains(&(Input::RefreshPressed, Reaction::Asks(spec::Call::List))),
+        "a refresh is never reached: {missing:?}"
+    );
+    let broken = assert_surveyed(survey_with(broken_tick_burns_an_id, &all_events()));
+    let contradicted = coverage(&[&broken], &all_cases(), ruled_out).contradicted;
+    assert!(
+        contradicted.iter().any(|(case, why, _)| *case
+            == (Input::CompletePressed, Reaction::Changed)
+            && why.starts_with("X4")),
+        "X4 contradicted: {contradicted:?}"
+    );
 }
 
 // ───────────── The spec has teeth ─────────────

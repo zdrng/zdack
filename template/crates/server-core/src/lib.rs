@@ -30,6 +30,8 @@ pub mod read;
 pub mod spec;
 
 #[cfg(test)]
+mod catalogue;
+#[cfg(test)]
 mod incident;
 #[cfg(test)]
 mod model_check;

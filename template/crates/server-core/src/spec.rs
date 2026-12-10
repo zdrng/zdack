@@ -41,6 +41,21 @@
 //! commit order. Rerunning it from the initial state must give every request the outcome the log
 //! records and end in the current state (F7). So the log order is the commit order, and what a
 //! log line records of a request (its key and its claim) is everything `decide` depends on.
+//!
+//! Validation: green checks show that the code meets the spec, not that the spec says what you
+//! mean. Three machine aids look at the spec itself:
+//!
+//! * Every property returns a [`Verdict`]: `Holds`, `Violated`, or `NotApplicable` when its
+//!   premise does not hold ("if the owner completes their todo, …" on a step that completes
+//!   nothing). A property that never applied in the explored world is *vacuous*: always true,
+//!   never checked. The model checker fails on it, by name.
+//! * Every kind of request and query comes to every kind of outcome ([`Command`] × [`Came`],
+//!   [`Asked`] × [`Answered`]) somewhere in the explored world, unless an `X…` statement
+//!   ([`request_ruled_out`], [`query_ruled_out`]) says why it cannot. The model checker confirms
+//!   every `X…` and fails on a combination that is neither reached nor ruled out.
+//! * The catalogue (`cargo test --release -p server-core catalogue -- --nocapture`) prints the
+//!   shortest trace to every outcome, and behaviour the spec allows that may not be intended, as
+//!   yes/no questions. Each answer becomes a property, a `D…`, or a note in [`INTENDED`].
 
 use crate::ledger::{Claim, Divergence, Entry};
 use crate::logic::{
@@ -50,7 +65,8 @@ use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
 use alloc::vec;
 use alloc::vec::Vec;
-use domain::{IdempotencyKey, Title, TodoId, UserId};
+pub use domain::Verdict;
+use domain::{IdempotencyKey, Title, TodoId, UserId, first_violated};
 
 /// The result of `decide`.
 pub use crate::logic::Outcome;
@@ -137,107 +153,115 @@ fn key_used(s: &State, env: &Envelope) -> bool {
 /// I1 – IDs are unique: every assigned ID is below the counter,
 /// and no todo is both active and deleted.
 #[must_use]
-pub fn ids_consistent(s: &State) -> bool {
-    s.todos.keys().all(|id| id.get() < s.next_id)
-        && s.deleted.iter().all(|id| id.get() < s.next_id)
-        && s.todos.keys().all(|id| !s.deleted.contains(id))
+pub fn ids_consistent(s: &State) -> Verdict {
+    let active = s
+        .todos
+        .keys()
+        .map(|id| id.get() < s.next_id && !s.deleted.contains(id));
+    let deleted = s.deleted.iter().map(|id| id.get() < s.next_id);
+    Verdict::every(active.chain(deleted))
 }
 
 // ───────────── Safety ─────────────
 
 /// P1 – A guest never triggers anything other than logging.
 #[must_use]
-pub fn guest_only_logs(req: &Request, out: &Outcome) -> bool {
+pub fn guest_only_logs(req: &Request, out: &Outcome) -> Verdict {
     match req {
-        Request::Guest(_) => {
-            domain_events(out).all(|e| matches!(e, EventKind::Logged { actor: None, .. }))
-        }
-        Request::User(..) => true,
+        Request::Guest(_) => Verdict::every(
+            domain_events(out).map(|e| matches!(e, EventKind::Logged { actor: None, .. })),
+        ),
+        Request::User(..) => Verdict::NotApplicable,
     }
 }
 
 /// P2 – Nobody acts on behalf of someone else: every event names the requester, including the
 /// record of the request's key (a key is recorded as the requester's own).
 #[must_use]
-pub fn acts_only_as_self(req: &Request, out: &Outcome) -> bool {
+pub fn acts_only_as_self(req: &Request, out: &Outcome) -> Verdict {
     let me = actor_of(req);
-    out.iter().flatten().map(Event::kind).all(|e| match e {
+    Verdict::every(out.iter().flatten().map(Event::kind).map(|e| match e {
         EventKind::Created { owner, .. } => Some(*owner) == me,
         EventKind::Completed { by, .. } | EventKind::Deleted { by, .. } => Some(*by) == me,
         EventKind::Logged { actor, .. } | EventKind::KeyUsed { actor, .. } => *actor == me,
-    })
+    }))
 }
 
 /// P3 – Only the owner can complete or delete a todo.
 #[must_use]
-pub fn only_owner_mutates(before: &State, out: &Outcome) -> bool {
-    domain_events(out).all(|e| match e {
+pub fn only_owner_mutates(before: &State, out: &Outcome) -> Verdict {
+    Verdict::every(domain_events(out).filter_map(|e| match e {
         EventKind::Completed { id, by } | EventKind::Deleted { id, by } => {
-            before.todos.get(id).is_some_and(|t| t.owner == *by)
+            Some(before.todos.get(id).is_some_and(|t| t.owner == *by))
         }
-        EventKind::Created { .. } | EventKind::Logged { .. } | EventKind::KeyUsed { .. } => true,
-    })
+        EventKind::Created { .. } | EventKind::Logged { .. } | EventKind::KeyUsed { .. } => None,
+    }))
 }
 
 /// P4 – A new todo gets an ID that was never used before.
 #[must_use]
-pub fn created_ids_fresh(before: &State, out: &Outcome) -> bool {
-    domain_events(out).all(|e| match e {
+pub fn created_ids_fresh(before: &State, out: &Outcome) -> Verdict {
+    Verdict::every(domain_events(out).filter_map(|e| match e {
         EventKind::Created { id, .. } => {
-            !before.todos.contains_key(id) && !before.deleted.contains(id)
+            Some(!before.todos.contains_key(id) && !before.deleted.contains(id))
         }
         EventKind::Completed { .. }
         | EventKind::Deleted { .. }
         | EventKind::Logged { .. }
-        | EventKind::KeyUsed { .. } => true,
-    })
+        | EventKind::KeyUsed { .. } => None,
+    }))
 }
 
 /// P5 – Deleted stays deleted. Forever.
 #[must_use]
-pub fn deleted_stays_deleted(before: &State, after: &State) -> bool {
-    before
-        .deleted
-        .iter()
-        .all(|id| after.deleted.contains(id) && !after.todos.contains_key(id))
+pub fn deleted_stays_deleted(before: &State, after: &State) -> Verdict {
+    Verdict::every(
+        before
+            .deleted
+            .iter()
+            .map(|id| after.deleted.contains(id) && !after.todos.contains_key(id)),
+    )
 }
 
 // P6 ("a rejected request changes nothing") is the frame property U5 below.
 
 /// P7 – A view contains only todos the reader owns, exactly as they are stored.
 #[must_use]
-pub fn view_only_visible(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool {
-    items(ans).iter().all(|v| {
+pub fn view_only_visible(s: &State, q: &QueryEnvelope, ans: &Answer) -> Verdict {
+    Verdict::every(items(ans).iter().map(|v| {
         s.todo(v.id)
             .is_some_and(|t| t.owner == q.reader.user() && t.title == v.title && t.done == v.done)
-    })
+    }))
 }
 
 /// P10 – A view answers the question asked: a list for the list; for one todo, that todo or
 /// `NotFound`. With P7, a foreign todo and a missing one get the same answer.
 #[must_use]
-pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> bool {
-    match (q.query, ans) {
+pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> Verdict {
+    Verdict::of(match (q.query, ans) {
         (Query::MyTodos, Ok(View::Todos(_))) | (Query::Todo { .. }, Err(QueryError::NotFound)) => {
             true
         }
         (Query::Todo { id }, Ok(View::Todo(v))) => v.id == id,
         (Query::MyTodos, Ok(View::Todo(_)) | Err(QueryError::NotFound))
         | (Query::Todo { .. }, Ok(View::Todos(_))) => false,
-    }
+    })
 }
 
 /// P8 – Idempotency: repeating an accepted request (same requester, same key) is accepted and
 /// decides nothing. (That it then changes nothing is its frame, U5.)
 #[must_use]
-pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> bool {
-    !key_used(before, env) || matches!(out, Ok(events) if events.is_empty())
+pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
+    Verdict::when(
+        key_used(before, env),
+        matches!(out, Ok(events) if events.is_empty()),
+    )
 }
 
 /// P9 – An accepted request uses up its key, for its requester, so a retry cannot repeat it.
 #[must_use]
-pub fn accepted_uses_key(env: &Envelope, out: &Outcome, after: &State) -> bool {
-    out.is_err() || key_used(after, env)
+pub fn accepted_uses_key(env: &Envelope, out: &Outcome, after: &State) -> Verdict {
+    Verdict::when(out.is_ok(), key_used(after, env))
 }
 
 // ───── Progress (only for fresh keys, ones the requester has not used: retries are P8) ─────
@@ -245,51 +269,49 @@ pub fn accepted_uses_key(env: &Envelope, out: &Outcome, after: &State) -> bool {
 /// F1 – A logged-in user can create a todo while IDs are left; afterwards exactly
 /// this one new todo exists, open, owned by them.
 #[must_use]
-pub fn create_works(before: &State, env: &Envelope, after: &State) -> bool {
+pub fn create_works(before: &State, env: &Envelope, after: &State) -> Verdict {
     let Request::User(who, UserCmd::Create { title }) = &env.request else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    if key_used(before, env) || before.next_id == u32::MAX {
-        return true;
-    }
     let id = TodoId::from_raw(before.next_id);
-    after.todos.len() == before.todos.len().saturating_add(1)
-        && after
-            .todo(id)
-            .is_some_and(|t| t.owner == who.user() && t.title == *title && !t.done)
+    Verdict::when(
+        !key_used(before, env) && before.next_id != u32::MAX,
+        after.todos.len() == before.todos.len().saturating_add(1)
+            && after
+                .todo(id)
+                .is_some_and(|t| t.owner == who.user() && t.title == *title && !t.done),
+    )
 }
 
 /// F2 – The owner can always complete their todo.
 #[must_use]
-pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> bool {
+pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> Verdict {
     let Request::User(who, UserCmd::Complete { id }) = &env.request else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    match before.todo(*id) {
-        Some(t) if t.owner == who.user() && !key_used(before, env) => {
-            after.todo(*id).is_some_and(|now| now.done)
-        }
-        Some(_) | None => true,
-    }
+    let owner = before.todo(*id).is_some_and(|t| t.owner == who.user());
+    Verdict::when(
+        owner && !key_used(before, env),
+        after.todo(*id).is_some_and(|now| now.done),
+    )
 }
 
 /// F3 – The owner can always delete their todo.
 #[must_use]
-pub fn owner_can_delete(before: &State, env: &Envelope, after: &State) -> bool {
+pub fn owner_can_delete(before: &State, env: &Envelope, after: &State) -> Verdict {
     let Request::User(who, UserCmd::Delete { id }) = &env.request else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    match before.todo(*id) {
-        Some(t) if t.owner == who.user() && !key_used(before, env) => {
-            after.todo(*id).is_none() && after.deleted.contains(id)
-        }
-        Some(_) | None => true,
-    }
+    let owner = before.todo(*id).is_some_and(|t| t.owner == who.user());
+    Verdict::when(
+        owner && !key_used(before, env),
+        after.todo(*id).is_none() && after.deleted.contains(id),
+    )
 }
 
 /// F4 – Logging works for everyone and leaves exactly one entry.
 #[must_use]
-pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> bool {
+pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
     let message = match &env.request {
         Request::Guest(GuestCmd::Log { message }) | Request::User(_, UserCmd::Log { message }) => {
             message
@@ -298,24 +320,21 @@ pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> boo
             _,
             UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. },
         ) => {
-            return true;
+            return Verdict::NotApplicable;
         }
     };
-    if key_used(before, env) {
-        return true;
-    }
     let expected = EventKind::Logged {
         actor: actor_of(&env.request),
         message: message.clone(),
     };
     let logged: Vec<&EventKind> = domain_events(out).collect();
-    logged.as_slice() == [&expected]
+    Verdict::when(!key_used(before, env), logged.as_slice() == [&expected])
 }
 
 /// F5 – The owner sees their own todos: the list holds each of them once, in ID order, and
 /// asking for one of them by ID finds it.
 #[must_use]
-pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool {
+pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> Verdict {
     let me = q.reader.user();
     match q.query {
         Query::MyTodos => {
@@ -326,36 +345,41 @@ pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool {
                 .map(|(id, _)| *id)
                 .collect();
             let listed: Vec<TodoId> = items(ans).iter().map(|v| v.id).collect();
-            listed == own
+            // Applies once the reader owns a todo or is shown one.
+            Verdict::when(!own.is_empty() || !listed.is_empty(), listed == own)
         }
-        Query::Todo { id } => match s.todo(id) {
-            Some(t) if t.owner == me => items(ans).iter().any(|v| v.id == id),
-            Some(_) | None => true,
-        },
+        Query::Todo { id } => Verdict::when(
+            s.todo(id).is_some_and(|t| t.owner == me),
+            items(ans).iter().any(|v| v.id == id),
+        ),
     }
 }
 
 /// F6 – What was committed survives a restart: replaying the journal of every commit so far,
-/// from the initial state, gives exactly the current state.
+/// from the initial state, gives exactly the current state. (Unconditional.)
 #[must_use]
-pub fn journal_restores(replay: Replay, journal: &[Entry], s: &State) -> bool {
-    journal
-        .iter()
-        .try_fold(State::default(), replay)
-        .is_ok_and(|restored| restored == *s)
+pub fn journal_restores(replay: Replay, journal: &[Entry], s: &State) -> Verdict {
+    Verdict::of(
+        journal
+            .iter()
+            .try_fold(State::default(), replay)
+            .is_ok_and(|restored| restored == *s),
+    )
 }
 
 /// F7 – The request log replays: rerunning every logged request in log order, from the initial
 /// state, as its claim with its key, gives each one the outcome the log records, and ends in the
 /// current state. (A log written out of commit order, or one that leaves out something `decide`
-/// depends on, does not.)
+/// depends on, does not.) (Unconditional.)
 #[must_use]
-pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> bool {
-    log.iter()
-        .try_fold(State::default(), |state, line| {
-            rerun_line(rerun, state, line)
-        })
-        .is_some_and(|replayed| replayed == *s)
+pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> Verdict {
+    Verdict::of(
+        log.iter()
+            .try_fold(State::default(), |state, line| {
+                rerun_line(rerun, state, line)
+            })
+            .is_some_and(|replayed| replayed == *s),
+    )
 }
 
 /// One step of F7: `line` rerun on `replayed`, the state the log before it reran to. The state
@@ -386,6 +410,15 @@ pub enum Place {
     NextId,
 }
 
+/// The frame properties, one per arm of [`footprint`]. Listed so that the model checker reports
+/// one whose arm it never reaches as vacuous; a rule missing here is still checked.
+pub const FRAMES: [&str; 5] = [U1, U2, U3, U4, U5];
+const U1: &str = "U1 create_changes_only_the_new_todo";
+const U2: &str = "U2 complete_changes_only_its_status";
+const U3: &str = "U3 delete_changes_only_its_todo";
+const U4: &str = "U4 logging_changes_only_its_key";
+const U5: &str = "U5 refused_changes_nothing";
+
 /// What one step may change: the frame property that names it, and its places.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Footprint {
@@ -403,7 +436,7 @@ pub struct Footprint {
 #[must_use]
 pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
     let refused = Footprint {
-        rule: "U5 refused_changes_nothing",
+        rule: U5,
         places: vec![],
     };
     if out.is_err() || key_used(before, env) {
@@ -415,7 +448,7 @@ pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
     };
     match &env.request {
         Request::User(_, UserCmd::Create { .. }) if before.next_id != u32::MAX => Footprint {
-            rule: "U1 create_changes_only_the_new_todo",
+            rule: U1,
             places: vec![
                 Place::Todo(TodoId::from_raw(before.next_id)),
                 Place::NextId,
@@ -423,15 +456,15 @@ pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
             ],
         },
         Request::User(who, UserCmd::Complete { id }) if owned_by_requester(id, who) => Footprint {
-            rule: "U2 complete_changes_only_its_status",
+            rule: U2,
             places: vec![Place::Done(*id), key],
         },
         Request::User(who, UserCmd::Delete { id }) if owned_by_requester(id, who) => Footprint {
-            rule: "U3 delete_changes_only_its_todo",
+            rule: U3,
             places: vec![Place::Todo(*id), Place::Deleted(*id), key],
         },
         Request::Guest(GuestCmd::Log { .. }) | Request::User(_, UserCmd::Log { .. }) => Footprint {
-            rule: "U4 logging_changes_only_its_key",
+            rule: U4,
             places: vec![key],
         },
         Request::User(
@@ -490,10 +523,18 @@ fn stored_events(entry: &Entry) -> Vec<Event> {
     entry.events.iter().cloned().map(Event::new).collect()
 }
 
-/// P11 – Restoring an entry applies exactly the events it stores, nothing else.
+/// P11 – Restoring an entry applies exactly the events it stores, nothing else. (Says nothing
+/// about an entry restore refuses: a refusal changes nothing.)
 #[must_use]
-pub fn restore_applies_stored(before: &State, entry: &Entry, after: &State) -> bool {
-    apply_all(before.clone(), &stored_events(entry)) == *after
+pub fn restore_applies_stored(
+    before: &State,
+    entry: &Entry,
+    restored: &Result<State, Divergence>,
+) -> Verdict {
+    match restored {
+        Ok(after) => Verdict::of(apply_all(before.clone(), &stored_events(entry)) == *after),
+        Err(_) => Verdict::NotApplicable,
+    }
 }
 
 // ───── Noninterference: what one user is told never depends on another's data ─────
@@ -616,8 +657,11 @@ pub fn others_data_never_shows(
     observer: Observer,
     left: (&State, &[Told]),
     right: (&State, &[Told]),
-) -> bool {
-    seen_by(left.0, observer) != seen_by(right.0, observer) || left.1 == right.1
+) -> Verdict {
+    Verdict::when(
+        seen_by(left.0, observer) == seen_by(right.0, observer),
+        left.1 == right.1,
+    )
 }
 
 /// N2 – Others' actions never show: in two runs where an observer does the same requests and
@@ -629,27 +673,230 @@ pub fn others_data_never_shows(
 pub fn others_actions_never_show(
     left: (&[Released], &[Told]),
     right: (&[Released], &[Told]),
-) -> bool {
-    left.0 != right.0 || left.1 == right.1
+) -> Verdict {
+    Verdict::when(left.0 == right.0, left.1 == right.1)
 }
 
+// ───────────── Outcomes: what each kind of request and query can come to ─────────────
+// The model checker records, for every kind of input and every kind of outcome, the shortest
+// trace that reaches it. Every combination must be reached somewhere in the explored world, or be
+// ruled out here, by an `X…` statement in plain words that the model checker confirms (it never
+// happens). A combination that is neither is a gap: the world is too small, or the spec does not
+// say why it cannot happen.
+
+/// Every kind of request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Command {
+    /// A guest leaves a log message.
+    GuestLog,
+    /// A user creates a todo.
+    Create,
+    /// A user completes a todo.
+    Complete,
+    /// A user deletes a todo.
+    Delete,
+    /// A user leaves a log message.
+    Log,
+}
+
+impl Command {
+    /// Every kind of request. (A kind the model checker reaches that is missing here fails the
+    /// coverage check.)
+    pub const ALL: [Self; 5] = [
+        Self::GuestLog,
+        Self::Create,
+        Self::Complete,
+        Self::Delete,
+        Self::Log,
+    ];
+
+    /// The kind of `request`. Exhaustive: a new command does not compile until it has a kind.
+    #[must_use]
+    pub const fn of(request: &Request) -> Self {
+        match request {
+            Request::Guest(GuestCmd::Log { .. }) => Self::GuestLog,
+            Request::User(_, UserCmd::Create { .. }) => Self::Create,
+            Request::User(_, UserCmd::Complete { .. }) => Self::Complete,
+            Request::User(_, UserCmd::Delete { .. }) => Self::Delete,
+            Request::User(_, UserCmd::Log { .. }) => Self::Log,
+        }
+    }
+}
+
+/// What a request comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Came {
+    /// Accepted, and something happened: a todo created, completed or deleted, a message logged.
+    Done,
+    /// Accepted with nothing left to do: only its key is recorded.
+    NothingToDo,
+    /// A retry: its requester has used its key before, so it decides nothing.
+    Retry,
+    /// Refused, and why.
+    Refused(DecideError),
+}
+
+impl Came {
+    /// Every kind of outcome, every refusal included.
+    pub const ALL: [Self; 5] = [
+        Self::Done,
+        Self::NothingToDo,
+        Self::Retry,
+        Self::Refused(DecideError::NotFound),
+        Self::Refused(DecideError::IdSpaceExhausted),
+    ];
+
+    /// What `out` is, for the request `env` on `before`.
+    #[must_use]
+    pub fn of(before: &State, env: &Envelope, out: &Outcome) -> Self {
+        match out {
+            Err(e) => Self::Refused(*e),
+            Ok(_) if key_used(before, env) => Self::Retry,
+            Ok(_) if domain_events(out).next().is_none() => Self::NothingToDo,
+            Ok(_) => Self::Done,
+        }
+    }
+}
+
+/// X1 – Only completing a todo that is already done is accepted with nothing to do: a log always
+/// records its message, a create always adds a todo, a delete always removes one.
+const X1: &str = "X1 only_a_complete_can_have_nothing_to_do";
+/// X2 – Logs and creates name no todo, so they are never refused as not found.
+const X2: &str = "X2 only_complete_and_delete_find_nothing";
+/// X3 – Only a create takes an ID, so only a create is refused for want of one.
+const X3: &str = "X3 only_a_create_runs_out_of_ids";
+
+/// What a kind of request can never come to, by its `X…` statement; `None`: it can, and the model
+/// checker must reach it. Exhaustive, without a catch-all: a new command or a new refusal does not
+/// compile until every combination with it is decided here.
+#[must_use]
+pub const fn request_ruled_out(command: Command, came: Came) -> Option<&'static str> {
+    use Came::{Done, NothingToDo, Refused, Retry};
+    use Command::{Complete, Create, Delete, GuestLog, Log};
+    use DecideError::{IdSpaceExhausted, NotFound};
+    match (command, came) {
+        (GuestLog | Create | Complete | Delete | Log, Done | Retry)
+        | (Complete, NothingToDo | Refused(NotFound))
+        | (Delete, Refused(NotFound))
+        | (Create, Refused(IdSpaceExhausted)) => None,
+        (GuestLog | Create | Delete | Log, NothingToDo) => Some(X1),
+        (GuestLog | Create | Log, Refused(NotFound)) => Some(X2),
+        (GuestLog | Complete | Delete | Log, Refused(IdSpaceExhausted)) => Some(X3),
+    }
+}
+
+/// Every kind of query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Asked {
+    /// The reader's todos.
+    MyTodos,
+    /// One todo.
+    Todo,
+}
+
+impl Asked {
+    /// Every kind of query.
+    pub const ALL: [Self; 2] = [Self::MyTodos, Self::Todo];
+
+    /// The kind of `query`. Exhaustive: a new query does not compile until it has a kind.
+    #[must_use]
+    pub const fn of(query: &Query) -> Self {
+        match query {
+            Query::MyTodos => Self::MyTodos,
+            Query::Todo { .. } => Self::Todo,
+        }
+    }
+}
+
+/// What a query is answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answered {
+    /// An empty list.
+    Empty,
+    /// A list with at least one todo.
+    Listed,
+    /// One todo.
+    Found,
+    /// No answer, and why.
+    Refused(QueryError),
+}
+
+impl Answered {
+    /// Every kind of answer, every refusal included.
+    pub const ALL: [Self; 4] = [
+        Self::Empty,
+        Self::Listed,
+        Self::Found,
+        Self::Refused(QueryError::NotFound),
+    ];
+
+    /// What `ans` is.
+    #[must_use]
+    pub fn of(ans: &Answer) -> Self {
+        match ans {
+            Ok(View::Todos(items)) if items.is_empty() => Self::Empty,
+            Ok(View::Todos(_)) => Self::Listed,
+            Ok(View::Todo(_)) => Self::Found,
+            Err(e) => Self::Refused(*e),
+        }
+    }
+}
+
+/// X4 – The list of one's own todos is always answered, never refused; it may be empty.
+const X4: &str = "X4 the_list_is_never_refused";
+/// X5 – A list query is answered with a list, a query for one todo with that todo or `NotFound`
+/// (P10).
+const X5: &str = "X5 an_answer_has_the_shape_of_its_question";
+
+/// What a kind of query can never be answered with, by its `X…` statement; `None`: it can, and
+/// the model checker must reach it. Exhaustive, without a catch-all, like [`request_ruled_out`].
+#[must_use]
+pub const fn query_ruled_out(asked: Asked, answered: Answered) -> Option<&'static str> {
+    use Answered::{Empty, Found, Listed, Refused};
+    match (asked, answered) {
+        (Asked::MyTodos, Empty | Listed) | (Asked::Todo, Found | Refused(QueryError::NotFound)) => {
+            None
+        }
+        (Asked::MyTodos, Refused(QueryError::NotFound)) => Some(X4),
+        (Asked::MyTodos, Found) | (Asked::Todo, Empty | Listed) => Some(X5),
+    }
+}
+
+// ───────────── Answered questions ─────────────
+
+/// Behaviour the spec allows that may not be intended, asked as a yes/no question (the catalogue
+/// prints the open ones) and answered "intended" by the user. An answer "not intended" becomes a
+/// property instead, and a flow to another user a `D…`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intended {
+    /// The question's key, as the catalogue prints it (e.g. `"key-reused Create"`).
+    pub question: &'static str,
+    /// The user's answer, in plain words: why it is intended.
+    pub answer: &'static str,
+}
+
+/// Every question answered "intended". The catalogue lists these as answered, and fails on a note
+/// whose question no longer comes up (the behaviour changed: the note is stale).
+pub const INTENDED: &[Intended] = &[];
+
 // ───────────── Everything together ─────────────
+
+/// Every property of one read, judged: what `ans`, the answer to `q` on `s`, says of each.
+#[must_use]
+pub fn judge_query(s: &State, q: &QueryEnvelope, ans: &Answer) -> [(Verdict, &'static str); 3] {
+    [
+        (view_only_visible(s, q, ans), "P7 view_only_visible"),
+        (view_answers_query(q, ans), "P10 view_answers_query"),
+        (owner_sees_own(s, q, ans), "F5 owner_sees_own"),
+    ]
+}
 
 /// Judges one read of an implementation. `Err` names the first violated property.
 ///
 /// # Errors
 /// The identifier and name of the violated property.
 pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'static str> {
-    let ans = ask(s, q);
-    let checks: [(bool, &'static str); 3] = [
-        (view_only_visible(s, q, &ans), "P7 view_only_visible"),
-        (view_answers_query(q, &ans), "P10 view_answers_query"),
-        (owner_sees_own(s, q, &ans), "F5 owner_sees_own"),
-    ];
-    match checks.iter().find(|(ok, _)| !ok) {
-        Some((_, name)) => Err(name),
-        None => Ok(()),
-    }
+    first_violated(&judge_query(s, q, &ask(s, q)))
 }
 
 /// Judges one step of an implementation: `decide` on `before`, committed onto `before`.
@@ -673,13 +920,22 @@ pub fn check_step(decide: Decide, before: &State, env: &Envelope) -> Result<(), 
 /// # Errors
 /// The identifier and name of the violated property.
 pub fn check_replay(replay: Replay, before: &State, entry: &Entry) -> Result<(), &'static str> {
-    let Ok(after) = replay(before.clone(), entry) else {
-        return Ok(());
-    };
-    if !restore_applies_stored(before, entry, &after) {
-        return Err("P11 restore_applies_stored");
+    first_violated(&judge_replay(replay, before, entry))
+}
+
+/// Every property of one restored journal entry, judged (see [`check_replay`]).
+#[must_use]
+pub fn judge_replay(replay: Replay, before: &State, entry: &Entry) -> Vec<(Verdict, &'static str)> {
+    let restored = replay(before.clone(), entry);
+    let mut judged = vec![(
+        restore_applies_stored(before, entry, &restored),
+        "P11 restore_applies_stored",
+    )];
+    if let Ok(after) = &restored {
+        let out = Ok(stored_events(entry));
+        judged.extend(judge_commit(before, &entry.envelope(), &out, after));
     }
-    check_commit(before, &entry.envelope(), &Ok(stored_events(entry)), &after)
+    judged
 }
 
 /// Judges one commit of a store: `out` is what it committed for `env`, `before` the state the
@@ -696,9 +952,25 @@ pub fn check_commit(
     out: &Outcome,
     after: &State,
 ) -> Result<(), &'static str> {
+    first_violated(&judge_commit(before, env, out, after))
+}
+
+/// Every property of one commit, judged, in the order [`check_commit`] reports them. The step's
+/// frame property is judged; every other one in [`FRAMES`] does not apply to it.
+#[must_use]
+pub fn judge_commit(
+    before: &State,
+    env: &Envelope,
+    out: &Outcome,
+    after: &State,
+) -> Vec<(Verdict, &'static str)> {
     let req = &env.request;
     let frame = footprint(before, env, out);
-    let checks: [(bool, &'static str); 14] = [
+    let other_frames = FRAMES
+        .iter()
+        .filter(|rule| **rule != frame.rule)
+        .map(|rule| (Verdict::NotApplicable, *rule));
+    let checks: [(Verdict, &'static str); 14] = [
         (ids_consistent(before), "I1 ids_consistent (before)"),
         (guest_only_logs(req, out), "P1 guest_only_logs"),
         (acts_only_as_self(req, out), "P2 acts_only_as_self"),
@@ -720,13 +992,10 @@ pub fn check_commit(
             logging_is_recorded(before, env, out),
             "F4 logging_is_recorded",
         ),
-        (changes_only(&frame, before, after), frame.rule),
+        (Verdict::of(changes_only(&frame, before, after)), frame.rule),
         (ids_consistent(after), "I1 ids_consistent (after)"),
     ];
-    match checks.iter().find(|(ok, _)| !ok) {
-        Some((_, name)) => Err(name),
-        None => Ok(()),
-    }
+    checks.into_iter().chain(other_frames).collect()
 }
 
 /// Judges two runs of the same acts of `observer`, one from each state (N1). The model checker
@@ -739,11 +1008,10 @@ pub fn check_noninterference(
     left: (&State, &[Told]),
     right: (&State, &[Told]),
 ) -> Result<(), &'static str> {
-    if others_data_never_shows(observer, left, right) {
-        Ok(())
-    } else {
-        Err("N1 others_data_never_shows")
-    }
+    first_violated(&[(
+        others_data_never_shows(observer, left, right),
+        "N1 others_data_never_shows",
+    )])
 }
 
 /// Judges two runs of an observer that differ in what others did in between (N2): for each run,
@@ -755,9 +1023,8 @@ pub fn check_interleaving(
     left: (&[Released], &[Told]),
     right: (&[Released], &[Told]),
 ) -> Result<(), &'static str> {
-    if others_actions_never_show(left, right) {
-        Ok(())
-    } else {
-        Err("N2 others_actions_never_show")
-    }
+    first_violated(&[(
+        others_actions_never_show(left, right),
+        "N2 others_actions_never_show",
+    )])
 }

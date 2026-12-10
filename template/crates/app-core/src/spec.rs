@@ -16,12 +16,22 @@
 //! No `N…` (noninterference) properties: the app core holds the data of one user, the one on
 //! this device, so there is no other user whose data could show. The server core's N1 and N2
 //! cover what the server tells this user.
+//!
+//! Validation, as in the server core: every property returns a [`Verdict`] (`NotApplicable` when
+//! its premise does not hold), and the model checker fails on a property that never applied in
+//! the explored world (vacuous). Every kind of event comes to every kind of reaction
+//! ([`Input`] × [`Reaction`]) somewhere in the world, unless an `X…` statement in [`ruled_out`]
+//! says why it cannot, which the model checker confirms. The catalogue
+//! (`cargo test --release -p app-core catalogue -- --nocapture`) prints the shortest trace to every
+//! reaction and the questions about behaviour that may not be intended; each answer becomes a
+//! property or a note in [`INTENDED`].
 
 use crate::model::{ApiCall, ApiResult, Draft, Effect, Event, Model, Pending, Remote, RequestId};
 use crate::view::view;
 use alloc::vec;
 use alloc::vec::Vec;
-use domain::{Title, TodoId, Untrusted};
+pub use domain::Verdict;
+use domain::{Title, TodoId, Untrusted, first_violated};
 
 /// The shape of an `update` function. The spec can judge any implementation,
 /// including deliberately broken ones (see the teeth test).
@@ -41,46 +51,46 @@ fn calls(effects: &[Effect]) -> impl Iterator<Item = &ApiCall> {
 
 /// I1 – Every pending request ID was issued (is below the counter).
 #[must_use]
-pub fn pending_ids_issued(m: &Model) -> bool {
-    m.pending.keys().all(|id| id.get() < m.next_request)
+pub fn pending_ids_issued(m: &Model) -> Verdict {
+    Verdict::every(m.pending.keys().map(|id| id.get() < m.next_request))
 }
 
 /// I2 – At most one list load, one create and one completion per todo are in flight.
 #[must_use]
-pub fn no_duplicate_requests(m: &Model) -> bool {
+pub fn no_duplicate_requests(m: &Model) -> Verdict {
     let count = |kind: Pending| m.pending.values().filter(|p| **p == kind).count();
-    count(Pending::List) <= 1
-        && count(Pending::Create) <= 1
-        && m.pending.values().all(|p| count(*p) <= 1)
+    Verdict::every(m.pending.values().map(|p| count(*p) <= 1))
 }
 
 // ───────────── Safety ─────────────
 
 /// P1 – No double submit: while a create is in flight, "add" does nothing.
 #[must_use]
-pub fn no_double_submit(before: &Model, event: &Event, effects: &[Effect]) -> bool {
-    !(matches!(event, Event::SubmitPressed { .. }) && before.is_pending(Pending::Create))
-        || effects.is_empty()
+pub fn no_double_submit(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    Verdict::when(
+        matches!(event, Event::SubmitPressed { .. }) && before.is_pending(Pending::Create),
+        effects.is_empty(),
+    )
 }
 
 /// P2 – A created todo has exactly the title the user typed (and the key of this press).
 #[must_use]
-pub fn creates_what_user_typed(before: &Model, event: &Event, effects: &[Effect]) -> bool {
-    calls(effects).all(|c| match c {
-        ApiCall::CreateTodo { title, key } => {
+pub fn creates_what_user_typed(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    Verdict::every(calls(effects).filter_map(|c| match c {
+        ApiCall::CreateTodo { title, key } => Some(
             Some(title) == draft_title(before).as_ref()
-                && matches!(event, Event::SubmitPressed { key: k } if k == key)
-        }
-        ApiCall::ListTodos | ApiCall::CompleteTodo { .. } => true,
-    })
+                && matches!(event, Event::SubmitPressed { key: k } if k == key),
+        ),
+        ApiCall::ListTodos | ApiCall::CompleteTodo { .. } => None,
+    }))
 }
 
 // P3 ("a response nobody is waiting for changes nothing") is the frame property U8 below.
 
 /// P4 – Every effect gets a fresh ID that the app then waits for, with the matching purpose.
 #[must_use]
-pub fn effects_are_tracked(before: &Model, after: &Model, effects: &[Effect]) -> bool {
-    effects.iter().all(|e| match e {
+pub fn effects_are_tracked(before: &Model, after: &Model, effects: &[Effect]) -> Verdict {
+    Verdict::every(effects.iter().map(|e| match e {
         Effect::Http { id, call } => {
             let expected = match call {
                 ApiCall::ListTodos => Pending::List,
@@ -89,49 +99,55 @@ pub fn effects_are_tracked(before: &Model, after: &Model, effects: &[Effect]) ->
             };
             !before.pending.contains_key(id) && after.pending.get(id) == Some(&expected)
         }
-    })
+    }))
 }
 
 /// P5 – The "add" button tells the truth: enabled exactly when pressing it does something.
 #[must_use]
-pub fn button_tells_the_truth(before: &Model, event: &Event, effects: &[Effect]) -> bool {
-    !matches!(event, Event::SubmitPressed { .. }) || view(before).can_submit != effects.is_empty()
+pub fn button_tells_the_truth(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    Verdict::when(
+        matches!(event, Event::SubmitPressed { .. }),
+        view(before).can_submit != effects.is_empty(),
+    )
 }
 
 /// P6 – Only loaded, open todos can be completed.
 #[must_use]
-pub fn complete_only_open_todos(before: &Model, effects: &[Effect]) -> bool {
-    calls(effects).all(|c| match c {
-        ApiCall::CompleteTodo { id, .. } => {
-            matches!(&before.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done))
-        }
-        ApiCall::ListTodos | ApiCall::CreateTodo { .. } => true,
-    })
+pub fn complete_only_open_todos(before: &Model, effects: &[Effect]) -> Verdict {
+    Verdict::every(calls(effects).filter_map(|c| match c {
+        ApiCall::CompleteTodo { id, .. } => Some(
+            matches!(&before.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done)),
+        ),
+        ApiCall::ListTodos | ApiCall::CreateTodo { .. } => None,
+    }))
 }
 
 /// P7 – Loaded data is never thrown away: a failed or odd refresh keeps the list on screen.
 #[must_use]
-pub fn loaded_data_is_kept(before: &Model, after: &Model) -> bool {
-    !matches!(before.todos, Remote::Loaded(_)) || matches!(after.todos, Remote::Loaded(_))
+pub fn loaded_data_is_kept(before: &Model, after: &Model) -> Verdict {
+    Verdict::when(
+        matches!(before.todos, Remote::Loaded(_)),
+        matches!(after.todos, Remote::Loaded(_)),
+    )
 }
 
 // ───────────── Progress ─────────────
 
 /// F1 – A valid draft is sent exactly once and the input is cleared.
 #[must_use]
-pub fn submit_works(before: &Model, event: &Event, after: &Model, effects: &[Effect]) -> bool {
+pub fn submit_works(before: &Model, event: &Event, after: &Model, effects: &[Effect]) -> Verdict {
     let Event::SubmitPressed { key } = event else {
-        return true;
+        return Verdict::NotApplicable;
     };
     let Some(title) = draft_title(before) else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    if before.is_pending(Pending::Create) || before.next_request == u64::MAX {
-        return true;
-    }
     let creates: Vec<&ApiCall> = calls(effects).collect();
-    creates.as_slice() == [&ApiCall::CreateTodo { title, key: *key }]
-        && after.draft.as_str().is_empty()
+    Verdict::when(
+        !before.is_pending(Pending::Create) && before.next_request != u64::MAX,
+        creates.as_slice() == [&ApiCall::CreateTodo { title, key: *key }]
+            && after.draft.as_str().is_empty(),
+    )
 }
 
 /// F2 – An invalid draft is not sent and the user is told why.
@@ -141,29 +157,25 @@ pub fn invalid_submit_explains(
     event: &Event,
     after: &Model,
     effects: &[Effect],
-) -> bool {
-    if !matches!(event, Event::SubmitPressed { .. })
-        || before.is_pending(Pending::Create)
-        || draft_title(before).is_some()
-    {
-        return true;
-    }
-    effects.is_empty() && view(after).draft_error.is_some()
+) -> Verdict {
+    Verdict::when(
+        matches!(event, Event::SubmitPressed { .. })
+            && !before.is_pending(Pending::Create)
+            && draft_title(before).is_none(),
+        effects.is_empty() && view(after).draft_error.is_some(),
+    )
 }
 
 /// F3 – A loaded list is shown exactly as received.
 #[must_use]
-pub fn list_is_shown(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn list_is_shown(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone {
         id,
         result: ApiResult::Todos(items),
     } = event
     else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    if before.pending.get(id) != Some(&Pending::List) {
-        return true;
-    }
     let shown: Vec<_> = view(after)
         .items
         .into_iter()
@@ -173,104 +185,116 @@ pub fn list_is_shown(before: &Model, event: &Event, after: &Model) -> bool {
         .iter()
         .map(|t| (t.id, t.title.as_str().into(), t.done))
         .collect();
-    shown == received
+    Verdict::when(
+        before.pending.get(id) == Some(&Pending::List),
+        shown == received,
+    )
 }
 
 /// F4 – After a successful create, the list is reloaded.
 #[must_use]
-pub fn create_refreshes(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn create_refreshes(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone {
         id,
         result: ApiResult::Created,
     } = event
     else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    before.pending.get(id) != Some(&Pending::Create)
-        || before.next_request == u64::MAX
-        || after.is_pending(Pending::List)
+    Verdict::when(
+        before.pending.get(id) == Some(&Pending::Create) && before.next_request != u64::MAX,
+        after.is_pending(Pending::List),
+    )
 }
 
 /// F5 – Opening the screen loads the list.
 #[must_use]
-pub fn start_loads(before: &Model, event: &Event, effects: &[Effect]) -> bool {
-    if !matches!(event, Event::Started)
-        || before.is_pending(Pending::List)
-        || before.next_request == u64::MAX
-    {
-        return true;
-    }
-    calls(effects).any(|c| *c == ApiCall::ListTodos)
+pub fn start_loads(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    Verdict::when(
+        matches!(event, Event::Started)
+            && !before.is_pending(Pending::List)
+            && before.next_request != u64::MAX,
+        calls(effects).any(|c| *c == ApiCall::ListTodos),
+    )
 }
 
 /// F6 – A failure is shown to the user.
 #[must_use]
-pub fn failures_are_shown(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn failures_are_shown(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone {
         id,
         result: ApiResult::Failed(f),
     } = event
     else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    !before.pending.contains_key(id) || view(after).banner == Some(*f)
+    Verdict::when(
+        before.pending.contains_key(id),
+        view(after).banner == Some(*f),
+    )
 }
 
 /// F7 – Ticking a loaded, open todo sends exactly one completion with this press's key.
 #[must_use]
-pub fn complete_works(before: &Model, event: &Event, effects: &[Effect]) -> bool {
+pub fn complete_works(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
     let Event::CompletePressed { id, key } = event else {
-        return true;
+        return Verdict::NotApplicable;
     };
     let open = matches!(&before.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done));
-    if !open || before.is_pending(Pending::Complete(*id)) || before.next_request == u64::MAX {
-        return true;
-    }
     let sent: Vec<&ApiCall> = calls(effects).collect();
-    sent.as_slice() == [&ApiCall::CompleteTodo { id: *id, key: *key }]
+    Verdict::when(
+        open && !before.is_pending(Pending::Complete(*id)) && before.next_request != u64::MAX,
+        sent.as_slice() == [&ApiCall::CompleteTodo { id: *id, key: *key }],
+    )
 }
 
 /// F8 – A successful completion marks that todo as done in the loaded list. (That it changes
 /// nothing else is its frame, U7.)
 #[must_use]
-pub fn completion_marks_its_todo(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn completion_marks_its_todo(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone {
         id,
         result: ApiResult::Completed,
     } = event
     else {
-        return true;
+        return Verdict::NotApplicable;
     };
     let Some(Pending::Complete(target)) = before.pending.get(id) else {
-        return true;
+        return Verdict::NotApplicable;
     };
     let Remote::Loaded(old) = &before.todos else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    !old.iter().any(|t| t.id == *target)
-        || matches!(&after.todos, Remote::Loaded(new)
+    Verdict::when(
+        old.iter().any(|t| t.id == *target),
+        matches!(&after.todos, Remote::Loaded(new)
             if new.iter().filter(|t| t.id == *target).all(|t| t.done)
-                && new.iter().any(|t| t.id == *target))
+                && new.iter().any(|t| t.id == *target)),
+    )
 }
 
 /// F9 – While the first load is running, the screen shows a spinner.
 #[must_use]
-pub fn first_load_shows_spinner(before: &Model, after: &Model, effects: &[Effect]) -> bool {
-    let loads = calls(effects).any(|c| *c == ApiCall::ListTodos);
-    !loads || matches!(before.todos, Remote::Loaded(_)) || view(after).loading
+pub fn first_load_shows_spinner(before: &Model, after: &Model, effects: &[Effect]) -> Verdict {
+    Verdict::when(
+        calls(effects).any(|c| *c == ApiCall::ListTodos)
+            && !matches!(before.todos, Remote::Loaded(_)),
+        view(after).loading,
+    )
 }
 
 /// F10 – A failed first load stops the spinner and explains why.
 #[must_use]
-pub fn failed_load_stops_spinner(before: &Model, event: &Event, after: &Model) -> bool {
+pub fn failed_load_stops_spinner(before: &Model, event: &Event, after: &Model) -> Verdict {
     let Event::HttpDone { id, result } = event else {
-        return true;
+        return Verdict::NotApplicable;
     };
-    if before.pending.get(id) != Some(&Pending::List) || matches!(result, ApiResult::Todos(_)) {
-        return true;
-    }
-    matches!(before.todos, Remote::Loaded(_))
-        || (!view(after).loading && view(after).banner.is_some())
+    Verdict::when(
+        before.pending.get(id) == Some(&Pending::List)
+            && !matches!(result, ApiResult::Todos(_))
+            && !matches!(before.todos, Remote::Loaded(_)),
+        !view(after).loading && view(after).banner.is_some(),
+    )
 }
 
 // ───────────── Frame: what each event may change ─────────────
@@ -297,6 +321,18 @@ pub enum Place {
     Banner,
 }
 
+/// The frame properties, one per kind of arm of [`footprint`]. Listed so that the model checker
+/// reports one it never reaches as vacuous; a rule missing here is still checked.
+pub const FRAMES: [&str; 8] = [U1, U2, U3, U4, U5, U6, U7, U8];
+const U1: &str = "U1 loading_changes_only_the_list";
+const U2: &str = "U2 typing_changes_only_the_draft";
+const U3: &str = "U3 submitting_changes_only_the_draft";
+const U4: &str = "U4 ticking_changes_only_its_request";
+const U5: &str = "U5 list_response_changes_only_the_list";
+const U6: &str = "U6 create_response_changes_only_the_banner";
+const U7: &str = "U7 completion_response_changes_only_its_todo";
+const U8: &str = "U8 stale_response_changes_nothing";
+
 /// What one event may change: the frame property that names it, its places, and the effects it
 /// may ask for (each at most once).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,17 +354,17 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
     let request = |call: ApiCall| Effect::Http { id: next, call };
     match event {
         Event::Started | Event::RefreshPressed => Footprint {
-            rule: "U1 loading_changes_only_the_list",
+            rule: U1,
             places: vec![Place::List, Place::Request(next), Place::NextRequest],
             effects: vec![request(ApiCall::ListTodos)],
         },
         Event::DraftChanged(_) => Footprint {
-            rule: "U2 typing_changes_only_the_draft",
+            rule: U2,
             places: vec![Place::Draft, Place::DraftError],
             effects: vec![],
         },
         Event::SubmitPressed { key } => Footprint {
-            rule: "U3 submitting_changes_only_the_draft",
+            rule: U3,
             places: vec![
                 Place::Draft,
                 Place::DraftError,
@@ -341,7 +377,7 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                 .collect(),
         },
         Event::CompletePressed { id, key } => Footprint {
-            rule: "U4 ticking_changes_only_its_request",
+            rule: U4,
             places: vec![Place::Request(next), Place::NextRequest],
             effects: vec![request(ApiCall::CompleteTodo { id: *id, key: *key })],
         },
@@ -349,12 +385,12 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
             let done = Place::Request(*id);
             match before.pending.get(id) {
                 Some(Pending::List) => Footprint {
-                    rule: "U5 list_response_changes_only_the_list",
+                    rule: U5,
                     places: vec![done, Place::List, Place::Banner],
                     effects: vec![],
                 },
                 Some(Pending::Create) if matches!(result, ApiResult::Created) => Footprint {
-                    rule: "U6 create_response_changes_only_the_banner",
+                    rule: U6,
                     places: vec![
                         done,
                         Place::Banner,
@@ -365,12 +401,12 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                     effects: vec![request(ApiCall::ListTodos)],
                 },
                 Some(Pending::Create) => Footprint {
-                    rule: "U6 create_response_changes_only_the_banner",
+                    rule: U6,
                     places: vec![done, Place::Banner],
                     effects: vec![],
                 },
                 Some(Pending::Complete(todo)) => Footprint {
-                    rule: "U7 completion_response_changes_only_its_todo",
+                    rule: U7,
                     places: if matches!(result, ApiResult::Completed) {
                         vec![done, Place::Done(*todo), Place::Banner]
                     } else {
@@ -379,7 +415,7 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                     effects: vec![],
                 },
                 None => Footprint {
-                    rule: "U8 stale_response_changes_nothing",
+                    rule: U8,
                     places: vec![],
                     effects: vec![],
                 },
@@ -445,6 +481,173 @@ pub fn changes_only(
             .all(|e| count(effects, e) <= count(&footprint.effects, e))
 }
 
+// ───────────── Reactions: what each kind of event can come to ─────────────
+// The model checker records, for every kind of event and every kind of reaction, the shortest
+// trace that reaches it. Every combination must be reached somewhere in the explored world, or be
+// ruled out here by an `X…` statement that the model checker confirms (it never happens).
+
+/// Every kind of event. A response is told apart by what the server answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Input {
+    /// The screen opened.
+    Started,
+    /// Pull-to-refresh or retry.
+    RefreshPressed,
+    /// The user typed.
+    DraftChanged,
+    /// The user pressed "add".
+    SubmitPressed,
+    /// The user ticked a todo.
+    CompletePressed,
+    /// An HTTP call finished with this kind of result.
+    Response(Answer),
+}
+
+/// What kind of result a response carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answer {
+    /// A list of todos.
+    Todos,
+    /// A todo was created.
+    Created,
+    /// A todo was completed.
+    Completed,
+    /// The call failed (any reason).
+    Failed,
+}
+
+impl Input {
+    /// Every kind of event. (A kind the model checker reaches that is missing here fails the
+    /// coverage check.)
+    pub const ALL: [Self; 9] = [
+        Self::Started,
+        Self::RefreshPressed,
+        Self::DraftChanged,
+        Self::SubmitPressed,
+        Self::CompletePressed,
+        Self::Response(Answer::Todos),
+        Self::Response(Answer::Created),
+        Self::Response(Answer::Completed),
+        Self::Response(Answer::Failed),
+    ];
+
+    /// The kind of `event`. Exhaustive: a new event or result does not compile until it has one.
+    #[must_use]
+    pub const fn of(event: &Event) -> Self {
+        match event {
+            Event::Started => Self::Started,
+            Event::RefreshPressed => Self::RefreshPressed,
+            Event::DraftChanged(_) => Self::DraftChanged,
+            Event::SubmitPressed { .. } => Self::SubmitPressed,
+            Event::CompletePressed { .. } => Self::CompletePressed,
+            Event::HttpDone { result, .. } => Self::Response(match result {
+                ApiResult::Todos(_) => Answer::Todos,
+                ApiResult::Created => Answer::Created,
+                ApiResult::Completed => Answer::Completed,
+                ApiResult::Failed(_) => Answer::Failed,
+            }),
+        }
+    }
+}
+
+/// What an event comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reaction {
+    /// Nothing changes and nothing is asked for.
+    Ignored,
+    /// The model changes; nothing is asked for.
+    Changed,
+    /// A call is asked for (the model changes with it: the request is pending).
+    Asks(Call),
+}
+
+/// What kind of call an effect asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Call {
+    /// Load the list.
+    List,
+    /// Create a todo.
+    Create,
+    /// Complete a todo.
+    Complete,
+}
+
+impl Reaction {
+    /// Every kind of reaction.
+    pub const ALL: [Self; 5] = [
+        Self::Ignored,
+        Self::Changed,
+        Self::Asks(Call::List),
+        Self::Asks(Call::Create),
+        Self::Asks(Call::Complete),
+    ];
+
+    /// What `update` did: the first call it asked for, or whether the model changed.
+    #[must_use]
+    pub fn of(before: &Model, after: &Model, effects: &[Effect]) -> Self {
+        match calls(effects).next() {
+            Some(ApiCall::ListTodos) => Self::Asks(Call::List),
+            Some(ApiCall::CreateTodo { .. }) => Self::Asks(Call::Create),
+            Some(ApiCall::CompleteTodo { .. }) => Self::Asks(Call::Complete),
+            None if before == after => Self::Ignored,
+            None => Self::Changed,
+        }
+    }
+}
+
+/// X1 – Typing asks for nothing (U2).
+const X1: &str = "X1 typing_asks_for_nothing";
+/// X2 – Opening the screen or refreshing either asks for the list or does nothing at all (when a
+/// list load is already running).
+const X2: &str = "X2 loading_asks_for_the_list_or_nothing";
+/// X3 – Pressing "add" asks for nothing but a create.
+const X3: &str = "X3 add_asks_only_for_a_create";
+/// X4 – Ticking a todo either asks for its completion or does nothing at all.
+const X4: &str = "X4 ticking_asks_for_its_completion_or_nothing";
+/// X5 – A response asks for nothing, except a successful create, which asks for the list.
+const X5: &str = "X5 only_a_created_todo_reloads_the_list";
+
+/// What a kind of event can never come to, by its `X…` statement; `None`: it can, and the model
+/// checker must reach it. Exhaustive, without a catch-all: a new event or result does not compile
+/// until every combination with it is decided here.
+#[must_use]
+pub const fn ruled_out(input: Input, reaction: Reaction) -> Option<&'static str> {
+    use Answer::{Completed, Created, Failed, Todos};
+    use Call::{Complete, Create, List};
+    use Input::{CompletePressed, DraftChanged, RefreshPressed, Response, Started, SubmitPressed};
+    use Reaction::{Asks, Changed, Ignored};
+    match (input, reaction) {
+        (Started | RefreshPressed, Ignored | Asks(List))
+        | (DraftChanged | Response(Todos | Created | Completed | Failed), Ignored | Changed)
+        | (SubmitPressed, Ignored | Changed | Asks(Create))
+        | (CompletePressed, Ignored | Asks(Complete))
+        | (Response(Created), Asks(List)) => None,
+        (DraftChanged, Asks(List | Create | Complete)) => Some(X1),
+        (Started | RefreshPressed, Changed | Asks(Create | Complete)) => Some(X2),
+        (SubmitPressed, Asks(List | Complete)) => Some(X3),
+        (CompletePressed, Changed | Asks(List | Create)) => Some(X4),
+        (Response(Todos | Completed | Failed), Asks(List | Create | Complete))
+        | (Response(Created), Asks(Create | Complete)) => Some(X5),
+    }
+}
+
+// ───────────── Answered questions ─────────────
+
+/// Behaviour the spec allows that may not be intended, asked as a yes/no question (the catalogue
+/// prints the open ones) and answered "intended" by the user. An answer "not intended" becomes a
+/// property instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Intended {
+    /// The question's key, as the catalogue prints it (e.g. `"order List+Complete"`).
+    pub question: &'static str,
+    /// The user's answer, in plain words: why it is intended.
+    pub answer: &'static str,
+}
+
+/// Every question answered "intended". The catalogue lists these as answered, and fails on a note
+/// whose question no longer comes up (the behaviour changed: the note is stale).
+pub const INTENDED: &[Intended] = &[];
+
 // ───────────── Everything together ─────────────
 
 /// Judges one step of an implementation. `Err` names the first violated property.
@@ -453,69 +656,83 @@ pub fn changes_only(
 /// The identifier and name of the violated property.
 pub fn check_step(update: Update, before: &Model, event: &Event) -> Result<(), &'static str> {
     let (after, effects) = update(before.clone(), event);
+    first_violated(&judge_step(before, event, &after, &effects))
+}
+
+/// Every property of one step, judged: `after` and `effects` are what an implementation made of
+/// `event` on `before`. The step's frame property is judged; every other one in [`FRAMES`] does
+/// not apply to it.
+#[must_use]
+pub fn judge_step(
+    before: &Model,
+    event: &Event,
+    after: &Model,
+    effects: &[Effect],
+) -> Vec<(Verdict, &'static str)> {
     let frame = footprint(before, event);
-    let checks: [(bool, &'static str); 19] = [
-        (pending_ids_issued(&after), "I1 pending_ids_issued"),
-        (no_duplicate_requests(&after), "I2 no_duplicate_requests"),
+    let other_frames = FRAMES
+        .iter()
+        .filter(|rule| **rule != frame.rule)
+        .map(|rule| (Verdict::NotApplicable, *rule));
+    let checks: [(Verdict, &'static str); 19] = [
+        (pending_ids_issued(after), "I1 pending_ids_issued"),
+        (no_duplicate_requests(after), "I2 no_duplicate_requests"),
         (
-            no_double_submit(before, event, &effects),
+            no_double_submit(before, event, effects),
             "P1 no_double_submit",
         ),
         (
-            creates_what_user_typed(before, event, &effects),
+            creates_what_user_typed(before, event, effects),
             "P2 creates_what_user_typed",
         ),
         (
-            effects_are_tracked(before, &after, &effects),
+            effects_are_tracked(before, after, effects),
             "P4 effects_are_tracked",
         ),
         (
-            button_tells_the_truth(before, event, &effects),
+            button_tells_the_truth(before, event, effects),
             "P5 button_tells_the_truth",
         ),
         (
-            complete_only_open_todos(before, &effects),
+            complete_only_open_todos(before, effects),
             "P6 complete_only_open_todos",
         ),
         (
-            submit_works(before, event, &after, &effects),
+            submit_works(before, event, after, effects),
             "F1 submit_works",
         ),
         (
-            invalid_submit_explains(before, event, &after, &effects),
+            invalid_submit_explains(before, event, after, effects),
             "F2 invalid_submit_explains",
         ),
-        (list_is_shown(before, event, &after), "F3 list_is_shown"),
+        (list_is_shown(before, event, after), "F3 list_is_shown"),
         (
-            create_refreshes(before, event, &after),
+            create_refreshes(before, event, after),
             "F4 create_refreshes",
         ),
-        (start_loads(before, event, &effects), "F5 start_loads"),
+        (start_loads(before, event, effects), "F5 start_loads"),
         (
-            failures_are_shown(before, event, &after),
+            failures_are_shown(before, event, after),
             "F6 failures_are_shown",
         ),
+        (loaded_data_is_kept(before, after), "P7 loaded_data_is_kept"),
+        (complete_works(before, event, effects), "F7 complete_works"),
         (
-            loaded_data_is_kept(before, &after),
-            "P7 loaded_data_is_kept",
-        ),
-        (complete_works(before, event, &effects), "F7 complete_works"),
-        (
-            completion_marks_its_todo(before, event, &after),
+            completion_marks_its_todo(before, event, after),
             "F8 completion_marks_its_todo",
         ),
         (
-            first_load_shows_spinner(before, &after, &effects),
+            first_load_shows_spinner(before, after, effects),
             "F9 first_load_shows_spinner",
         ),
         (
-            failed_load_stops_spinner(before, event, &after),
+            failed_load_stops_spinner(before, event, after),
             "F10 failed_load_stops_spinner",
         ),
-        (changes_only(&frame, before, &after, &effects), frame.rule),
+        (
+            Verdict::of(changes_only(&frame, before, after, effects)),
+            frame.rule,
+        ),
     ];
-    match checks.iter().find(|(ok, _)| !ok) {
-        Some((_, name)) => Err(name),
-        None => Ok(()),
-    }
+    checks.into_iter().chain(other_frames).collect()
 }

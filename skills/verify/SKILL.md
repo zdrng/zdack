@@ -18,6 +18,11 @@ Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's argume
 | Core imports nothing | an import listed (a core crate or an allowed dependency reaches the outside), "can't find crate for `std`", "undefined symbol", or a core crate missing from `crates/core-probe` | pass the value into the core as data or return the request as an effect; drop or replace the dependency (ask the user: `allowed-deps` is theirs); add the crate and calls to its entry points to the probe; a missing `wasm-tools`, `wasm32v1-none` target or `lld` is a tool problem (`nix develop` provides them) | removing the step or the probe, deleting a probe export to hide an import, a skip |
 | Model check | a property is violated | read the shortest trace and the property name; fix the logic | changing `spec.rs` without approval |
 | Spec teeth | a broken implementation passes | the spec is too weak: propose a stronger property to the user | deleting the broken implementation |
+| Vacuity | `VACUOUS SPECIFICATION`: a property never applied (its premise never held), e.g. `P5 deleted_stays_deleted` in a world without deletes | the property was never checked. Extend the world until its premise holds: add the missing input to `all_requests()`/`all_events()`, raise the depth, or add a start (a boundary state). If its premise can never hold, the property is wrong: tell the user and propose a fix (spec change) | deleting the property, returning `Holds` where the premise does not hold, removing a name from `FRAMES` |
+| Outcome coverage | `NOT REACHED`: an input kind × outcome kind that the world never reaches and the spec does not rule out | extend the world (an input, depth, a start such as the template's `one_id_left`); if it cannot happen by design, propose an `X…` statement in `ruled_out` saying why, in plain words (spec change, approval) | ruling an outcome out to get green without the user's approval, shrinking `ALL` |
+| Outcome coverage | `RULED OUT BUT REACHED`: the code reaches an outcome an `X…` excludes, with the shortest trace | the code does something the spec says cannot happen: fix the code; if the `X…` is wrong, ask the user | deleting the `X…` |
+| Outcome coverage | `NOT IN THE LIST OF KINDS`: a kind was reached that `ALL` does not list | add it to `ALL` and decide its combinations in `ruled_out` (approval) | – |
+| Catalogue | `stale note in spec::INTENDED` | the behaviour the user confirmed no longer happens: tell the user what changed, and remove or rewrite the note with their approval | deleting the note silently |
 | Noninterference | `N1`/`N2` with two states and two traces | another user's data reaches the observer: remove the flow; if intended, propose a `D…` declassification to the user | widening `Seen` or `Released` without approval |
 | trybuild | a forbidden program now compiles, or the message changed | restore the guarantee; if only the wording changed, review and re-snapshot | `TRYBUILD=overwrite` without reading the diff |
 | Docs | broken intra-doc link, missing docs | fix the docs | – |
@@ -29,6 +34,8 @@ Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's argume
 | Mutants | a mutant survives outside `spec.rs` | add a property (with approval) or a boundary test | excluding the file |
 
 Rules: fix causes, not symptoms. If the only fix is a spec or rule change, stop and ask the user, explaining the trade-off.
+
+Open questions in the catalogue (`cargo test --release -p <core> catalogue -- --nocapture`) do not make `verify.sh` red: they are behaviour the spec allows that the user has not decided on. Mention the number of open questions per core in the report, and offer to go through them (`/zdack:spec`).
 
 ## Report
 

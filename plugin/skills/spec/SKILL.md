@@ -1,6 +1,6 @@
 ---
 name: spec
-description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U/N properties, failing (red) checks and a teeth test, before any logic is written.
+description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U/N properties, checked for vacuity and outcome coverage, with the questions about what the spec allows answered, then failing (red) checks and a teeth test, before any logic is written.
 argument-hint: "[feature description]"
 ---
 
@@ -50,35 +50,52 @@ Checklist when the feature has per-user data (or touches data of more than one u
 - for each such flow: remove it by design when that is cheap (per-user keys, the same refusal), otherwise declare it as a `D…` in plain words ("D2 – a member learns how many seats the team has left") and ask the user to decide. Never leave a flow unnamed
 - that N1 and N2 cover the new requests and queries (they do once the inputs are in the model-check world and in the probes)
 
-**Show the sentences to the user verbatim and wait for approval.** If the user is not reachable, continue but label them "UNREVIEWED SPECIFICATION" in the final report.
+Every property has a premise ("if the owner completes their todo, …", "every deleted todo …") and the premise must be able to hold in the model-check world: a property whose premise never holds is vacuous, true without ever being checked. Write the premise into the sentence, so the user sees when the property speaks.
 
-## 3. Types first
+The outcome matrix, for every new kind of input: every outcome it can come to (accepted and what changes, nothing to do, a retry, each refusal; in an app: nothing, a change of the screen, each kind of call it asks for), and for each one it can never come to an **X…** statement in plain words saying why ("X3 – only a create takes an ID, so only a create is refused for want of one"). A new refusal (error variant) is a new column for every input kind.
+
+## 3. Check what the spec allows, then ask
+
+Green checks show that the code meets the spec; they cannot show that the spec says what the user means. Before asking for approval:
+
+1. **Run the spec checks on the current code:** `cargo test --release -p <core> -- no_property_is_vacuous every_outcome every_reaction` (one run per core). They must be green before the feature starts: a vacuous property or an unreached outcome in the existing spec is a finding for the user (see `/zdack:verify`).
+2. **Run the catalogue of every core the feature touches:** `cargo test --release -p <core> catalogue -- --nocapture`. It prints, per kind of input, the shortest trace to each outcome, the `X…` statements the checker confirmed, and the open questions: behaviour the spec allows that may not be intended, found by lenses over the whole world (server: a request about a deleted item accepted, a key reused for another request, an accepted request with nothing to do, a part of the state that never goes back, two users' requests whose order matters; app: an offered action that does nothing, two answers whose order changes the screen). Read the questions that touch the feature.
+3. **Apply the same lenses to the new sentences**, by hand: what may happen after the new item ends (is deleted, closed, paid)? What does a retry with a key used for something else do? Can the new command be accepted with nothing to do? What can never be undone? Which pairs of requests (two users, or a request and its answer) give a different result in the other order?
+4. **Show the user**, verbatim and together: the sentences, the outcome matrix with its `X…` statements, and every question as a yes/no question in plain words, with its shortest trace ("A complete of a deleted todo, sent with the key of an earlier complete, is accepted as a retry. Intended?"). Each answer goes into `spec.rs`: "not intended" becomes a new property (P/F/U/X); a flow to another user becomes a `D…`; "intended" becomes a note in `spec::INTENDED` (the question's key and the answer in the user's words), after which the catalogue lists it as answered. Never answer a question yourself, and never change behaviour in response to one without the user's answer.
+
+**Wait for approval of the sentences and the answers.** If the user is not reachable, continue but label them "UNREVIEWED SPECIFICATION" in the final report, and list the open questions.
+
+## 4. Types first
 
 - New domain values → newtypes in `domain` with `FromUntrusted` parsers (+ property tests in `props.rs`).
 - New commands/events → enum variants (`UserCmd`, `EventKind`). Events stay sealed by the `Event` struct's private field, so a new `EventKind` variant needs no attribute; shells must not construct events. New queries → `Query` variants and `#[non_exhaustive]` view types built from a witness. New capabilities/witnesses where permissions depend on data.
 - Make as many properties as possible **true by type**, and add a `tests/ui/*.rs` trybuild case for each (`TRYBUILD=overwrite cargo test -p <crate> --test compile_fail`, review the `.stderr`).
 
-## 4. Encode the properties
+## 5. Encode the properties
 
-- Add each property to `spec.rs` as `#[must_use] pub fn … -> bool` with its identifier and sentence as doc comment, and add it to the list in `check_step` (writes) or `check_query` (reads). (The zdack hook asks the user to approve this edit – expected.)
+- Add each property to `spec.rs` as `#[must_use] pub fn … -> Verdict` with its identifier and sentence as doc comment, and add it to the list in `judge_commit`/`judge_step` (writes) or `judge_query` (reads). (The zdack hook asks the user to approve this edit – expected.) The premise is explicit: `Verdict::when(premise, conclusion)`, `Verdict::every(cases)` for "every …" (not applicable without a case), `Verdict::NotApplicable` from an early return; `Verdict::of(conclusion)` only for a property without a premise. Never return `Holds` where the premise does not hold: that hides a vacuous property.
+- New kinds of input or outcome: a variant of the kind enums (`Command`/`Came`, `Asked`/`Answered` in the server, `Input`/`Reaction` in the app), in its `ALL` list, and every new combination decided in the exhaustive `ruled_out` `match` (`None`: reachable; `Some(X…)`: ruled out, with its sentence). The `match` has no catch-all, so a new variant does not compile until every combination is decided.
+- A new frame rule goes into `FRAMES` too, so an arm the world never reaches is reported as vacuous.
 - Frame properties are arms of `footprint` (its `match` is exhaustive, so the new variant does not compile without one): the rule's identifier and name, and its `Place`s (and effects). Its sentence goes into the list on `changes_only`. A new kind of place (a new state field some step may change) is a new `Place` variant with its line in `changes_only`'s `outside`. Never widen a footprint to make a check green without the user's approval: a wider frame is a weaker spec.
 - In `decide`/`update`, give every new variant the **no-op arm** (`Ok(vec![])` / `(m, vec![])`). Never `todo!()` – it is forbidden and would panic.
-- `model_check.rs`: add the new inputs to `all_requests()`/`all_queries()`/`all_events()`; keep the world small (it must finish in seconds).
+- `model_check.rs`: add the new inputs to `all_requests()`/`all_queries()`/`all_events()`; keep the world small (it must finish in seconds), but big enough that every premise holds somewhere and every allowed outcome is reached. An outcome the small world cannot reach (a counter at its end) gets a second start in the survey, as `one_id_left` in the template's server model check does, not an exemption.
+- Extend `vacuity_has_teeth` when it helps: a world without the new input must report the new properties as vacuous (`assert_vacuous(name, "F…", …)`).
 - Extend `frame_has_teeth` with at least one implementation that does what the new command asks plus one side change the frame forbids (another item touched, another field of the same item, a counter bumped, a key recorded on a refusal, an extra effect), asserted with `assert_caught_by(name, "U…", …)`. Write side changes into `apply` or a store (via `check_commit`) as well as into `decide`: state changes happen there.
 - Extend `spec_has_teeth` when a new kind of mistake becomes possible (e.g. a broken implementation that skips the new permission check). Every new query gets at least a broken implementation that leaks foreign items (caught by the visibility P) and one that returns nothing (caught by the F).
 - Noninterference: a new kind of per-user data is a new field of `Seen` (and its line in `seen_by`); a declared flow is a new field of `Released` with its `D…` sentence. Add the new requests and queries to the N1 world (`ni_envelopes`, `probes_of`) and the N2 turns. Extend `noninterference_has_teeth` with an implementation that passes every I/P/F/U property (assert it with `assert_holds(check_with(…))`) and leaks through the new feature (a refusal that tells foreign from missing, an ID or count that reveals another user's action), asserted with `assert_caught_by(name, "N1", …)`; and for each new `D…`, a test that the real implementation is caught without it.
 - Boundary tests for values the small world cannot reach; a Kani harness in `proofs.rs` for properties over whole value ranges.
 
-## 5. Confirm red
+## 6. Confirm red
 
 Run `cargo test --release -p <core-crate>`:
-- `every_reachable_state_satisfies_the_spec` **fails**, naming a new F property – this is the expected red state.
-- `spec_has_teeth`, trybuild and all other tests **pass**.
+- `every_reachable_state_satisfies_the_spec` **fails**, naming a new F property – this is the expected red state. The checks that survey the real implementation (`no_property_is_vacuous`, `every_outcome_is_reached_or_ruled_out`/`every_reaction_…`, the catalogue) fail with the same violation: expected too.
+- `spec_has_teeth`, `vacuity_has_teeth`, `coverage_has_teeth`, trybuild and all other tests **pass**.
 
 If the main model check is already green, the new F properties do not demand anything: strengthen them. If the teeth test fails, the spec is too weak: strengthen it.
 
-## 6. Report
+## 7. Report
 
-- the approved properties (identifier + sentence, frames and declassifications included) and which are guaranteed by types
+- the approved properties (identifier + sentence, frames, `X…` statements and declassifications included) and which are guaranteed by types
+- the questions asked and the answers, and where each answer went (property, `D…`, `INTENDED`); open questions, if the user was not reachable
 - what is red and why (the expected failing property)
-- next step: `/zdack:feature`
+- next step: `/zdack:feature`, which ends by running the catalogue again: a question the new code raises goes back to the user

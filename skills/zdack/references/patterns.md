@@ -26,6 +26,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 20. Atomic decision – a decision is committed only on the snapshot it was made on
 21. Frame properties – every step changes only what it names
 22. Noninterference – what one user is told never depends on another's data
+23. Validating the spec – vacuity, outcome coverage and the catalogue of surprises
 
 ---
 
@@ -641,3 +642,79 @@ Why it is shaped this way:
 **Kani.** Prove the per-value rule: what the ownership rule (`owns`) and the read filter (`visible`, `answer`) say about a todo the actor does not own does not depend on that todo (every owner, ID and done flag); it is the answer for a missing one (`a_foreign_todo_tells_nothing`). Whole states, lists and titles are the model checker's.
 
 **Rule:** Every core with data of more than one user has `seen_by`, `told`, N1 and N2, checked for every observer, and `noninterference_has_teeth`. Every flow that remains is a `D…` in `Released`, in plain words, approved by the user, with a test that it is real. Never widen `Seen` or `Released` to make a check green without the user's approval: that declares a leak.
+
+## 23. Validating the spec – vacuity, outcome coverage and the catalogue of surprises
+
+**When:** Always, in every core with a `spec.rs`. Verification shows that the code meets the spec; it cannot show that the spec says what the human means. A property can be true without ever being checked, an outcome can be possible without anyone having seen it, and behaviour can be allowed without anyone having decided it. zdack's goal is that every effect is either named in the spec or put to the human as a question, never silently allowed. Three aids from model-checking practice: vacuity checking (Beer et al., 1997; a property is vacuous when it holds only because its premise never does), coverage (which input reaches which outcome), and scenario exploration (Alloy's instances, TLA+ traces: show the human what the spec permits).
+
+**Every property says when it speaks:**
+
+```rust
+pub enum Verdict { Holds, Violated, NotApplicable }        // domain::Verdict
+
+/// F2 – The owner can always complete their todo.
+pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> Verdict {
+    let Request::User(who, UserCmd::Complete { id }) = &env.request else {
+        return Verdict::NotApplicable;                       // not a complete: says nothing
+    };
+    let owner = before.todo(*id).is_some_and(|t| t.owner == who.user());
+    Verdict::when(owner && !key_used(before, env), after.todo(*id).is_some_and(|t| t.done))
+}
+/// P5 – Deleted stays deleted. Forever.
+pub fn deleted_stays_deleted(before: &State, after: &State) -> Verdict {
+    let stays = |id| after.deleted.contains(id) && !after.todos.contains_key(id);
+    Verdict::every(before.deleted.iter().map(stays))           // nothing deleted yet: n/a
+}
+
+pub fn judge_commit(before, env, out, after) -> Vec<(Verdict, &'static str)>;   // every property, named
+pub fn check_commit(before, env, out, after) -> Result<(), &'static str> {
+    first_violated(&judge_commit(before, env, out, after))
+}
+pub const FRAMES: [&str; 5] = [U1, U2, U3, U4, U5];         // every arm of `footprint`, so an unreached one shows
+```
+
+A `bool` property turned into a `Verdict` keeps every violation: only its `true` is split into "held" and "did not apply". That is why it cannot opt out silently: there is no `bool` in `check_commit` any more, and returning `Holds` without the premise is visible in review.
+
+**Vacuity, in `model_check.rs`:** the main world runs as a `testkit::survey`, which explores like `explore` and records, per label, the shortest trace that shows it. Each step's verdicts become labels (`testkit::judged`: `Judged(name)` always, `Applied(name)` when the premise held). `assert_applied(sightings)` fails, naming every property judged but never applied, with the explanation "the world is too small, or the property can never trigger". The sightings of all worlds of the model check count together (main, boundary start, restore, concurrency). `vacuity_has_teeth` takes an input out of the world (deletes, ticks) and requires `assert_vacuous(name, "P5", …)`. `testkit::noninterference` fails as `Vacuous` when it compared no two states.
+
+**Outcome coverage, declared in `spec.rs`:**
+
+```rust
+pub enum Command { GuestLog, Create, Complete, Delete, Log }      // Command::of(&Request), exhaustive
+pub enum Came { Done, NothingToDo, Retry, Refused(DecideError) }  // Came::of(before, env, out)
+
+/// X3 – Only a create takes an ID, so only a create is refused for want of one.
+const X3: &str = "X3 only_a_create_runs_out_of_ids";
+pub const fn request_ruled_out(command: Command, came: Came) -> Option<&'static str> {
+    match (command, came) {                                         // no catch-all
+        (GuestLog | Create | Complete | Delete | Log, Done | Retry)
+        | (Complete, NothingToDo | Refused(NotFound))
+        | (Delete, Refused(NotFound))
+        | (Create, Refused(IdSpaceExhausted)) => None,              // must be reached
+        (GuestLog | Create | Delete | Log, NothingToDo) => Some(X1),
+        (GuestLog | Create | Log, Refused(NotFound)) => Some(X2),
+        (GuestLog | Complete | Delete | Log, Refused(IdSpaceExhausted)) => Some(X3),
+    }
+}
+```
+
+Each step also records `Reached((kind, outcome))`. `assert_covered(worlds, universe, ruled_out)` reports what is missing (neither reached nor ruled out), contradicted (ruled out but reached, with the shortest trace) and unlisted (reached, but not in `ALL`). The kinds embed the error enums (`Refused(DecideError)`), so a new refusal is a new column, and the `match` does not compile until every combination with it is decided. A combination the small world cannot reach is reached from another start, not exempted: the template's server explores again from a state with one ID left, which is how a create refused for want of an ID gets a trace (before, only a boundary unit test touched it). `coverage_has_teeth` drops that start (the combination is reported missing) and runs an implementation that refuses a foreign todo as "exhausted" (it passes every single-run property, a leak only N1 sees, and contradicts X3). In the app core, `Input × Reaction` (nothing, a changed screen, each kind of call) and `ruled_out` play the same roles; `broken_tick_burns_an_id` stays inside its frame and contradicts X4.
+
+**The catalogue, `catalogue.rs` (test-only):**
+
+```text
+cargo test --release -p server-core catalogue -- --nocapture
+  complete   done                 u1 creates [k1] → u1 completes #0 [k2]
+             nothing to do        u1 creates [k1] → u1 completes #0 [k2] → u1 completes #0 [k3]
+  …
+  Q4 [key-reused create, complete, delete or log] A create, complete, delete or log sent with a key
+     its sender already used for a different request is taken as a retry of that request:
+     accepted, and nothing happens. Intended?
+       u1 logs [k1] → u1 creates [k1]
+```
+
+Questions are derived, not picked: each **lens** looks at every transition of the world (or every pair of inputs) for one kind of surprise, and the survey gives the shortest trace. Server lenses: **after-end** (a request about a deleted item is accepted), **key-reused** (a retry whose key was first used for a different request, found with a history variable: the explored state also remembers what each key was first used for), **nothing-to-do** (accepted, key used up, nothing changes), **one-way** (a part of the state that steps change in one direction only and no property states it), **order** (two requests of two different requesters whose order changes what they are told). App lenses: **ignored** (an action the screen offers comes to nothing, and the user is not told why), **order** (two answers in flight whose order leaves a different screen or different requests in flight). A new kind of entity usually needs no new lens; a new kind of surprise does.
+
+Every answer goes into `spec.rs`, with the user's approval: "not intended" becomes a property (and the lens stops finding it), a flow to another user a `D…`, "intended" an entry in `INTENDED` (`Intended { question, answer }`). The catalogue lists answered questions as answered, and fails on a note whose question no longer comes up: the behaviour changed, so the note is stale.
+
+**Rule:** Every property returns a `Verdict` with its premise explicit; every frame rule is in `FRAMES`; every input kind × outcome kind is reached or ruled out by an `X…`; `no_property_is_vacuous`, `every_outcome_is_reached_or_ruled_out` (app: `every_reaction_…`) and their teeth tests run in every model check. A red vacuity or coverage check is fixed by extending the world (an input, depth, a start), never by deleting a property or ruling an outcome out without the user. `/zdack:spec` runs the catalogue before approval and puts its questions to the user; an open question is reported, never answered by the agent.

@@ -6,12 +6,12 @@ Created from the zdack template. A todo app that shows every zdack pattern end t
 zdack.toml               zdack version, core crates + allowed dependencies (hooks activate here)
 crates/
   domain/                Untrusted, Secret, typed IDs, Title, NonEmpty, Cents, IdempotencyKey
-  server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P11, F1–F7, U1–U5, N1–N2, D1), model checks, teeth tests, Kani, incident.rs (log lines as tests)
-  app-core/              update/view, spec.rs (I1–I2, P1–P7, F1–F10, U1–U8), model check, teeth test
+  server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P11, F1–F7, U1–U5, N1–N2, D1, X1–X5), model checks (with vacuity and outcome coverage), teeth tests, Kani, incident.rs (log lines as tests), catalogue.rs (outcomes and open questions)
+  app-core/              update/view, spec.rs (I1–I2, P1–P7, F1–F10, U1–U8, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
   server-shell/          axum HTTP shell (Idempotency-Key header, bearer tokens, a replayable JSON request log, JSON-lines journal, `replay`)
   bindings/              UniFFI bridge → Kotlin/Swift
   bindgen/               uniffi-bindgen tool (build time only)
-  testkit/               breadth-first model checker with shortest counterexamples, and a two-run noninterference check
+  testkit/               breadth-first model checker with shortest counterexamples, a two-run noninterference check, and surveys for vacuity and outcome coverage
   core-probe/            the core crates as one WebAssembly module that must import nothing (not shipped, never run)
 apps/android/            Kotlin/Compose shell (renders Screen, executes effects)
 scripts/verify.sh        Definition of Done
@@ -22,6 +22,8 @@ scripts/verify.sh        Definition of Done
 ```bash
 scripts/verify.sh              # format, lints, core purity, core imports nothing (WebAssembly), tests, docs, bridge, cargo-deny, Kani if installed
 scripts/verify.sh --full       # + Kani mandatory + mutation testing
+cargo test --release -p server-core catalogue -- --nocapture   # every outcome's shortest trace, and the open questions
+cargo test --release -p app-core catalogue -- --nocapture      # the same for the app
 cargo run -p server-shell      # http://127.0.0.1:3000, tokens: alice-token, bob-token
 cargo run -p server-shell -- --journal todos.jsonl   # the same, persisted and restored on restart
 cargo run -p server-shell > requests.jsonl           # the request log is stdout, diagnostics stderr

@@ -37,7 +37,7 @@ pub struct QueryEnvelope {
 }
 
 /// Why a query has no answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QueryError {
     /// Does not exist OR belongs to someone else (deliberately indistinguishable).
     NotFound,

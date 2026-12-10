@@ -8,6 +8,7 @@ publish = false
 description = "zdack test kit: a breadth-first model checker with shortest counterexamples. Dev-dependency only."
 
 [dependencies]
+domain = { path = "../domain" }  # Verdict: what a property says about one step
 
 [lints]
 workspace = true

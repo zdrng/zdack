@@ -38,11 +38,16 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 - Kani harness for properties over large ranges (counters, amounts, IDs), as value-level lemmas over small pure functions (see "Kani in practice" in `references/tooling.md`).
 - `cargo mutants --package <core>`: a surviving mutant outside `spec.rs` means a missing property or boundary test – propose it to the user (spec change → approval).
 
-## 4. Done
+## 4. Ask what the new code allows
+
+Once the core is green, run the catalogue of every core you changed: `cargo test --release -p <core> catalogue -- --nocapture`. An open question that was not there before the feature (and is not in `spec::INTENDED`) is behaviour the new code allows that nobody decided: show it to the user, yes/no, with its trace. Their answer is a spec change (a property, a `D…`, or an `INTENDED` note) and needs approval; do not change behaviour on your own.
+
+## 5. Done
 
 Run `/zdack:verify` (or `scripts/verify.sh`). Finish only when green.
 
 Final report:
 - what was implemented, by crate
 - for each new property: **guaranteed by types / exhaustively checked (bounded) / symbolically proven / tested**
+- the questions the catalogue raised and what the user answered (or that they are open)
 - what is unproven (shell code, Kotlin not compiled here, Kani not installed, …)

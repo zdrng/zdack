@@ -17,6 +17,7 @@ pub mod non_empty;
 pub mod secret;
 pub mod title;
 pub mod untrusted;
+pub mod verdict;
 
 pub use id::{TodoId, UserId};
 pub use idempotency::{IdempotencyKey, IdempotencyKeyError};
@@ -25,6 +26,7 @@ pub use non_empty::NonEmpty;
 pub use secret::Secret;
 pub use title::{Title, TitleError};
 pub use untrusted::{FromUntrusted, Untrusted};
+pub use verdict::{Verdict, first_violated};
 
 #[cfg(kani)]
 mod proofs;

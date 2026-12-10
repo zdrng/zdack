@@ -13,6 +13,7 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 | 1b | Binary purity | `crates/core-probe` for `wasm32v1-none` + wasm-tools | the compiled core, with every dependency, imports nothing: it has no way to reach a clock, randomness, files, the network or the environment | low, about a second |
 | 2 | Tests | proptest, trybuild, boundary tests | properties for many inputs; type guarantees stay in place | medium |
 | 3 | Model checking | `testkit::explore`, `testkit::noninterference` (`model_check.rs`) + teeth tests | **all** states of a small world, and all pairs of them one user cannot tell apart; the spec rejects broken implementations | medium |
+| 3b | Spec validation | `testkit::survey` (vacuity, outcome coverage) + the catalogue (`catalogue.rs`) | every property applied at least once, every input kind × outcome kind reached or ruled out by an `X…`; what the spec allows that may not be intended is put to the human as questions | low, seconds |
 | 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
 | 4b | Test quality | cargo-mutants | the specification actually detects bugs | high (CI) |
 | 5 | Deductive | Verus, Aeneas→Lean, Creusot | unbounded proofs | high, critical cores only |
@@ -43,6 +44,17 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 - **`verify.sh`, step "Core imports nothing"** (normal and `--full`, not `--quick`; about a second after the first build): builds a throwaway module whose dependency reads a clock through an import and requires the check to report it (the teeth); checks that the probe depends on exactly the crates in `zdack.toml`, exports a function named after each, and keeps the workspace's lints; builds the probe (and runs clippy on it for that target); lists its imports with `wasm-tools print`, cross-checked against the import count `wasm-tools objdump` reports, and fails naming every import. A missing `wasm-tools`, target or linker is an error, never a skip.
 - **What it shows.** The compiled core and its whole dependency closure, as far as the probe's exports reach it, have no way to call the outside: every effect must leave as a return value (the app core's `Effect`s, the server's events and views).
 - **What it does not show.** Core code that no export reaches is not in the module (add a call for every new public entry point). It says nothing about the native build's linkage (the shells link the core with `std` and the platform's libraries), about the shells, or about what the core computes (that is the spec's job). Memory tricks through `unsafe` are excluded by the lints, not by this check; a module that loops forever or traps still imports nothing.
+
+### Validating the spec (vacuity, coverage, catalogue)
+
+Verification answers "does the code meet the spec?". These answer "does the spec say something, and is it what the human means?" (pattern 23 in `patterns.md`).
+
+- **`testkit::survey`** explores like `explore` and records labels per transition, each with its shortest trace (breadth-first: the first sighting is on a shortest trace). `testkit::judged(&verdicts)` turns a step's `(Verdict, name)` list into labels and fails on the first violation, so a survey is also a full model check.
+- **Vacuity:** `never_applied`/`assert_applied` over the sightings of every world of the model check; `assert_vacuous` for the teeth (a world shrunk on purpose). `testkit::noninterference` fails as `Failure::Vacuous` when it compared no two states.
+- **Outcome coverage:** `coverage`/`assert_covered(worlds, universe, ruled_out)`: missing, contradicted (with the shortest trace), unlisted.
+- **Catalogue:** `cargo test --release -p <core> catalogue -- --nocapture`, a test that prints the outcome table and the open questions and fails on a stale `INTENDED` note. About two seconds for the template's server core, a tenth of a second for its app core.
+- **Cost:** the survey keeps one trace per label, not per state; the template's main server world (10,876 states, 641,684 transitions with the queries as inputs) is surveyed in about one and a half seconds in release mode. The catalogue's history variable (what each key was first used for) makes its world larger; it runs one step shallower.
+- **Limits:** bounded like the model check. A lens finds only the kind of surprise it looks for; questions are found on shortest traces.
 
 ## C. Boundaries: generate types instead of writing them
 

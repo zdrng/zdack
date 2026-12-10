@@ -9,6 +9,12 @@
 //! (6 conflicting requests with two keys each, either client may send any of them, 8 steps
 //! deep), with its journal restored (F6) and its request log rerun (F7) after the steps, and
 //! every real or forged journal entry of a small world against restore.
+//!
+//! The spec itself is checked too: no property may be vacuous (each one applied at least once in
+//! these worlds), and every kind of request and query comes to every kind of outcome the spec
+//! does not rule out (`spec::request_ruled_out`, `spec::query_ruled_out`). For that, the main
+//! world also runs as a survey with the queries as inputs, and once more from a boundary start
+//! where a single ID is left, which the small world cannot reach.
 
 use crate::auth::{Actor, Authenticated, Sessions};
 use crate::ledger::{Claim, Divergence, Entry, Ledger, Rerun, replay};
@@ -17,15 +23,19 @@ use crate::logic::{
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
-use crate::spec::{self, Answer, Ask, Decide, Logged, Outcome, Replay, RerunStep, Step};
+use crate::spec::{
+    self, Act, Answer, Answered, Ask, Asked, Came, Command, Decide, Logged, Outcome, Replay,
+    RerunStep, Step, Verdict,
+};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use domain::{IdempotencyKey, Secret, Title, TodoId, Untrusted, UserId};
 use testkit::{
-    Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore,
-    noninterference, reachable,
+    Bounds, Failure, Sighting, Stats, Survey, assert_applied, assert_caught, assert_caught_by,
+    assert_covered, assert_holds, assert_surveyed, assert_vacuous, coverage, explore, judged,
+    noninterference, reachable, survey,
 };
 
 const USERS: [UserId; 2] = [UserId::from_raw(1), UserId::from_raw(2)];
@@ -41,7 +51,7 @@ const KEYS: [IdempotencyKey; 3] = [
     IdempotencyKey::from_raw(2),
     IdempotencyKey::from_raw(3),
 ];
-const BOUNDS: Bounds = Bounds {
+pub(crate) const BOUNDS: Bounds = Bounds {
     max_depth: 6,
     max_states: 200_000,
 };
@@ -71,7 +81,7 @@ fn all_requests() -> Vec<Request> {
     reqs
 }
 
-fn all_envelopes() -> Vec<Envelope> {
+pub(crate) fn all_envelopes() -> Vec<Envelope> {
     let requests = all_requests();
     KEYS.iter()
         .flat_map(|key| {
@@ -133,6 +143,226 @@ fn every_reachable_state_satisfies_the_spec() {
             stats.states, stats.transitions
         );
     }
+}
+
+// ───────────── The spec is not vacuous, and every outcome is reached ─────────────
+// The same world as a survey: every request and every query is an input (a query changes
+// nothing), every property of every step is judged, and each transition records which properties
+// applied and what its input came to, with the shortest trace. A second start, with a single ID
+// left, reaches what the small world cannot: a create refused for want of an ID.
+
+/// What a request or a query came to: the coverage check's combinations of kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Case {
+    /// A kind of request came to a kind of outcome.
+    Request(Command, Came),
+    /// A kind of query was answered with a kind of answer.
+    Query(Asked, Answered),
+}
+
+impl Case {
+    /// Every combination of the kinds the spec names.
+    pub(crate) fn all() -> Vec<Self> {
+        let requests = Command::ALL
+            .into_iter()
+            .flat_map(|c| Came::ALL.map(|o| Self::Request(c, o)));
+        let queries = Asked::ALL
+            .into_iter()
+            .flat_map(|a| Answered::ALL.map(|o| Self::Query(a, o)));
+        requests.chain(queries).collect()
+    }
+
+    /// The spec's `X…` statement that rules this combination out, if any.
+    pub(crate) const fn ruled_out(self) -> Option<&'static str> {
+        match self {
+            Self::Request(c, o) => spec::request_ruled_out(c, o),
+            Self::Query(a, o) => spec::query_ruled_out(a, o),
+        }
+    }
+}
+
+/// Every request (with every key) and every query of the main world, as inputs.
+pub(crate) fn all_acts() -> Vec<Act> {
+    all_envelopes()
+        .into_iter()
+        .map(Act::Request)
+        .chain(all_queries().into_iter().map(Act::Query))
+        .collect()
+}
+
+/// What one act shows on `s`: every property of its step judged, and what it came to.
+pub(crate) fn look(
+    decide: Decide,
+    ask: Ask,
+    s: &State,
+    act: &Act,
+) -> Result<Vec<Sighting<Case>>, String> {
+    match act {
+        Act::Request(env) => {
+            let (out, after) = decided_by(decide, s, env);
+            let mut seen = judged(&spec::judge_commit(s, env, &out, &after))?;
+            let came = Came::of(s, env, &out);
+            seen.push(Sighting::Reached(Case::Request(
+                Command::of(&env.request),
+                came,
+            )));
+            Ok(seen)
+        }
+        Act::Query(q) => {
+            let ans = ask(s, q);
+            let mut seen = judged(&spec::judge_query(s, q, &ans))?;
+            let answered = Answered::of(&ans);
+            seen.push(Sighting::Reached(Case::Query(
+                Asked::of(&q.query),
+                answered,
+            )));
+            Ok(seen)
+        }
+    }
+}
+
+/// What an act does to the state: a request is decided and applied, a query changes nothing.
+pub(crate) fn act_on(decide: Decide, s: &State, act: &Act) -> State {
+    match act {
+        Act::Request(env) => decided_by(decide, s, env).1,
+        Act::Query(_) => s.clone(),
+    }
+}
+
+/// The main world as a survey, from `start`, `depth` steps deep.
+fn survey_with(
+    decide: Decide,
+    ask: Ask,
+    start: State,
+    depth: usize,
+    acts: &[Act],
+) -> Result<Survey<Act, Sighting<Case>>, Failure<State, Act>> {
+    let bounds = Bounds {
+        max_depth: depth,
+        ..BOUNDS
+    };
+    survey(
+        start,
+        acts,
+        bounds,
+        |s, act| act_on(decide, s, act),
+        |s, act| look(decide, ask, s, act),
+    )
+}
+
+/// A state with a single ID left, which the small world cannot reach (it takes 2^32 − 2 creates).
+/// I1 holds in it; exploring from it as well over-approximates what is reachable, which only
+/// adds states to check.
+pub(crate) fn one_id_left() -> State {
+    State {
+        next_id: u32::MAX - 1,
+        ..State::default()
+    }
+}
+
+/// How deep the boundary world goes: a create takes the last ID, the next one is refused.
+pub(crate) const BOUNDARY_DEPTH: usize = 2;
+
+/// The main world and the boundary world, surveyed with the real implementation.
+pub(crate) fn surveyed(acts: &[Act]) -> [Survey<Act, Sighting<Case>>; 2] {
+    [
+        assert_surveyed(survey_with(
+            decide,
+            query,
+            State::default(),
+            BOUNDS.max_depth,
+            acts,
+        )),
+        assert_surveyed(survey_with(
+            decide,
+            query,
+            one_id_left(),
+            BOUNDARY_DEPTH,
+            acts,
+        )),
+    ]
+}
+
+#[test]
+fn no_property_is_vacuous() {
+    let [main, boundary] = surveyed(&all_acts());
+    let restore = assert_surveyed(survey_restore(replay));
+    let envelopes = concurrent_envelopes();
+    let concurrent = assert_surveyed(survey_store(
+        ledger_store,
+        replay,
+        rerun_step,
+        World::default(),
+        &envelopes,
+        &any_client_any_envelope(&envelopes),
+    ));
+    assert_applied(
+        main.seen
+            .keys()
+            .chain(boundary.seen.keys())
+            .chain(restore.seen.keys())
+            .chain(concurrent.seen.keys()),
+    );
+}
+
+/// The vacuity check has teeth: in a world shrunk on purpose (no deletes), every property about
+/// deleting is reported as never applied.
+#[test]
+fn vacuity_has_teeth() {
+    let no_deletes: Vec<Act> = all_acts()
+        .into_iter()
+        .filter(
+            |act| !matches!(act, Act::Request(env) if Command::of(&env.request) == Command::Delete),
+        )
+        .collect();
+    let [main, boundary] = surveyed(&no_deletes);
+    let sightings = || main.seen.keys().chain(boundary.seen.keys());
+    assert_vacuous("no deletes", "P5", sightings());
+    assert_vacuous("no deletes", "F3", sightings());
+    assert_vacuous("no deletes", "U3", sightings());
+}
+
+#[test]
+fn every_outcome_is_reached_or_ruled_out() {
+    let [main, boundary] = surveyed(&all_acts());
+    assert_covered(&[&main, &boundary], &Case::all(), |case| case.ruled_out());
+}
+
+/// The coverage check has teeth: a world without the boundary start misses an outcome, and an
+/// implementation that reaches a ruled-out outcome contradicts its `X…`.
+#[test]
+fn coverage_has_teeth() {
+    let [main, _] = surveyed(&all_acts());
+    let found = coverage(&[&main], &Case::all(), |case| case.ruled_out());
+    let exhausted = Case::Request(
+        Command::Create,
+        Came::Refused(DecideError::IdSpaceExhausted),
+    );
+    assert_eq!(
+        found.missing,
+        vec![exhausted],
+        "only the boundary world reaches it"
+    );
+    // Refusing a foreign todo as "exhausted" passes every single-run property (it is a leak, see
+    // `noninterference_has_teeth`), but it is an outcome X3 rules out.
+    let broken = assert_surveyed(survey_with(
+        broken_tells_foreign_apart,
+        query,
+        State::default(),
+        BOUNDS.max_depth,
+        &all_acts(),
+    ));
+    let contradicted = coverage(&[&broken], &Case::all(), |case| case.ruled_out()).contradicted;
+    let foreign_exhausted = Case::Request(
+        Command::Complete,
+        Came::Refused(DecideError::IdSpaceExhausted),
+    );
+    assert!(
+        contradicted
+            .iter()
+            .any(|(case, why, _)| *case == foreign_exhausted && why.starts_with("X3")),
+        "X3 contradicted: {contradicted:?}"
+    );
 }
 
 // ───────────── The spec has teeth ─────────────
@@ -483,15 +713,12 @@ fn queries_of(who: spec::Observer, ids: &[TodoId]) -> Vec<QueryEnvelope> {
 
 /// What `who` does in N1: every request (with every key) and query, and every request followed
 /// by a query or by a create (what the next ID says after it). A guest logs, twice.
-fn probes_of(who: spec::Observer) -> Vec<Vec<spec::Act>> {
-    let requests: Vec<spec::Act> = with_keys(&requests_of(who, &IDS), &KEYS)
+fn probes_of(who: spec::Observer) -> Vec<Vec<Act>> {
+    let requests: Vec<Act> = with_keys(&requests_of(who, &IDS), &KEYS)
         .into_iter()
-        .map(spec::Act::Request)
+        .map(Act::Request)
         .collect();
-    let queries: Vec<spec::Act> = queries_of(who, &IDS)
-        .into_iter()
-        .map(spec::Act::Query)
-        .collect();
+    let queries: Vec<Act> = queries_of(who, &IDS).into_iter().map(Act::Query).collect();
     let create = match who {
         Some(user) => Request::User(
             Authenticated::assume(user),
@@ -499,11 +726,11 @@ fn probes_of(who: spec::Observer) -> Vec<Vec<spec::Act>> {
         ),
         None => guest_log(),
     };
-    let creates: Vec<spec::Act> = with_keys(&[create], &KEYS)
+    let creates: Vec<Act> = with_keys(&[create], &KEYS)
         .into_iter()
-        .map(spec::Act::Request)
+        .map(Act::Request)
         .collect();
-    let mut probes: Vec<Vec<spec::Act>> = requests
+    let mut probes: Vec<Vec<Act>> = requests
         .iter()
         .chain(&queries)
         .map(|a| vec![a.clone()])
@@ -527,7 +754,7 @@ fn ni_envelopes() -> Vec<Envelope> {
 }
 
 /// An implementation's `decide`, committed with the real `apply`.
-fn decided_by(decide: Decide, s: &State, env: &Envelope) -> (Outcome, State) {
+pub(crate) fn decided_by(decide: Decide, s: &State, env: &Envelope) -> (Outcome, State) {
     let out = decide(s, env);
     let after = match &out {
         Ok(events) => apply_all(s.clone(), events),
@@ -596,7 +823,7 @@ struct Runs {
 #[derive(Clone, Debug)]
 enum Turn {
     /// The observer acts, in both runs.
-    Observer(spec::Act),
+    Observer(Act),
     /// Someone else acts in both runs.
     Both(Envelope),
     /// Someone else acts in the left run only.
@@ -618,11 +845,11 @@ fn turns() -> Vec<Turn> {
     let me = Some(USERS[0]);
     let mut turns: Vec<Turn> = with_keys(&requests_of(me, &ids), &keys)
         .into_iter()
-        .map(|env| Turn::Observer(spec::Act::Request(env)))
+        .map(|env| Turn::Observer(Act::Request(env)))
         .chain(
             queries_of(me, &ids)
                 .into_iter()
-                .map(|q| Turn::Observer(spec::Act::Query(q))),
+                .map(|q| Turn::Observer(Act::Query(q))),
         )
         .collect();
     let others: Vec<Request> = requests_of(Some(USERS[1]), &ids)
@@ -639,10 +866,10 @@ fn turns() -> Vec<Turn> {
 
 fn take_turn(step: Step, runs: &Runs, turn: &Turn) -> Runs {
     let (left, right) = match turn {
-        Turn::Observer(spec::Act::Request(env)) | Turn::Both(env) => {
+        Turn::Observer(Act::Request(env)) | Turn::Both(env) => {
             (step(&runs.left, env).1, step(&runs.right, env).1)
         }
-        Turn::Observer(spec::Act::Query(_)) => (runs.left.clone(), runs.right.clone()),
+        Turn::Observer(Act::Query(_)) => (runs.left.clone(), runs.right.clone()),
         Turn::Left(env) => (step(&runs.left, env).1, runs.right.clone()),
         Turn::Right(env) => (runs.left.clone(), step(&runs.right, env).1),
     };
@@ -1140,25 +1367,46 @@ fn check_store(
     envelopes: &[Envelope],
     ops: &[Op],
 ) -> Result<Stats, Failure<World, Op>> {
-    explore(
+    survey_store(store, replay, rerun, initial, envelopes, ops).map(|survey| survey.stats)
+}
+
+/// The concurrency world as a survey: every commit judged by `spec::judge_commit`, F6 after every
+/// step, F7 whenever nothing is in flight; records which properties applied.
+fn survey_store(
+    store: Store,
+    replay: Replay,
+    rerun: RerunStep,
+    initial: World,
+    envelopes: &[Envelope],
+    ops: &[Op],
+) -> Result<Survey<Op, Sighting<Case>>, Failure<World, Op>> {
+    survey(
         initial,
         ops,
         CONCURRENT_BOUNDS,
         |w, op| absorb(store(w, *op, envelopes).0, rerun),
         |w, op| {
             let (next, committed) = store(w, *op, envelopes);
+            let mut verdicts = Vec::new();
             if let Some(c) = committed {
-                spec::check_commit(&c.before, &c.envelope, &c.outcome, &c.after)?;
+                verdicts.extend(spec::judge_commit(
+                    &c.before,
+                    &c.envelope,
+                    &c.outcome,
+                    &c.after,
+                ));
             }
-            if !spec::journal_restores(replay, &next.journal, &next.ledger.state) {
-                return Err("F6 journal_restores".into());
-            }
+            verdicts.push((
+                spec::journal_restores(replay, &next.journal, &next.ledger.state),
+                "F6 journal_restores",
+            ));
             let next = absorb(next, rerun);
             let quiet = next.flights.iter().all(|f| *f == Flight::Idle);
-            if quiet && next.replayed.as_ref() != Some(&next.ledger.state) {
-                return Err("F7 log_replays".into());
-            }
-            Ok(())
+            verdicts.push((
+                Verdict::when(quiet, next.replayed.as_ref() == Some(&next.ledger.state)),
+                "F7 log_replays",
+            ));
+            judged(&verdicts)
         },
     )
 }
@@ -1368,23 +1616,18 @@ fn a_whole_log_replays_and_a_changed_one_does_not() {
         log.append(&mut world.log);
     }
     let state = &world.ledger.state;
-    assert!(spec::log_replays(rerun_step, &log, state), "the log reruns");
+    let replays = |lines: &[Logged]| spec::log_replays(rerun_step, lines, state);
+    assert_eq!(replays(&log), Verdict::Holds, "the log reruns");
     let mut changed = log.clone();
     changed[2].outcome = Ok(vec![]);
-    assert!(
-        !spec::log_replays(rerun_step, &changed, state),
-        "a changed outcome"
-    );
+    assert!(replays(&changed).is_violated(), "a changed outcome");
     let mut swapped = log.clone();
     swapped.swap(0, 4);
     assert!(
-        !spec::log_replays(rerun_step, &swapped, state),
+        replays(&swapped).is_violated(),
         "two lines in another order"
     );
-    assert!(
-        !spec::log_replays(rerun_step, &log[..4], state),
-        "a line missing"
-    );
+    assert!(replays(&log[..4]).is_violated(), "a line missing");
 }
 
 /// A rerun answers every read as the ledger does, in every reachable state of the small world.
@@ -1497,12 +1740,17 @@ fn all_entries() -> Vec<Entry> {
 }
 
 fn check_restore(replay: Replay) -> Result<Stats, Failure<State, Entry>> {
-    explore(
+    survey_restore(replay).map(|survey| survey.stats)
+}
+
+/// The restore world as a survey: every entry judged by `spec::judge_replay`.
+fn survey_restore(replay: Replay) -> Result<Survey<Entry, Sighting<Case>>, Failure<State, Entry>> {
+    survey(
         State::default(),
         &all_entries(),
         RESTORE_BOUNDS,
         |s, e| replay(s.clone(), e).unwrap_or_else(|_| s.clone()),
-        |s, e| spec::check_replay(replay, s, e).map_err(Into::into),
+        |s, e| judged(&spec::judge_replay(replay, s, e)),
     )
 }
 
