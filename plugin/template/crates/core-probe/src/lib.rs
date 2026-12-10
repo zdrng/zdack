@@ -137,10 +137,12 @@ fn kind_code(kind: &EventKind) -> u32 {
         EventKind::Created { id, owner, title } => {
             id.get() ^ owner.get() ^ count(title.as_str().len())
         }
-        EventKind::Completed { id, by } | EventKind::Deleted { id, by } => id.get() ^ by.get(),
+        EventKind::Completed { id, by }
+        | EventKind::Reopened { id, by }
+        | EventKind::Deleted { id, by } => id.get() ^ by.get(),
         EventKind::Logged { actor, message } => actor.map_or(0, UserId::get) ^ count(message.len()),
-        EventKind::KeyUsed { actor, key } => {
-            actor.map_or(0, UserId::get) ^ u32::from(key.get() == 0)
+        EventKind::KeyUsed { key, claim } => {
+            claim.actor().map_or(0, UserId::get) ^ u32::from(key.get() == 0)
         }
     }
 }
@@ -156,6 +158,7 @@ fn outcome_code(outcome: &Result<Outcome, NotPersisted>) -> u32 {
         ),
         Ok(Err(DecideError::NotFound)) => 1,
         Ok(Err(DecideError::IdSpaceExhausted)) => 2,
+        Ok(Err(DecideError::KeyReused)) => 4,
         Err(NotPersisted) => 3,
     }
 }
@@ -185,6 +188,7 @@ fn server_core_write(seed: u64, len: u32, ids: u64, key: u64, choice: u32) -> Op
     let token = Secret::new(token);
     let mut commands = vec![
         UserCmd::Complete { id: todo },
+        UserCmd::Reopen { id: todo },
         UserCmd::Delete { id: todo },
         UserCmd::Log {
             message: message.clone(),
@@ -239,6 +243,7 @@ fn server_core_write(seed: u64, len: u32, ids: u64, key: u64, choice: u32) -> Op
             codes.push(match divergence {
                 Divergence::Rejected(DecideError::NotFound) => 1,
                 Divergence::Rejected(DecideError::IdSpaceExhausted) => 2,
+                Divergence::Rejected(DecideError::KeyReused) => 5,
                 Divergence::Retry => 3,
                 Divergence::OtherEvents => 4,
             });
@@ -292,7 +297,8 @@ fn effect_code(effect: &Effect) -> u32 {
                     ApiCall::CreateTodo { title, key } => {
                         count(title.as_str().len()) ^ u32::from(key.get() == 0)
                     }
-                    ApiCall::CompleteTodo { id: target, key } => {
+                    ApiCall::CompleteTodo { id: target, key }
+                    | ApiCall::ReopenTodo { id: target, key } => {
                         target.get() ^ u32::from(key.get() == 0)
                     }
                 }
@@ -339,6 +345,7 @@ fn app_core_step(
             ApiResult::Todos(items),
             ApiResult::Created,
             ApiResult::Completed,
+            ApiResult::Reopened,
             ApiResult::Failed(failure),
         ],
         result,
@@ -349,6 +356,7 @@ fn app_core_step(
         Event::DraftChanged(Untrusted::new(raw.clone())),
         Event::SubmitPressed { key },
         Event::CompletePressed { id, key },
+        Event::ReopenPressed { id, key },
         Event::HttpDone {
             id: RequestId::from_raw(request),
             result,
@@ -361,9 +369,15 @@ fn app_core_step(
     let mut codes: Vec<u32> = effects.iter().chain(&more).map(effect_code).collect();
     codes.extend([
         u32::from(model.is_pending(pick(
-            &[Pending::List, Pending::Create, Pending::Complete(id)],
+            &[
+                Pending::List,
+                Pending::Create,
+                Pending::Complete(id),
+                Pending::Reopen(id),
+            ],
             first,
         )?)),
+        u32::from(model.is_changing(id)),
         screen
             .items
             .iter()
@@ -371,7 +385,7 @@ fn app_core_step(
                 acc ^ item.id.get()
                     ^ count(item.title.len())
                     ^ u32::from(item.done)
-                    ^ u32::from(item.completing)
+                    ^ u32::from(item.changing)
             }),
         u32::from(screen.loading),
         count(screen.draft.len()),

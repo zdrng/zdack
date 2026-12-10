@@ -304,6 +304,7 @@ fn command_check(
             let error = match refusal {
                 crate::log::Refusal::NotFound => DecideError::NotFound,
                 crate::log::Refusal::IdSpaceExhausted => DecideError::IdSpaceExhausted,
+                crate::log::Refusal::KeyReused => DecideError::KeyReused,
             };
             format!(
                 "assert_eq!(\n        kinds(&decide(&before, &request)),\n        Err(DecideError::{error:?}),\n        \"the outcome the log records\"\n    );"
@@ -365,6 +366,7 @@ fn rust_cmd(cmd: &UserCmd) -> String {
             format!("UserCmd::Create {{ title: title({:?}) }}", title.as_str())
         }
         UserCmd::Complete { id } => format!("UserCmd::Complete {{ id: todo({}) }}", id.get()),
+        UserCmd::Reopen { id } => format!("UserCmd::Reopen {{ id: todo({}) }}", id.get()),
         UserCmd::Delete { id } => format!("UserCmd::Delete {{ id: todo({}) }}", id.get()),
         UserCmd::Log { message } => format!("UserCmd::Log {{ message: {message:?}.into() }}"),
     }
@@ -390,6 +392,11 @@ fn rust_event(e: &EventKind) -> String {
             id.get(),
             rust_user(*by)
         ),
+        EventKind::Reopened { id, by } => format!(
+            "EventKind::Reopened {{ id: todo({}), by: {} }}",
+            id.get(),
+            rust_user(*by)
+        ),
         EventKind::Deleted { id, by } => format!(
             "EventKind::Deleted {{ id: todo({}), by: {} }}",
             id.get(),
@@ -399,10 +406,10 @@ fn rust_event(e: &EventKind) -> String {
             "EventKind::Logged {{ actor: {}, message: {message:?}.into() }}",
             rust_actor(*actor)
         ),
-        EventKind::KeyUsed { actor, key } => format!(
-            "EventKind::KeyUsed {{ actor: {}, key: {} }}",
-            rust_actor(*actor),
-            rust_key(*key)
+        EventKind::KeyUsed { key, claim } => format!(
+            "EventKind::KeyUsed {{ key: {}, claim: {} }}",
+            rust_key(*key),
+            rust_claim(claim)
         ),
     }
 }
@@ -691,6 +698,7 @@ mod tests {
         let raw = prop_oneof![
             titles.prop_map(|title| RawCmd::Create { title }),
             (0_u32..3).prop_map(|id| RawCmd::Complete { id }),
+            (0_u32..3).prop_map(|id| RawCmd::Reopen { id }),
             (0_u32..3).prop_map(|id| RawCmd::Delete { id }),
             Just(RawCmd::Log {
                 message: "m".into()
@@ -736,13 +744,14 @@ mod tests {
             message in ".{0,20}",
             key: u128,
             id: u32,
-            which in 0_u8..4,
+            which in 0_u8..5,
             who in token(),
         ) {
             let raw = match which {
                 0 => RawCmd::Create { title },
                 1 => RawCmd::Complete { id },
                 2 => RawCmd::Delete { id },
+                3 => RawCmd::Reopen { id },
                 _ => RawCmd::Log { message },
             };
             let mut sessions = Sessions::default();

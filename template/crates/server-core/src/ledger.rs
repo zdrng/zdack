@@ -34,9 +34,7 @@
 //! `rerun_serves`), so a claim taken from a log never changes a ledger that serves requests.
 
 use crate::auth::Authenticated;
-use crate::logic::{
-    DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd, apply_all, decide,
-};
+use crate::logic::{Claim, DecideError, Envelope, Event, EventKind, Outcome, apply_all, decide};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, View, query};
 use alloc::vec::Vec;
@@ -71,17 +69,6 @@ pub struct Decision<'tx> {
     envelope: Envelope,
     outcome: Outcome,
     brand: Brand<'tx>,
-}
-
-/// A request as the journal stores it: who asked and what, without the proof of login.
-/// Anyone can write one down; only [`Ledger::restore`] turns it back into a request, and only
-/// if the core decides exactly what the entry says it decided.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Claim {
-    /// From a guest.
-    Guest(GuestCmd),
-    /// From the user it names.
-    User(UserId, UserCmd),
 }
 
 /// One accepted request as it is persisted: the unit of the audit log. [`Tx::commit`] makes one
@@ -245,26 +232,6 @@ impl<'tx> Tx<'tx> {
                 Ok(Ok(events))
             }
             unchanged @ (Ok(_) | Err(_)) => Ok(unchanged),
-        }
-    }
-}
-
-impl Claim {
-    /// What a request claims: its command and the user its proof names. This is what a shell
-    /// logs and journals of a request; everything `decide` depends on is in it (F7).
-    #[must_use]
-    pub fn of(request: &Request) -> Self {
-        match request {
-            Request::Guest(cmd) => Self::Guest(cmd.clone()),
-            Request::User(who, cmd) => Self::User(who.user(), cmd.clone()),
-        }
-    }
-
-    /// The request this claims, with the proof re-created for the user it names.
-    pub(crate) fn request(&self) -> Request {
-        match self {
-            Self::Guest(cmd) => Request::Guest(cmd.clone()),
-            Self::User(user, cmd) => Request::User(Authenticated::claimed(*user), cmd.clone()),
         }
     }
 }

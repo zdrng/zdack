@@ -23,7 +23,7 @@ use core::marker::PhantomData;
 use domain::{IdempotencyKey, Title, TodoId, UserId};
 
 /// Everything a guest CAN express. There is no other variant.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GuestCmd {
     /// Leave a log message.
     Log {
@@ -33,7 +33,7 @@ pub enum GuestCmd {
 }
 
 /// Commands of logged-in users.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UserCmd {
     /// Create a todo.
     Create {
@@ -42,6 +42,11 @@ pub enum UserCmd {
     },
     /// Mark a todo as done.
     Complete {
+        /// Target.
+        id: TodoId,
+    },
+    /// Mark a done todo as open again.
+    Reopen {
         /// Target.
         id: TodoId,
     },
@@ -78,8 +83,50 @@ impl Request {
     }
 }
 
-/// A request plus its idempotency key. Retrying with the same key is safe. The key is the
-/// requester's own: the same key from another requester is another key.
+/// A request as the journal stores it and as a used key remembers it: who asked and what,
+/// without the proof of login. Anyone can write one down; only `Ledger::restore` and
+/// `Ledger::rerun` turn it back into a request, and only the core decides what it comes to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Claim {
+    /// From a guest.
+    Guest(GuestCmd),
+    /// From the user it names.
+    User(UserId, UserCmd),
+}
+
+impl Claim {
+    /// What a request claims: its command and the user its proof names. This is what a shell
+    /// logs and journals of a request, and what its key is recorded for; everything `decide`
+    /// depends on is in it (F7).
+    #[must_use]
+    pub fn of(request: &Request) -> Self {
+        match request {
+            Request::Guest(cmd) => Self::Guest(cmd.clone()),
+            Request::User(who, cmd) => Self::User(who.user(), cmd.clone()),
+        }
+    }
+
+    /// Who asked: the user it names, or `None` for a guest.
+    #[must_use]
+    pub const fn actor(&self) -> Option<UserId> {
+        match self {
+            Self::Guest(_) => None,
+            Self::User(user, _) => Some(*user),
+        }
+    }
+
+    /// The request this claims, with the proof re-created for the user it names.
+    pub(crate) fn request(&self) -> Request {
+        match self {
+            Self::Guest(cmd) => Request::Guest(cmd.clone()),
+            Self::User(user, cmd) => Request::User(Authenticated::claimed(*user), cmd.clone()),
+        }
+    }
+}
+
+/// A request plus its idempotency key. Retrying with the same key is safe: the same request with
+/// the same key is a retry, another request with it is refused ([`DecideError::KeyReused`]). The
+/// key is the requester's own: the same key from another requester is another key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Envelope {
     /// Chosen by the client, identical on every retry of the same intent.
@@ -130,6 +177,13 @@ pub enum EventKind {
         /// By whom.
         by: UserId,
     },
+    /// A done todo was opened again.
+    Reopened {
+        /// Target.
+        id: TodoId,
+        /// By whom.
+        by: UserId,
+    },
     /// A todo was deleted.
     Deleted {
         /// Target.
@@ -144,13 +198,14 @@ pub enum EventKind {
         /// Content.
         message: String,
     },
-    /// An accepted request's key. Later requests of the same requester with this key are
-    /// no-ops; another requester's key is another key.
+    /// An accepted request's key, with the request it was used for. Whose key it is follows from
+    /// the claim (another requester's key is another key). Later, the same request of the same
+    /// requester with this key is a retry and decides nothing; another request with it is refused.
     KeyUsed {
-        /// Whose key (`None` = the guests).
-        actor: Option<UserId>,
         /// The key.
         key: IdempotencyKey,
+        /// The request it was used for, and so whose key it is.
+        claim: Claim,
     },
 }
 
@@ -164,6 +219,9 @@ pub enum DecideError {
     NotFound,
     /// All IDs are taken.
     IdSpaceExhausted,
+    /// The requester already used this key for a different request. (Only their own requests
+    /// count: another requester's use of the same key is another key.)
+    KeyReused,
 }
 
 /// Witness: "`by` owns `id`", bound to exactly this state snapshot.
@@ -211,6 +269,18 @@ pub(crate) fn complete(proof: &Owns<'_>) -> Vec<Event> {
     }
 }
 
+/// Reopening requires a proof of ownership. The mirror of [`complete`].
+pub(crate) fn reopen(proof: &Owns<'_>) -> Vec<Event> {
+    if proof.todo.done {
+        vec![Event::new(EventKind::Reopened {
+            id: proof.id,
+            by: proof.by,
+        })]
+    } else {
+        vec![] // already open: accepted, nothing changes
+    }
+}
+
 /// Deleting requires a proof of ownership.
 pub(crate) fn delete(proof: &Owns<'_>) -> Vec<Event> {
     vec![Event::new(EventKind::Deleted {
@@ -239,21 +309,46 @@ pub(crate) fn completed(todo: &Todo) -> Todo {
     }
 }
 
+/// The todo after it was reopened: open, with the same owner and title. What `apply` does to the
+/// one todo a reopen names (U6: a reopen changes only that todo's status).
+pub(crate) fn reopened(todo: &Todo) -> Todo {
+    Todo {
+        done: false,
+        ..todo.clone()
+    }
+}
+
+/// What a request's key says before anything else is decided: `None` for a key its requester has
+/// not used, `Some(Ok(()))` for a retry (the same request again, so nothing more to do), and
+/// `Some(Err(KeyReused))` for a key its requester used for a different request. `first` is what
+/// the key was first used for, if it was.
+pub(crate) fn key_check(first: Option<&Claim>, claim: &Claim) -> Option<Result<(), DecideError>> {
+    first.map(|earlier| {
+        if earlier == claim {
+            Ok(())
+        } else {
+            Err(DecideError::KeyReused)
+        }
+    })
+}
+
 /// Decides which events an envelope produces. Pure, total and read-only: it sees `&State`.
 /// Shells reach it only through `Tx::decide`, on the snapshot of their transaction.
 ///
 /// # Errors
 /// [`DecideError::NotFound`] for foreign/unknown todos,
-/// [`DecideError::IdSpaceExhausted`] when no ID is left.
+/// [`DecideError::IdSpaceExhausted`] when no ID is left,
+/// [`DecideError::KeyReused`] when the requester used the key for a different request.
 pub(crate) fn decide(s: &State, envelope: &Envelope) -> Outcome {
-    let actor = envelope.request.actor();
-    if s.is_key_used(actor, envelope.key) {
-        return Ok(vec![]); // a retry of something already done
+    let claim = Claim::of(&envelope.request);
+    let first = s.key_use(claim.actor(), envelope.key);
+    if let Some(retry) = key_check(first, &claim) {
+        return retry.map(|()| vec![]); // a retry decides nothing; another request is refused
     }
     let mut events = decide_request(s, &envelope.request)?;
     events.push(Event::new(EventKind::KeyUsed {
-        actor,
         key: envelope.key,
+        claim,
     }));
     Ok(events)
 }
@@ -286,6 +381,7 @@ fn decide_user(s: &State, user: UserId, cmd: &UserCmd) -> Result<Vec<Event>, Dec
             })])
         }
         UserCmd::Complete { id } => check_owner(s, user, *id).map(|p| complete(&p)),
+        UserCmd::Reopen { id } => check_owner(s, user, *id).map(|p| reopen(&p)),
         UserCmd::Delete { id } => check_owner(s, user, *id).map(|p| delete(&p)),
         UserCmd::Log { message } => Ok(vec![Event::new(EventKind::Logged {
             actor: Some(user),
@@ -315,13 +411,18 @@ pub(crate) fn apply(mut s: State, e: &Event) -> State {
                 *t = completed(t);
             }
         }
+        EventKind::Reopened { id, .. } => {
+            if let Some(t) = s.todos.get_mut(id) {
+                *t = reopened(t);
+            }
+        }
         EventKind::Deleted { id, .. } => {
             s.todos.remove(id);
             s.deleted.insert(*id);
         }
         EventKind::Logged { .. } => {}
-        EventKind::KeyUsed { actor, key } => {
-            s.used_keys.insert((*actor, *key));
+        EventKind::KeyUsed { key, claim } => {
+            s.used_keys.insert((claim.actor(), *key), claim.clone());
         }
     }
     s

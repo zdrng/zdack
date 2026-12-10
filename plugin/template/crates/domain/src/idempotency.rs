@@ -1,8 +1,9 @@
 //! Pattern: idempotency keys – a repeated command must not happen twice.
 //!
 //! The shell generates a fresh random key per user intent (randomness is a shell concern)
-//! and sends the same key on every retry. The core remembers used keys and turns a
-//! repeated command into a no-op. Spec property P8 in `server-core` checks this.
+//! and sends the same key on every retry. The core remembers each used key with the request it
+//! was used for: the same request again is a no-op, another request with the key is refused.
+//! Spec properties P8, P12 and F9 in `server-core` check this.
 
 use crate::untrusted::FromUntrusted;
 use alloc::string::String;

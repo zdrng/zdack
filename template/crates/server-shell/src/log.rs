@@ -100,6 +100,7 @@ pub(crate) enum CommandOutcome {
 pub(crate) enum Refusal {
     NotFound,
     IdSpaceExhausted,
+    KeyReused,
 }
 
 /// A read as the core received it.
@@ -155,6 +156,7 @@ impl CommandOutcome {
             }
             Ok(Err(DecideError::NotFound)) => Self::Refused(Refusal::NotFound),
             Ok(Err(DecideError::IdSpaceExhausted)) => Self::Refused(Refusal::IdSpaceExhausted),
+            Ok(Err(DecideError::KeyReused)) => Self::Refused(Refusal::KeyReused),
             Err(_) => Self::NotPersisted,
         }
     }

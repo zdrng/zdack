@@ -8,7 +8,7 @@
 //! (`spec::ruled_out`).
 
 use crate::model::{
-    ApiCall, ApiFailure, ApiResult, Effect, Event, Model, Pending, RequestId, TodoItem,
+    ApiCall, ApiFailure, ApiResult, Effect, Event, Model, Pending, Remote, RequestId, TodoItem,
 };
 use crate::spec::{self, Input, Reaction, Update};
 use crate::update::update;
@@ -49,6 +49,7 @@ pub(crate) fn all_events() -> Vec<Event> {
         Event::DraftChanged(Untrusted::new("   ".into())),
         Event::SubmitPressed { key: KEY },
         Event::CompletePressed { id: TODO, key: KEY },
+        Event::ReopenPressed { id: TODO, key: KEY },
     ];
     let results = [
         ApiResult::Todos(vec![]),
@@ -56,6 +57,7 @@ pub(crate) fn all_events() -> Vec<Event> {
         ApiResult::Todos(vec![item(true)]),
         ApiResult::Created,
         ApiResult::Completed,
+        ApiResult::Reopened,
         ApiResult::Failed(ApiFailure::Network),
     ];
     for id in 0..6 {
@@ -252,6 +254,16 @@ fn spec_has_teeth() {
     assert_caught("double_submit", check_with(broken_double_submit));
     assert_caught("wrong_title", check_with(broken_wrong_title));
     assert_caught("trusts_stale", check_with(broken_trusts_stale));
+    assert_caught_by(
+        "reopen_marks_done: a confirmed reopen leaves the todo done",
+        "F12",
+        check_with(broken_reopen_marks_done),
+    );
+    assert_caught_by(
+        "ticks_during_reopen: a completion starts while a reopen of the todo is in flight",
+        "I2",
+        check_with(broken_ticks_during_reopen),
+    );
 }
 
 // ───────────── The frame has teeth ─────────────
@@ -265,6 +277,49 @@ fn broken_typing_dismisses_banner(m: Model, e: &Event) -> (Model, Vec<Effect>) {
         m.banner = None;
     }
     (m, effects)
+}
+
+/// "Unticking dismisses the error": unticking a todo also clears the banner.
+fn broken_untick_dismisses_banner(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let (mut m, effects) = update(m, e);
+    if matches!(e, Event::ReopenPressed { .. }) {
+        m.banner = None;
+    }
+    (m, effects)
+}
+
+/// Applies a confirmed reopen the wrong way round: the todo ends up done.
+fn broken_reopen_marks_done(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let reopened = matches!(e, Event::HttpDone { id, result: ApiResult::Reopened }
+        if matches!(m.pending.get(id), Some(Pending::Reopen(_))));
+    let (mut m, effects) = update(m, e);
+    if reopened {
+        if let Remote::Loaded(items) = &mut m.todos {
+            for t in items.iter_mut() {
+                t.done = true;
+            }
+        }
+    }
+    (m, effects)
+}
+
+/// Guards a completion only against another completion: a tick while a reopen of the same todo is
+/// in flight (the list was reloaded and shows it open) starts a completion too, and the two
+/// answers race.
+fn broken_ticks_during_reopen(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    if let Event::CompletePressed { id, key } = e {
+        let open = matches!(&m.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done));
+        if open && !m.is_pending(Pending::Complete(*id)) && m.is_pending(Pending::Reopen(*id)) {
+            if let Some((request, next)) = crate::update::issue_request(m.next_request) {
+                let mut m = m;
+                m.next_request = next;
+                m.pending.insert(request, Pending::Complete(*id));
+                let call = ApiCall::CompleteTodo { id: *id, key: *key };
+                return (m, vec![Effect::Http { id: request, call }]);
+            }
+        }
+    }
+    update(m, e)
 }
 
 /// A double fetch: after a successful create, the list reload is asked for twice.
@@ -298,6 +353,11 @@ fn frame_has_teeth() {
         "typing_dismisses_banner: an unrelated model change",
         "U2",
         check_with(broken_typing_dismisses_banner),
+    );
+    assert_caught_by(
+        "untick_dismisses_banner: an unrelated model change",
+        "U9",
+        check_with(broken_untick_dismisses_banner),
     );
     assert_caught_by(
         "reloads_twice: an extra effect",

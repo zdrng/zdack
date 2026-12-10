@@ -6,8 +6,8 @@ Created from the zdack template. A todo app that shows every zdack pattern end t
 zdack.toml               zdack version, core crates + allowed dependencies (hooks activate here)
 crates/
   domain/                Untrusted, Secret, typed IDs, Title, NonEmpty, Cents, IdempotencyKey
-  server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P11, F1–F7, U1–U5, N1–N2, D1, X1–X5), model checks (with vacuity and outcome coverage), teeth tests, Kani, incident.rs (log lines as tests), catalogue.rs (outcomes and open questions)
-  app-core/              update/view, spec.rs (I1–I2, P1–P7, F1–F10, U1–U8, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
+  server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P12, F1–F9, U1–U6, N1–N2, D1, X1–X5), model checks (with vacuity and outcome coverage), teeth tests, Kani, incident.rs (log lines as tests), catalogue.rs (outcomes and open questions)
+  app-core/              update/view, spec.rs (I1–I2, P1–P8, F1–F12, U1–U10, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
   server-shell/          axum HTTP shell (Idempotency-Key header, bearer tokens, a replayable JSON request log, JSON-lines journal, `replay`)
   bindings/              UniFFI bridge → Kotlin/Swift
   bindgen/               uniffi-bindgen tool (build time only)
@@ -36,9 +36,24 @@ curl -X POST localhost:3000/todos -H 'Authorization: Bearer alice-token' \
   -H 'Idempotency-Key: 0123456789abcdef0123456789abcdef' \
   -H 'Content-Type: application/json' -d '{"title":"Buy milk"}'      # 201 {"id":0}
 # same request again                                                   # 200 {"duplicate":true}
+# same key, another title                                              # 422: the key was used for a different request
 curl localhost:3000/todos -H 'Authorization: Bearer alice-token'       # 200 [{"id":0,"title":"Buy milk","done":false}]
 curl localhost:3000/todos/0 -H 'Authorization: Bearer bob-token'       # 404: foreign and missing look the same
 ```
+
+The API (every write needs an `Idempotency-Key` header; a guest may only log):
+
+| Request | Success | Refused |
+|---|---|---|
+| `GET /todos` | 200, the reader's todos | 401 for a guest |
+| `GET /todos/{id}` | 200, the todo | 404 missing or foreign (the same), 401 for a guest |
+| `POST /todos` `{"title":…}` | 201 `{"id":…}`; 200 `{"duplicate":true}` for a retry | 422 invalid title, 507 no ID left |
+| `POST /todos/{id}/complete` | 204 (also when already done) | 404 missing, foreign or deleted |
+| `POST /todos/{id}/reopen` | 204 (also when already open) | 404 missing, foreign or deleted |
+| `DELETE /todos/{id}` | 204 | 404 missing, foreign or deleted |
+| `POST /log` `{"message":…}` | 202 | |
+
+A retry (the same user, key and request) gets the success status again and changes nothing. The same key with a different request is refused with 422 (the IETF HTTPAPI `Idempotency-Key` draft's status for a key reused with a different payload) and changes nothing. A key is the requester's own: another user's use of it is another key. A missing or malformed key is 400.
 
 Every read and every write goes through `server-core` (complete mediation): the shell holds the core's `Ledger` in a `Mutex` and writes through `ledger.transact(|tx| { let d = tx.decide(&envelope); tx.commit(d, persist) })`, reads through `ledger.query`. It cannot read or change the state, construct or apply an `Event`, or commit a decision made in another transaction; `tests/ui` in `server-core` proves it, and the model checker runs two concurrent requests in every interleaving. With `--journal`, every accepted request is appended as one JSON line before it is applied, and at startup `Ledger::restore` decides every line again; a line the core would not decide the same way stops the start. The one unproven step of authority is `authenticate` in the shell, where a bearer token becomes a user; the journal is trusted for who asked. What one user is told never depends on another user's data (N1, N2), except for one declared flow: todo IDs are one sequence for everyone, so a new todo's ID tells its creator how many todos were created before it (D1). Idempotency keys belong to their requester.
 

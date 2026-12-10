@@ -8,7 +8,7 @@ UI ◀──Update { screen: Screen, effects: Vec<HttpEffect> }──┘
 UI executes each HttpEffect ──UiEvent::HttpDone { request_id, result }──▶ App::dispatch
 ```
 
-- `Screen` is plain data for drawing. It already contains every decision (`can_submit`, `draft_error`, `completing`).
+- `Screen` is plain data for drawing. It already contains every decision (`can_submit`, `draft_error`, `changing`).
 - `HttpEffect` is a request the core wants executed. The UI never decides *whether* to call the server.
 - Randomness (idempotency keys) and time enter as event fields.
 - Data from the server is untrusted too: the bridge parses it (an invalid title turns the response into `Failure::Protocol`).

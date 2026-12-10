@@ -35,6 +35,10 @@ class EffectRunner(private val baseUrl: String, private val token: String) {
                     val (code, _) = request("POST", "/todos/${call.id}/complete", null, call.idempotencyKey)
                     if (code == 204) CallResult.Completed else CallResult.Failed(failureFor(code))
                 }
+                is Call.ReopenTodo -> {
+                    val (code, _) = request("POST", "/todos/${call.id}/reopen", null, call.idempotencyKey)
+                    if (code == 204) CallResult.Reopened else CallResult.Failed(failureFor(code))
+                }
             }
         } catch (e: IOException) {
             CallResult.Failed(Failure.NETWORK)

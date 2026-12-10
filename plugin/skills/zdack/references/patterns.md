@@ -234,15 +234,19 @@ impl<T> NonEmpty<T> {
 pub struct Envelope { pub key: IdempotencyKey, pub request: Request }
 
 pub fn decide(s: &State, env: &Envelope) -> Result<Vec<Event>, DecideError> {
-    let actor = env.request.actor();                       // Option<UserId>: None = a guest
-    if s.is_key_used(actor, env.key) { return Ok(vec![]); } // a retry of something already done
+    let claim = Claim::of(&env.request);                   // who asked for what, without the proof
+    match s.key_use(claim.actor(), env.key) {              // the request this key was used for
+        Some(first) if *first == claim => return Ok(vec![]),       // a true retry: nothing more to do
+        Some(_) => return Err(DecideError::KeyReused),             // the same key, another request
+        None => {}
+    }
     let mut events = decide_request(s, &env.request)?;
-    events.push(Event::new(EventKind::KeyUsed { actor, key: env.key })); // a rejected request keeps its key
+    events.push(Event::new(EventKind::KeyUsed { key: env.key, claim })); // a rejected request keeps its key
     Ok(events)
 }
 ```
 
-**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. A key belongs to its requester: the state records `(actor, key)`, a database has `UNIQUE (actor, key)`. With one global key table, a key another user has used turns my request into a silent "retry" (and tells me that they used it): a flow between users that N1 catches (pattern 22). Spec: "P8 retry is a no-op", "P9 accepted uses the key", both for the same requester; P2 includes the key record ("every event names the requester").
+**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. A key belongs to its requester: the state records `(actor, key)` with the request it was used for, a database has `UNIQUE (actor, key)` and stores the request (or an exact encoding of it) next to the key. The same requester, key and request is a retry: accepted again, as the first was, and nothing happens. The same key with another request (another command, target, title or message) is refused (`KeyReused`, HTTP 422 as the IETF HTTPAPI `Idempotency-Key` draft specifies for a key reused with a different payload), never taken as a retry: a client bug or a reused key that would otherwise be told "done" for something that never happened. Compare the whole request, not a hash of it, unless a collision is acceptable. With one global key table, a key another user has used turns my request into a silent "retry" (and tells me that they used it): a flow between users that N1 catches (pattern 22); the reuse check is per requester too. Spec: "P8 a used key decides nothing", "P9 accepted uses the key", "P12 a key reused for another request is refused", "F9 a true retry is accepted", all for the same requester; P2 requires the key record to name exactly this request. Teeth: a key table without the requests (another request with a used key passes as a retry: P12), a store that refuses a true retry (F9), and a reuse check across requesters (N1).
 
 ## 14. Typestate builders (`bon`)
 
@@ -757,6 +761,8 @@ cargo test --release -p server-core catalogue -- --nocapture
      accepted, and nothing happens. Intended?
        u1 logs [k1] → u1 creates [k1]
 ```
+
+(The template's user answered "not intended": P12 refuses such a request as `KeyReused`, and the lens no longer finds it.)
 
 Questions are derived, not picked: each **lens** looks at every transition of the world (or every pair of inputs) for one kind of surprise, and the survey gives the shortest trace. Server lenses: **after-end** (a request about a deleted item is accepted), **key-reused** (a retry whose key was first used for a different request, found with a history variable: the explored state also remembers what each key was first used for), **nothing-to-do** (accepted, key used up, nothing changes), **one-way** (a part of the state that steps change in one direction only and no property states it), **order** (two requests of two different requesters whose order changes what they are told). App lenses: **ignored** (an action the screen offers comes to nothing, and the user is not told why), **order** (two answers in flight whose order leaves a different screen or different requests in flight). A new kind of entity usually needs no new lens; a new kind of surprise does.
 

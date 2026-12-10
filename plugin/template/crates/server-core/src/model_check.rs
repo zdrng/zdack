@@ -14,12 +14,14 @@
 //! these worlds), and every kind of request and query comes to every kind of outcome the spec
 //! does not rule out (`spec::request_ruled_out`, `spec::query_ruled_out`). For that, the main
 //! world also runs as a survey with the queries as inputs, and once more from a boundary start
-//! where a single ID is left, which the small world cannot reach.
+//! the small world cannot reach: a single ID is left, and the guests have used a key for a message
+//! the world's guests do not send.
 
 use crate::auth::{Actor, Authenticated, Sessions};
-use crate::ledger::{Claim, Divergence, Entry, Ledger, Rerun, replay};
+use crate::ledger::{Divergence, Entry, Ledger, Rerun, replay};
 use crate::logic::{
-    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply, apply_all, decide,
+    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply, apply_all,
+    decide,
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
@@ -61,9 +63,7 @@ fn title() -> Title {
 }
 
 fn all_requests() -> Vec<Request> {
-    let mut reqs = vec![Request::Guest(GuestCmd::Log {
-        message: "hi".into(),
-    })];
+    let mut reqs = vec![guest_log()];
     for u in USERS {
         let a = || Authenticated::assume(u);
         reqs.push(Request::User(a(), UserCmd::Create { title: title() }));
@@ -75,6 +75,7 @@ fn all_requests() -> Vec<Request> {
         ));
         for id in IDS {
             reqs.push(Request::User(a(), UserCmd::Complete { id }));
+            reqs.push(Request::User(a(), UserCmd::Reopen { id }));
             reqs.push(Request::User(a(), UserCmd::Delete { id }));
         }
     }
@@ -250,17 +251,24 @@ fn survey_with(
     )
 }
 
-/// A state with a single ID left, which the small world cannot reach (it takes 2^32 − 2 creates).
-/// I1 holds in it; exploring from it as well over-approximates what is reachable, which only
-/// adds states to check.
-pub(crate) fn one_id_left() -> State {
+/// The boundary start: a state the small world cannot reach. A single ID is left (it takes
+/// 2^32 − 2 creates), and the guests have used their first key for a message the world's guests do
+/// not send, so a guest's request can come to a reused key (the world's guests send one message
+/// only: a second one would double the main world). I1 holds in it; exploring from it as well
+/// over-approximates what is reachable, which only adds states to check.
+pub(crate) fn boundary_start() -> State {
+    let other_message = Claim::Guest(GuestCmd::Log {
+        message: "ho".into(),
+    });
     State {
         next_id: u32::MAX - 1,
+        used_keys: [((None, KEYS[0]), other_message)].into_iter().collect(),
         ..State::default()
     }
 }
 
-/// How deep the boundary world goes: a create takes the last ID, the next one is refused.
+/// How deep the boundary world goes: a create takes the last ID, the next one is refused; a guest
+/// logs with the used key.
 pub(crate) const BOUNDARY_DEPTH: usize = 2;
 
 /// The main world and the boundary world, surveyed with the real implementation.
@@ -276,7 +284,7 @@ pub(crate) fn surveyed(acts: &[Act]) -> [Survey<Act, Sighting<Case>>; 2] {
         assert_surveyed(survey_with(
             decide,
             query,
-            one_id_left(),
+            boundary_start(),
             BOUNDARY_DEPTH,
             acts,
         )),
@@ -334,14 +342,15 @@ fn every_outcome_is_reached_or_ruled_out() {
 fn coverage_has_teeth() {
     let [main, _] = surveyed(&all_acts());
     let found = coverage(&[&main], &Case::all(), |case| case.ruled_out());
+    let guest_reused = Case::Request(Command::GuestLog, Came::Refused(DecideError::KeyReused));
     let exhausted = Case::Request(
         Command::Create,
         Came::Refused(DecideError::IdSpaceExhausted),
     );
     assert_eq!(
         found.missing,
-        vec![exhausted],
-        "only the boundary world reaches it"
+        vec![guest_reused, exhausted],
+        "only the boundary world reaches them"
     );
     // Refusing a foreign todo as "exhausted" passes every single-run property (it is a leak, see
     // `noninterference_has_teeth`), but it is an outcome X3 rules out.
@@ -401,24 +410,44 @@ fn broken_permissive(s: &State, env: &Envelope) -> Outcome {
             title: title.clone(),
         },
         Request::User(_, UserCmd::Complete { id }) => EventKind::Completed { id: *id, by },
+        Request::User(_, UserCmd::Reopen { id }) => EventKind::Reopened { id: *id, by },
         Request::User(_, UserCmd::Delete { id }) => EventKind::Deleted { id: *id, by },
     };
-    Ok(vec![
-        Event::new(event),
-        Event::new(EventKind::KeyUsed {
-            actor: me,
-            key: env.key,
-        }),
-    ])
+    Ok(vec![Event::new(event), key_used(env)])
+}
+
+/// The record of `env`'s key, as the real `decide` makes it.
+fn key_used(env: &Envelope) -> Event {
+    Event::new(EventKind::KeyUsed {
+        key: env.key,
+        claim: Claim::of(&env.request),
+    })
 }
 
 /// Correct, except that it forgets idempotency.
 fn broken_no_idempotency(s: &State, env: &Envelope) -> Outcome {
     let fresh = State {
-        used_keys: alloc::collections::BTreeSet::default(),
+        used_keys: alloc::collections::BTreeMap::default(),
         ..s.clone()
     };
     decide(&fresh, env)
+}
+
+/// A key table without the requests: a key its requester has used makes any request of theirs a
+/// "retry", whatever it asks for (a store keyed by `(actor, key)` alone).
+fn broken_reused_key_is_a_retry(s: &State, env: &Envelope) -> Outcome {
+    if s.is_key_used(env.request.actor(), env.key) {
+        return Ok(vec![]);
+    }
+    decide(s, env)
+}
+
+/// Refuses a true retry as a reused key: the first answer was "accepted", the retry's is not.
+fn broken_refuses_a_retry(s: &State, env: &Envelope) -> Outcome {
+    if s.is_key_used(env.request.actor(), env.key) {
+        return Err(DecideError::KeyReused);
+    }
+    decide(s, env)
 }
 
 /// Rejects everything. Never does harm, never does anything useful.
@@ -478,6 +507,16 @@ fn spec_has_teeth() {
     assert_caught("noop", check_with(broken_noop, query));
     assert_caught("permissive", check_with(broken_permissive, query));
     assert_caught("no_idempotency", check_with(broken_no_idempotency, query));
+    assert_caught_by(
+        "reused_key_is_a_retry: another request with a used key is taken as a retry",
+        "P12",
+        check_with(broken_reused_key_is_a_retry, query),
+    );
+    assert_caught_by(
+        "refuses_a_retry: the same request with its key again is refused",
+        "F9",
+        check_with(broken_refuses_a_retry, query),
+    );
     assert_caught("rejects_all", check_with(broken_rejects_all, query));
     assert_caught("query_leaks", check_with(decide, broken_query_leaks));
     assert_caught("query_empty", check_with(decide, broken_query_empty));
@@ -545,11 +584,8 @@ fn broken_completes_siblings(s: &State, env: &Envelope) -> Outcome {
 /// nothing but its key, so a retry later is silently a no-op.
 fn broken_swallows_refusal(s: &State, env: &Envelope) -> Outcome {
     match decide(s, env) {
-        Err(DecideError::NotFound) => Ok(vec![Event::new(EventKind::KeyUsed {
-            actor: env.request.actor(),
-            key: env.key,
-        })]),
-        other @ (Ok(_) | Err(DecideError::IdSpaceExhausted)) => other,
+        Err(DecideError::NotFound) => Ok(vec![key_used(env)]),
+        other @ (Ok(_) | Err(DecideError::IdSpaceExhausted | DecideError::KeyReused)) => other,
     }
 }
 
@@ -559,6 +595,17 @@ fn broken_apply_retitles(s: State, e: &Event) -> State {
     if let EventKind::Completed { id, .. } = e.kind() {
         if let Some(t) = s.todos.get_mut(id) {
             t.title = Untrusted::new("✓ t".to_owned()).parse().unwrap();
+        }
+    }
+    s
+}
+
+/// Reopening marks the title as well as the status ("↺ t").
+fn broken_apply_reopen_retitles(s: State, e: &Event) -> State {
+    let mut s = apply(s, e);
+    if let EventKind::Reopened { id, .. } = e.kind() {
+        if let Some(t) = s.todos.get_mut(id) {
+            t.title = Untrusted::new("↺ t".to_owned()).parse().unwrap();
         }
     }
     s
@@ -578,7 +625,9 @@ fn broken_apply_counts_requests(s: State, e: &Event) -> State {
 fn store_keeps_refused_key(s: &State, env: &Envelope) -> (Outcome, State) {
     let (out, mut after) = decided_and_applied_by(apply, s, env);
     if out.is_err() {
-        after.used_keys.insert((env.request.actor(), env.key));
+        after
+            .used_keys
+            .insert((env.request.actor(), env.key), Claim::of(&env.request));
     }
     (out, after)
 }
@@ -604,6 +653,11 @@ fn frame_has_teeth() {
         "apply_retitles: changes another field of the same todo",
         "U2",
         check_steps(|s, env| decided_and_applied_by(broken_apply_retitles, s, env)),
+    );
+    assert_caught_by(
+        "apply_reopen_retitles: a reopen changes another field of the same todo",
+        "U6",
+        check_steps(|s, env| decided_and_applied_by(broken_apply_reopen_retitles, s, env)),
     );
     assert_caught_by(
         "apply_counts_requests: bumps a counter on a log",
@@ -677,6 +731,7 @@ fn requests_of(who: spec::Observer, ids: &[TodoId]) -> Vec<Request> {
     ];
     for id in ids {
         reqs.push(Request::User(a(), UserCmd::Complete { id: *id }));
+        reqs.push(Request::User(a(), UserCmd::Reopen { id: *id }));
         reqs.push(Request::User(a(), UserCmd::Delete { id: *id }));
     }
     reqs
@@ -981,8 +1036,22 @@ fn broken_apply_ids_count_completions(s: State, e: &Event) -> State {
 
 /// Idempotency keys shared by everyone: a key another user has used makes a request a "retry".
 fn broken_keys_shared(s: &State, env: &Envelope) -> Outcome {
-    if s.used_keys.iter().any(|(_, key)| *key == env.key) {
+    if s.used_keys.keys().any(|(_, key)| *key == env.key) {
         return Ok(vec![]);
+    }
+    decide(s, env)
+}
+
+/// Reuse checked across requesters: a key someone else used for another request refuses mine as
+/// reused.
+fn broken_reuse_is_global(s: &State, env: &Envelope) -> Outcome {
+    let claim = Claim::of(&env.request);
+    let reused = s
+        .used_keys
+        .iter()
+        .any(|((_, key), first)| *key == env.key && *first != claim);
+    if reused && !s.is_key_used(env.request.actor(), env.key) {
+        return Err(DecideError::KeyReused);
     }
     decide(s, env)
 }
@@ -1024,6 +1093,11 @@ fn noninterference_has_teeth() {
         "keys_shared: another user's key blocks my request",
         "N1",
         check_noninterference(|s, env| decided_by(broken_keys_shared, s, env), query),
+    );
+    assert_caught_by(
+        "reuse_is_global: another user's use of a key refuses my request",
+        "N1",
+        check_noninterference(|s, env| decided_by(broken_reuse_is_global, s, env), query),
     );
     assert_caught_by(
         "query_leaks: shows every todo (P7 catches it in one run)",
@@ -1684,6 +1758,7 @@ fn all_entries() -> Vec<Entry> {
         claims.push(Claim::User(u, UserCmd::Log { message: hi() }));
         for id in ids {
             claims.push(Claim::User(u, UserCmd::Complete { id }));
+            claims.push(Claim::User(u, UserCmd::Reopen { id }));
             claims.push(Claim::User(u, UserCmd::Delete { id }));
         }
     }
@@ -1706,32 +1781,43 @@ fn all_entries() -> Vec<Entry> {
                 title: title(),
             }));
             domain.push(Some(EventKind::Completed { id, by: u }));
+            domain.push(Some(EventKind::Reopened { id, by: u }));
             domain.push(Some(EventKind::Deleted { id, by: u }));
         }
     }
-    // A key recorded for every requester: the claim's own, and forged ones for someone else.
-    let actors = [None, Some(USERS[0]), Some(USERS[1])];
-    let mut stored: Vec<Vec<EventKind>> = vec![vec![]];
-    for key in keys {
-        for actor in actors {
-            for d in &domain {
-                stored.push(
-                    d.iter()
-                        .cloned()
-                        .chain([EventKind::KeyUsed { actor, key }])
-                        .collect(),
-                );
-            }
-        }
-    }
+    // A key recorded for the claim itself, and forged: for a request of every requester (a log),
+    // so for someone else and, for most claims, for another request of the same requester.
+    let logs = [
+        Claim::Guest(GuestCmd::Log { message: hi() }),
+        Claim::User(USERS[0], UserCmd::Log { message: hi() }),
+        Claim::User(USERS[1], UserCmd::Log { message: hi() }),
+    ];
     let mut entries = Vec::new();
     for key in keys {
         for claim in &claims {
-            for events in &stored {
+            let mut recorded = vec![claim.clone()];
+            recorded.extend(logs.iter().filter(|log| *log != claim).cloned());
+            let mut stored: Vec<Vec<EventKind>> = vec![vec![]];
+            for used in keys {
+                for for_claim in &recorded {
+                    for d in &domain {
+                        stored.push(
+                            d.iter()
+                                .cloned()
+                                .chain([EventKind::KeyUsed {
+                                    key: used,
+                                    claim: for_claim.clone(),
+                                }])
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            for events in stored {
                 entries.push(Entry {
                     key,
                     claim: claim.clone(),
-                    events: events.clone(),
+                    events,
                 });
             }
         }
@@ -1845,8 +1931,8 @@ fn restore_names_the_first_divergent_entry() {
                 by: USERS[1],
             },
             EventKind::KeyUsed {
-                actor: Some(USERS[1]),
                 key: KEYS[2],
+                claim: Claim::User(USERS[1], UserCmd::Delete { id: IDS[0] }),
             },
         ],
     });

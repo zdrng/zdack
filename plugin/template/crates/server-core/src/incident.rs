@@ -13,8 +13,8 @@
 //! `emitted_tests_compile_in_the_core` checks that it still prints exactly these.
 
 use crate::auth::Authenticated;
-use crate::ledger::{Claim, Ledger};
-use crate::logic::{DecideError, Envelope, EventKind, GuestCmd, Outcome, UserCmd, decide};
+use crate::ledger::Ledger;
+use crate::logic::{Claim, DecideError, Envelope, EventKind, GuestCmd, Outcome, UserCmd, decide};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, View, query};
 use crate::spec::{self, Answer};
@@ -139,8 +139,10 @@ fn incident_line_4() {
                 message: "hello".into()
             },
             EventKind::KeyUsed {
-                actor: None,
-                key: key("00000000000000000000000000000003")
+                key: key("00000000000000000000000000000003"),
+                claim: Claim::Guest(GuestCmd::Log {
+                    message: "hello".into()
+                })
             }
         ]),
         "the outcome the log records"

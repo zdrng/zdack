@@ -5,7 +5,7 @@ use crate::model::{
 };
 use alloc::vec;
 use alloc::vec::Vec;
-use domain::{Title, Untrusted};
+use domain::{Title, TodoId, Untrusted};
 
 /// Handles one event.
 #[must_use]
@@ -41,13 +41,22 @@ pub fn update(mut m: Model, event: &Event) -> (Model, Vec<Effect>) {
             }
         }
         Event::CompletePressed { id, key } => {
-            let completable = matches!(&m.todos, Remote::Loaded(items)
-                if items.iter().any(|t| t.id == *id && !t.done));
-            if completable && !m.is_pending(Pending::Complete(*id)) {
+            if m.has_loaded(*id, false) && !m.is_changing(*id) {
                 start(
                     &mut m,
                     Pending::Complete(*id),
                     ApiCall::CompleteTodo { id: *id, key: *key },
+                )
+            } else {
+                vec![]
+            }
+        }
+        Event::ReopenPressed { id, key } => {
+            if m.has_loaded(*id, true) && !m.is_changing(*id) {
+                start(
+                    &mut m,
+                    Pending::Reopen(*id),
+                    ApiCall::ReopenTodo { id: *id, key: *key },
                 )
             } else {
                 vec![]
@@ -91,6 +100,17 @@ fn start(m: &mut Model, kind: Pending, call: ApiCall) -> Vec<Effect> {
     vec![Effect::Http { id, call }]
 }
 
+/// A confirmed status change: this todo is `done` (or open) in the loaded list, and the banner
+/// goes.
+fn mark(m: &mut Model, id: TodoId, done: bool) {
+    if let Remote::Loaded(items) = &mut m.todos {
+        for t in items.iter_mut().filter(|t| t.id == id) {
+            t.done = done;
+        }
+    }
+    m.banner = None;
+}
+
 fn finish(m: &mut Model, kind: Pending, result: &ApiResult) -> Vec<Effect> {
     match (kind, result) {
         (Pending::List, ApiResult::Todos(items)) => {
@@ -103,15 +123,17 @@ fn finish(m: &mut Model, kind: Pending, result: &ApiResult) -> Vec<Effect> {
             load_list(m)
         }
         (Pending::Complete(id), ApiResult::Completed) => {
-            if let Remote::Loaded(items) = &mut m.todos {
-                for t in items.iter_mut().filter(|t| t.id == id) {
-                    t.done = true;
-                }
-            }
-            m.banner = None;
+            mark(m, id, true);
             vec![]
         }
-        (Pending::List | Pending::Create | Pending::Complete(_), ApiResult::Failed(f)) => {
+        (Pending::Reopen(id), ApiResult::Reopened) => {
+            mark(m, id, false);
+            vec![]
+        }
+        (
+            Pending::List | Pending::Create | Pending::Complete(_) | Pending::Reopen(_),
+            ApiResult::Failed(f),
+        ) => {
             if kind == Pending::List && !matches!(m.todos, Remote::Loaded(_)) {
                 m.todos = Remote::Failed(*f);
             }
@@ -119,8 +141,8 @@ fn finish(m: &mut Model, kind: Pending, result: &ApiResult) -> Vec<Effect> {
             vec![]
         }
         (
-            Pending::List | Pending::Create | Pending::Complete(_),
-            ApiResult::Todos(_) | ApiResult::Created | ApiResult::Completed,
+            Pending::List | Pending::Create | Pending::Complete(_) | Pending::Reopen(_),
+            ApiResult::Todos(_) | ApiResult::Created | ApiResult::Completed | ApiResult::Reopened,
         ) => {
             if kind == Pending::List && !matches!(m.todos, Remote::Loaded(_)) {
                 m.todos = Remote::Failed(PROTOCOL_ERROR);

@@ -49,10 +49,12 @@ fun TodoScreen(vm: TodoViewModel) {
         LazyColumn {
             items(screen.items, key = { it.id.toLong() }) { row ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Ticking reports a completion, unticking a reopen; the core decides whether
+                    // either does anything.
                     Checkbox(
                         checked = row.done,
-                        enabled = !row.done && !row.completing,
-                        onCheckedChange = { vm.onComplete(row.id) },
+                        enabled = !row.changing,
+                        onCheckedChange = { checked -> if (checked) vm.onComplete(row.id) else vm.onReopen(row.id) },
                     )
                     Text(row.title)
                 }

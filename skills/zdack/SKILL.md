@@ -58,7 +58,7 @@ The reference implementation is the template that ships with zdack: `template/` 
 - Secrets are `Secret<T>`: no `Display`, redacted `Debug`, explicit `expose()`.
 - States are enums carrying data (`Remote<T>`, `OrderState`), never `bool` flags plus related `Option` fields.
 - Permissions are capability types (`Authenticated`); data-dependent permissions (ownership, funds) are witnesses bound to the state by a lifetime (`Owns<'s>`). Events are created from proofs, not from raw IDs.
-- Mutating commands carry an `IdempotencyKey`; a retry is a no-op. A key belongs to its requester: it is recorded with who used it, so another user's key never turns my request into a "retry" (nor tells me that they used it).
+- Mutating commands carry an `IdempotencyKey`; a retry (same requester, same key, same request) is accepted and does nothing, the same key with a different request is refused (`KeyReused`). A key belongs to its requester: it is recorded with who used it and for what, so another user's key never turns my request into a "retry" or a refusal (nor tells me that they used it).
 - Lists that must not be empty are `NonEmpty<T>`; quantities carry their unit (`Cents`, `Duration`).
 - `match` is exhaustive without `_` on enums. Errors are enums. Foreign and missing resources are indistinguishable (`NotFound`), in every observable way: the same error, the same events, the same everything a later request returns.
 - **What one user is told never depends on another user's data** (noninterference, `N…` properties, pattern 22). Every flow that remains is a named declassification (`D…`) in `spec.rs`, in plain words, approved by the user; the `N…` checks allow exactly those.

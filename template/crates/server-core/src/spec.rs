@@ -57,9 +57,9 @@
 //!   shortest trace to every outcome, and behaviour the spec allows that may not be intended, as
 //!   yes/no questions. Each answer becomes a property, a `D…`, or a note in [`INTENDED`].
 
-use crate::ledger::{Claim, Divergence, Entry};
+use crate::ledger::{Divergence, Entry};
 use crate::logic::{
-    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all,
+    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all,
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
@@ -148,6 +148,11 @@ fn key_used(s: &State, env: &Envelope) -> bool {
     s.is_key_used(actor_of(&env.request), env.key)
 }
 
+/// Whether `env` is a true retry: its requester used its key before, for exactly this request.
+fn is_retry(s: &State, env: &Envelope) -> bool {
+    s.key_use(actor_of(&env.request), env.key) == Some(&Claim::of(&env.request))
+}
+
 // ───────────── Invariants ─────────────
 
 /// I1 – IDs are unique: every assigned ID is below the counter,
@@ -175,23 +180,29 @@ pub fn guest_only_logs(req: &Request, out: &Outcome) -> Verdict {
     }
 }
 
-/// P2 – Nobody acts on behalf of someone else: every event names the requester, including the
-/// record of the request's key (a key is recorded as the requester's own).
+/// P2 – Nobody acts on behalf of someone else: every event names the requester, and the record
+/// of the request's key names exactly this request (a key is recorded as the requester's own, for
+/// what it was used for).
 #[must_use]
 pub fn acts_only_as_self(req: &Request, out: &Outcome) -> Verdict {
     let me = actor_of(req);
     Verdict::every(out.iter().flatten().map(Event::kind).map(|e| match e {
         EventKind::Created { owner, .. } => Some(*owner) == me,
-        EventKind::Completed { by, .. } | EventKind::Deleted { by, .. } => Some(*by) == me,
-        EventKind::Logged { actor, .. } | EventKind::KeyUsed { actor, .. } => *actor == me,
+        EventKind::Completed { by, .. }
+        | EventKind::Reopened { by, .. }
+        | EventKind::Deleted { by, .. } => Some(*by) == me,
+        EventKind::Logged { actor, .. } => *actor == me,
+        EventKind::KeyUsed { claim, .. } => *claim == Claim::of(req),
     }))
 }
 
-/// P3 – Only the owner can complete or delete a todo.
+/// P3 – Only the owner can complete, reopen or delete a todo.
 #[must_use]
 pub fn only_owner_mutates(before: &State, out: &Outcome) -> Verdict {
     Verdict::every(domain_events(out).filter_map(|e| match e {
-        EventKind::Completed { id, by } | EventKind::Deleted { id, by } => {
+        EventKind::Completed { id, by }
+        | EventKind::Reopened { id, by }
+        | EventKind::Deleted { id, by } => {
             Some(before.todos.get(id).is_some_and(|t| t.owner == *by))
         }
         EventKind::Created { .. } | EventKind::Logged { .. } | EventKind::KeyUsed { .. } => None,
@@ -206,6 +217,7 @@ pub fn created_ids_fresh(before: &State, out: &Outcome) -> Verdict {
             Some(!before.todos.contains_key(id) && !before.deleted.contains(id))
         }
         EventKind::Completed { .. }
+        | EventKind::Reopened { .. }
         | EventKind::Deleted { .. }
         | EventKind::Logged { .. }
         | EventKind::KeyUsed { .. } => None,
@@ -248,13 +260,15 @@ pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> Verdict {
     })
 }
 
-/// P8 – Idempotency: repeating an accepted request (same requester, same key) is accepted and
-/// decides nothing. (That it then changes nothing is its frame, U5.)
+/// P8 – Idempotency: a key is never used twice. A request whose key its requester has already
+/// used decides nothing, whatever it asks for: a retry is not carried out again (F9 says it is
+/// accepted), and another request with the key is refused (P12). (That it then changes nothing is
+/// its frame, U5.)
 #[must_use]
 pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
     Verdict::when(
         key_used(before, env),
-        matches!(out, Ok(events) if events.is_empty()),
+        !matches!(out, Ok(events) if !events.is_empty()),
     )
 }
 
@@ -264,7 +278,28 @@ pub fn accepted_uses_key(env: &Envelope, out: &Outcome, after: &State) -> Verdic
     Verdict::when(out.is_ok(), key_used(after, env))
 }
 
-// ───── Progress (only for fresh keys, ones the requester has not used: retries are P8) ─────
+/// P12 – A key never applies two different requests: a request whose key its requester already
+/// used for a different request (another command, another todo, another title or message) is
+/// refused as `KeyReused`, never taken as a retry. Only the requester's own requests count: the
+/// same key from someone else is another key.
+#[must_use]
+pub fn reused_key_is_refused(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
+    Verdict::when(
+        key_used(before, env) && !is_retry(before, env),
+        *out == Err(DecideError::KeyReused),
+    )
+}
+
+// ─ Progress (only for fresh keys, ones the requester has not used, except F9: the true retry) ─
+
+/// F9 – A true retry is accepted, as the request it repeats was: sent again by the same requester
+/// with the same key, the same request is accepted (a key is used up only by an accepted request,
+/// P9) and decides nothing (P8). It is not told the first one's events again (a create's retry
+/// does not repeat the new ID).
+#[must_use]
+pub fn retry_is_accepted(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
+    Verdict::when(is_retry(before, env), out.is_ok())
+}
 
 /// F1 – A logged-in user can create a todo while IDs are left; afterwards exactly
 /// this one new todo exists, open, owned by them.
@@ -296,6 +331,19 @@ pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> Verd
     )
 }
 
+/// F8 – The owner can always reopen their todo: afterwards it is open.
+#[must_use]
+pub fn owner_can_reopen(before: &State, env: &Envelope, after: &State) -> Verdict {
+    let Request::User(who, UserCmd::Reopen { id }) = &env.request else {
+        return Verdict::NotApplicable;
+    };
+    let owner = before.todo(*id).is_some_and(|t| t.owner == who.user());
+    Verdict::when(
+        owner && !key_used(before, env),
+        after.todo(*id).is_some_and(|now| !now.done),
+    )
+}
+
 /// F3 – The owner can always delete their todo.
 #[must_use]
 pub fn owner_can_delete(before: &State, env: &Envelope, after: &State) -> Verdict {
@@ -318,7 +366,10 @@ pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> Ver
         }
         Request::User(
             _,
-            UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. },
+            UserCmd::Create { .. }
+            | UserCmd::Complete { .. }
+            | UserCmd::Reopen { .. }
+            | UserCmd::Delete { .. },
         ) => {
             return Verdict::NotApplicable;
         }
@@ -404,7 +455,8 @@ pub enum Place {
     Done(TodoId),
     /// Whether this ID is on the deleted list.
     Deleted(TodoId),
-    /// Whether this requester's idempotency key is recorded as used (`None` = the guests).
+    /// Whether this requester's idempotency key is recorded as used, and for which request
+    /// (`None` = the guests).
     Key(Option<UserId>, IdempotencyKey),
     /// The counter of issued todo IDs.
     NextId,
@@ -412,12 +464,13 @@ pub enum Place {
 
 /// The frame properties, one per arm of [`footprint`]. Listed so that the model checker reports
 /// one whose arm it never reaches as vacuous; a rule missing here is still checked.
-pub const FRAMES: [&str; 5] = [U1, U2, U3, U4, U5];
+pub const FRAMES: [&str; 6] = [U1, U2, U3, U4, U5, U6];
 const U1: &str = "U1 create_changes_only_the_new_todo";
 const U2: &str = "U2 complete_changes_only_its_status";
 const U3: &str = "U3 delete_changes_only_its_todo";
 const U4: &str = "U4 logging_changes_only_its_key";
 const U5: &str = "U5 refused_changes_nothing";
+const U6: &str = "U6 reopen_changes_only_its_status";
 
 /// What one step may change: the frame property that names it, and its places.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +512,10 @@ pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
             rule: U2,
             places: vec![Place::Done(*id), key],
         },
+        Request::User(who, UserCmd::Reopen { id }) if owned_by_requester(id, who) => Footprint {
+            rule: U6,
+            places: vec![Place::Done(*id), key],
+        },
         Request::User(who, UserCmd::Delete { id }) if owned_by_requester(id, who) => Footprint {
             rule: U3,
             places: vec![Place::Todo(*id), Place::Deleted(*id), key],
@@ -469,7 +526,10 @@ pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
         },
         Request::User(
             _,
-            UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. },
+            UserCmd::Create { .. }
+            | UserCmd::Complete { .. }
+            | UserCmd::Reopen { .. }
+            | UserCmd::Delete { .. },
         ) => refused,
     }
 }
@@ -509,8 +569,9 @@ fn outside(s: &State, places: &[Place]) -> State {
 /// * U3 – The owner deleting a todo changes only: that todo (it is removed and put on the
 ///   deleted list), and the request's key.
 /// * U4 – Logging changes only the request's key.
-/// * U5 – A refused request (a foreign or missing todo, no ID left, or rejected by the
-///   implementation) and a retry change nothing, not even the key.
+/// * U5 – A refused request (a foreign or missing todo, no ID left, a key reused for another
+///   request, or rejected by the implementation) and a retry change nothing, not even the key.
+/// * U6 – The owner reopening a todo changes only: that todo's status, and the request's key.
 #[must_use]
 pub fn changes_only(footprint: &Footprint, before: &State, after: &State) -> bool {
     outside(before, &footprint.places) == outside(after, &footprint.places)
@@ -580,8 +641,8 @@ pub fn released(s: &State) -> Released {
 pub struct Seen {
     /// Their own todos as stored: ID, title, done.
     pub todos: Vec<(TodoId, Title, bool)>,
-    /// The idempotency keys they have used.
-    pub keys: Vec<IdempotencyKey>,
+    /// The idempotency keys they have used, each with the request they used it for.
+    pub keys: Vec<(IdempotencyKey, Claim)>,
     /// What the declassifications release.
     pub released: Released,
 }
@@ -599,8 +660,8 @@ pub fn seen_by(s: &State, observer: Observer) -> Seen {
         keys: s
             .used_keys
             .iter()
-            .filter(|(actor, _)| *actor == observer)
-            .map(|(_, key)| *key)
+            .filter(|((actor, _), _)| *actor == observer)
+            .map(|((_, key), claim)| (*key, claim.clone()))
             .collect(),
         released: released(s),
     }
@@ -693,6 +754,8 @@ pub enum Command {
     Create,
     /// A user completes a todo.
     Complete,
+    /// A user reopens a todo.
+    Reopen,
     /// A user deletes a todo.
     Delete,
     /// A user leaves a log message.
@@ -702,10 +765,11 @@ pub enum Command {
 impl Command {
     /// Every kind of request. (A kind the model checker reaches that is missing here fails the
     /// coverage check.)
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GuestLog,
         Self::Create,
         Self::Complete,
+        Self::Reopen,
         Self::Delete,
         Self::Log,
     ];
@@ -717,6 +781,7 @@ impl Command {
             Request::Guest(GuestCmd::Log { .. }) => Self::GuestLog,
             Request::User(_, UserCmd::Create { .. }) => Self::Create,
             Request::User(_, UserCmd::Complete { .. }) => Self::Complete,
+            Request::User(_, UserCmd::Reopen { .. }) => Self::Reopen,
             Request::User(_, UserCmd::Delete { .. }) => Self::Delete,
             Request::User(_, UserCmd::Log { .. }) => Self::Log,
         }
@@ -726,11 +791,12 @@ impl Command {
 /// What a request comes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Came {
-    /// Accepted, and something happened: a todo created, completed or deleted, a message logged.
+    /// Accepted, and something happened: a todo created, completed, reopened or deleted, a
+    /// message logged.
     Done,
     /// Accepted with nothing left to do: only its key is recorded.
     NothingToDo,
-    /// A retry: its requester has used its key before, so it decides nothing.
+    /// A retry: its requester has used its key before, for this request, so it decides nothing.
     Retry,
     /// Refused, and why.
     Refused(DecideError),
@@ -738,12 +804,13 @@ pub enum Came {
 
 impl Came {
     /// Every kind of outcome, every refusal included.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Done,
         Self::NothingToDo,
         Self::Retry,
         Self::Refused(DecideError::NotFound),
         Self::Refused(DecideError::IdSpaceExhausted),
+        Self::Refused(DecideError::KeyReused),
     ];
 
     /// What `out` is, for the request `env` on `before`.
@@ -758,11 +825,12 @@ impl Came {
     }
 }
 
-/// X1 – Only completing a todo that is already done is accepted with nothing to do: a log always
-/// records its message, a create always adds a todo, a delete always removes one.
-const X1: &str = "X1 only_a_complete_can_have_nothing_to_do";
+/// X1 – Only completing a todo that is already done, or reopening one that is already open, is
+/// accepted with nothing to do: a log always records its message, a create always adds a todo, a
+/// delete always removes one.
+const X1: &str = "X1 only_a_status_change_can_have_nothing_to_do";
 /// X2 – Logs and creates name no todo, so they are never refused as not found.
-const X2: &str = "X2 only_complete_and_delete_find_nothing";
+const X2: &str = "X2 only_requests_for_a_todo_find_nothing";
 /// X3 – Only a create takes an ID, so only a create is refused for want of one.
 const X3: &str = "X3 only_a_create_runs_out_of_ids";
 
@@ -772,16 +840,19 @@ const X3: &str = "X3 only_a_create_runs_out_of_ids";
 #[must_use]
 pub const fn request_ruled_out(command: Command, came: Came) -> Option<&'static str> {
     use Came::{Done, NothingToDo, Refused, Retry};
-    use Command::{Complete, Create, Delete, GuestLog, Log};
-    use DecideError::{IdSpaceExhausted, NotFound};
+    use Command::{Complete, Create, Delete, GuestLog, Log, Reopen};
+    use DecideError::{IdSpaceExhausted, KeyReused, NotFound};
     match (command, came) {
-        (GuestLog | Create | Complete | Delete | Log, Done | Retry)
-        | (Complete, NothingToDo | Refused(NotFound))
+        (
+            GuestLog | Create | Complete | Reopen | Delete | Log,
+            Done | Retry | Refused(KeyReused),
+        )
+        | (Complete | Reopen, NothingToDo | Refused(NotFound))
         | (Delete, Refused(NotFound))
         | (Create, Refused(IdSpaceExhausted)) => None,
         (GuestLog | Create | Delete | Log, NothingToDo) => Some(X1),
         (GuestLog | Create | Log, Refused(NotFound)) => Some(X2),
-        (GuestLog | Complete | Delete | Log, Refused(IdSpaceExhausted)) => Some(X3),
+        (GuestLog | Complete | Reopen | Delete | Log, Refused(IdSpaceExhausted)) => Some(X3),
     }
 }
 
@@ -877,7 +948,16 @@ pub struct Intended {
 
 /// Every question answered "intended". The catalogue lists these as answered, and fails on a note
 /// whose question no longer comes up (the behaviour changed: the note is stale).
-pub const INTENDED: &[Intended] = &[];
+pub const INTENDED: &[Intended] = &[
+    Intended {
+        question: "nothing-to-do complete or reopen",
+        answer: "Intended: completing a todo that is already done, or reopening one that is already open, is accepted and uses up its key.",
+    },
+    Intended {
+        question: "order create+create",
+        answer: "Intended: when two users create at the same time, the order of arrival decides which todo gets which ID.",
+    },
+];
 
 // ───────────── Everything together ─────────────
 
@@ -970,7 +1050,7 @@ pub fn judge_commit(
         .iter()
         .filter(|rule| **rule != frame.rule)
         .map(|rule| (Verdict::NotApplicable, *rule));
-    let checks: [(Verdict, &'static str); 14] = [
+    let checks: [(Verdict, &'static str); 17] = [
         (ids_consistent(before), "I1 ids_consistent (before)"),
         (guest_only_logs(req, out), "P1 guest_only_logs"),
         (acts_only_as_self(req, out), "P2 acts_only_as_self"),
@@ -982,11 +1062,17 @@ pub fn judge_commit(
         ),
         (retry_is_noop(before, env, out), "P8 retry_is_noop"),
         (accepted_uses_key(env, out, after), "P9 accepted_uses_key"),
+        (
+            reused_key_is_refused(before, env, out),
+            "P12 reused_key_is_refused",
+        ),
+        (retry_is_accepted(before, env, out), "F9 retry_is_accepted"),
         (create_works(before, env, after), "F1 create_works"),
         (
             owner_can_complete(before, env, after),
             "F2 owner_can_complete",
         ),
+        (owner_can_reopen(before, env, after), "F8 owner_can_reopen"),
         (owner_can_delete(before, env, after), "F3 owner_can_delete"),
         (
             logging_is_recorded(before, env, out),

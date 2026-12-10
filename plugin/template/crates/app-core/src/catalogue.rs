@@ -10,7 +10,7 @@
 //! for one kind of surprise:
 //!
 //! * **ignored** – a user action the screen offers (the "add" button is enabled, a todo shows as
-//!   open, the text differs, no spinner runs) that changes nothing and asks for nothing, so the
+//!   open to tick or done to untick, the text differs, no spinner runs) that changes nothing and asks for nothing, so the
 //!   user is not told why nothing happened;
 //! * **order** – two requests in flight whose expected answers, arriving in the other order,
 //!   leave a different screen or different requests in flight.
@@ -36,8 +36,8 @@ const BOUNDS: Bounds = Bounds {
     max_states: 300_000,
 };
 
-/// Whether the screen offered the action `e` on `m`: an enabled button, an open todo that is not
-/// being completed, a text that differs from the one shown. Opening and refreshing are offered
+/// Whether the screen offered the action `e` on `m`: an enabled button, an open todo to tick or a
+/// done one to untick whose status is not being changed, a text that differs from the one shown. Opening and refreshing are offered
 /// unless the spinner shows that a load is running.
 fn offered(m: &Model, e: &Event) -> bool {
     let screen = view(m);
@@ -51,7 +51,11 @@ fn offered(m: &Model, e: &Event) -> bool {
         Event::CompletePressed { id, .. } => screen
             .items
             .iter()
-            .any(|i| i.id == *id && !i.done && !i.completing),
+            .any(|i| i.id == *id && !i.done && !i.changing),
+        Event::ReopenPressed { id, .. } => screen
+            .items
+            .iter()
+            .any(|i| i.id == *id && i.done && !i.changing),
         Event::HttpDone { .. } => false,
     }
 }
@@ -106,7 +110,7 @@ fn questions() -> Vec<Question> {
 }
 
 /// The answer a request in flight expects, for each kind: every list the world's server can send
-/// for a list load, `Created` for a create, `Completed` for a completion.
+/// for a list load, `Created` for a create, `Completed` for a completion, `Reopened` for a reopen.
 fn expected(kind: Pending) -> Vec<ApiResult> {
     match kind {
         Pending::List => vec![
@@ -116,6 +120,7 @@ fn expected(kind: Pending) -> Vec<ApiResult> {
         ],
         Pending::Create => vec![ApiResult::Created],
         Pending::Complete(_) => vec![ApiResult::Completed],
+        Pending::Reopen(_) => vec![ApiResult::Reopened],
     }
 }
 
@@ -209,6 +214,7 @@ const fn call(kind: Pending) -> Call {
         Pending::List => Call::List,
         Pending::Create => Call::Create,
         Pending::Complete(_) => Call::Complete,
+        Pending::Reopen(_) => Call::Reopen,
     }
 }
 
@@ -217,6 +223,7 @@ const fn call_noun(c: Call) -> &'static str {
         Call::List => "list load",
         Call::Create => "create",
         Call::Complete => "completion",
+        Call::Reopen => "reopen",
     }
 }
 
@@ -227,9 +234,11 @@ const fn noun(input: Input) -> &'static str {
         Input::DraftChanged => "typing",
         Input::SubmitPressed => "pressing add",
         Input::CompletePressed => "ticking a todo",
+        Input::ReopenPressed => "unticking a todo",
         Input::Response(Answer::Todos) => "a list answer",
         Input::Response(Answer::Created) => "a created answer",
         Input::Response(Answer::Completed) => "a completed answer",
+        Input::Response(Answer::Reopened) => "a reopened answer",
         Input::Response(Answer::Failed) => "a failure",
     }
 }
@@ -257,6 +266,7 @@ const fn reaction(r: Reaction) -> &'static str {
         Reaction::Asks(Call::List) => "asks for the list",
         Reaction::Asks(Call::Create) => "asks for a create",
         Reaction::Asks(Call::Complete) => "asks for a completion",
+        Reaction::Asks(Call::Reopen) => "asks for a reopen",
     }
 }
 
@@ -309,11 +319,13 @@ fn show(e: &Event) -> String {
         },
         Event::SubmitPressed { .. } => "presses add".into(),
         Event::CompletePressed { id, .. } => format!("ticks #{}", id.get()),
+        Event::ReopenPressed { id, .. } => format!("unticks #{}", id.get()),
         Event::HttpDone { id, result } => {
             let what = match result {
                 ApiResult::Todos(list) => format!("todos {}", items(list)),
                 ApiResult::Created => "created".into(),
                 ApiResult::Completed => "completed".into(),
+                ApiResult::Reopened => "reopened".into(),
                 ApiResult::Failed(f) => format!("failed {f:?}"),
             };
             format!("{} answered: {what}", request(*id))
@@ -336,6 +348,7 @@ fn effects_of(trace: &[Event]) -> Vec<String> {
                 ApiCall::ListTodos => "list",
                 ApiCall::CreateTodo { .. } => "create",
                 ApiCall::CompleteTodo { .. } => "complete",
+                ApiCall::ReopenTodo { .. } => "reopen",
             };
             started.push(format!("{} = {what}", request(id)));
         }

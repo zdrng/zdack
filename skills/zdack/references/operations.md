@@ -74,7 +74,7 @@ const GIT_SHA: &str = match option_env!("GIT_SHA") {
 ## 5. Events are the audit log
 
 - Events are facts in the past tense (`Added`, `Completed`, `Deleted`, `KeyUsed`). They are stored append-only, in the same transaction as the tables they update.
-- The unit of the log is the **journal entry** the core makes for each accepted request: `Entry { key, claim, events }` — the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, the user without the proof of login), and the events as plain `EventKind` data. `Tx::commit` hands it to the shell's `persist` **before** it applies the events (write-ahead): if writing fails, nothing changed and the client may retry with the same key. Rejected requests and retries change nothing and are not journaled.
+- The unit of the log is the **journal entry** the core makes for each accepted request: `Entry { key, claim, events }` — the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, the user without the proof of login), and the events as plain `EventKind` data. The last event records the key with the request it was used for (`KeyUsed { key, claim }`; in the template's journal `{"event":"key_used","key":"…","claim":{"by":"user","user":1,"command":{…}}}`), so a restored ledger tells a retry from a reused key. `Tx::commit` hands it to the shell's `persist` **before** it applies the events (write-ahead): if writing fails, nothing changed and the client may retry with the same key. Rejected requests and retries change nothing and are not journaled.
 - The event table answers "who did what, when" completely and in typed form, without extra audit code.
 - Current-state tables (`todos`) are projections of the events and can be rebuilt from them.
 
@@ -140,7 +140,7 @@ The emitted tests compile: the template's `incident.rs` ends with what `--emit-t
 
 ```rust
 pub struct Facts {
-    pub key_used: bool,
+    pub key_used_for: Option<Claim>,   // the request this requester's key was used for, if any
     pub todo: Option<TodoFacts>,    // only the todo the command is about
     pub open_todos_of_actor: u32,   // only if a rule needs it
 }

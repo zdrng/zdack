@@ -4,6 +4,7 @@
 //! no public getters, and its `Debug` prints nothing of its content. The live state sits inside
 //! a `Ledger`: writes go through `Ledger::transact`, reads through `Ledger::query`.
 
+use crate::logic::Claim;
 use alloc::collections::{BTreeMap, BTreeSet};
 use domain::{IdempotencyKey, Title, TodoId, UserId};
 
@@ -26,9 +27,10 @@ pub(crate) struct Todo {
 pub struct State {
     pub(crate) todos: BTreeMap<TodoId, Todo>,
     pub(crate) deleted: BTreeSet<TodoId>,
-    /// Used idempotency keys, each with whose it is (`None` = the guests). A key belongs to its
-    /// requester: another requester's use of the same key is a different key.
-    pub(crate) used_keys: BTreeSet<(Option<UserId>, IdempotencyKey)>,
+    /// Used idempotency keys, each with whose it is (`None` = the guests) and the request it was
+    /// used for. A key belongs to its requester: another requester's use of the same key is a
+    /// different key.
+    pub(crate) used_keys: BTreeMap<(Option<UserId>, IdempotencyKey), Claim>,
     pub(crate) next_id: u32,
 }
 
@@ -48,10 +50,16 @@ impl State {
         self.todos.get(&id)
     }
 
-    /// Whether a request of `actor` with this key has already been accepted. Keys are per
+    /// The request of `actor` that was accepted with this key, if one was. Keys are per
     /// requester, so one requester's keys never decide anything about another's requests.
     #[must_use]
+    pub(crate) fn key_use(&self, actor: Option<UserId>, key: IdempotencyKey) -> Option<&Claim> {
+        self.used_keys.get(&(actor, key))
+    }
+
+    /// Whether a request of `actor` with this key has already been accepted.
+    #[must_use]
     pub(crate) fn is_key_used(&self, actor: Option<UserId>, key: IdempotencyKey) -> bool {
-        self.used_keys.contains(&(actor, key))
+        self.key_use(actor, key).is_some()
     }
 }

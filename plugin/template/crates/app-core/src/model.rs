@@ -109,6 +109,13 @@ pub enum ApiCall {
         /// Same key on every retry.
         key: IdempotencyKey,
     },
+    /// `POST /todos/{id}/reopen`
+    ReopenTodo {
+        /// Target.
+        id: TodoId,
+        /// Same key on every retry.
+        key: IdempotencyKey,
+    },
 }
 
 /// Side effects requested by `update`. The shell executes them and reports back.
@@ -132,6 +139,8 @@ pub enum ApiResult {
     Created,
     /// Response to `CompleteTodo`.
     Completed,
+    /// Response to `ReopenTodo`.
+    Reopened,
     /// The call failed.
     Failed(ApiFailure),
 }
@@ -157,6 +166,13 @@ pub enum Event {
         /// Fresh idempotency key.
         key: IdempotencyKey,
     },
+    /// The user unticked a done todo.
+    ReopenPressed {
+        /// Target.
+        id: TodoId,
+        /// Fresh idempotency key.
+        key: IdempotencyKey,
+    },
     /// An HTTP call finished.
     HttpDone {
         /// The `id` of the effect that started it.
@@ -175,6 +191,8 @@ pub enum Pending {
     Create,
     /// Completing this todo.
     Complete(TodoId),
+    /// Reopening this todo.
+    Reopen(TodoId),
 }
 
 /// The entire app state. Fields are crate-private: shells only see the `ViewModel`.
@@ -194,6 +212,18 @@ impl Model {
     #[must_use]
     pub fn is_pending(&self, kind: Pending) -> bool {
         self.pending.values().any(|p| *p == kind)
+    }
+
+    /// Whether a change of this todo's status (a completion or a reopen) is in flight.
+    #[must_use]
+    pub fn is_changing(&self, id: TodoId) -> bool {
+        self.is_pending(Pending::Complete(id)) || self.is_pending(Pending::Reopen(id))
+    }
+
+    /// Whether this todo is loaded and its status is `done`.
+    #[must_use]
+    pub(crate) fn has_loaded(&self, id: TodoId, done: bool) -> bool {
+        matches!(&self.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == id && t.done == done))
     }
 }
 

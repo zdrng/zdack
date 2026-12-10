@@ -55,11 +55,39 @@ pub fn pending_ids_issued(m: &Model) -> Verdict {
     Verdict::every(m.pending.keys().map(|id| id.get() < m.next_request))
 }
 
-/// I2 – At most one list load, one create and one completion per todo are in flight.
+/// What a request in flight is about: two requests about the same thing are never in flight at
+/// once (I2). A completion and a reopen of one todo are both about its status.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum About {
+    List,
+    Create,
+    Status(TodoId),
+}
+
+const fn about(p: Pending) -> About {
+    match p {
+        Pending::List => About::List,
+        Pending::Create => About::Create,
+        Pending::Complete(id) | Pending::Reopen(id) => About::Status(id),
+    }
+}
+
+/// I2 – At most one list load, one create and one status change (a completion or a reopen) per
+/// todo are in flight.
 #[must_use]
 pub fn no_duplicate_requests(m: &Model) -> Verdict {
-    let count = |kind: Pending| m.pending.values().filter(|p| **p == kind).count();
-    Verdict::every(m.pending.values().map(|p| count(*p) <= 1))
+    let count = |a: About| m.pending.values().filter(|p| about(**p) == a).count();
+    Verdict::every(m.pending.values().map(|p| count(about(*p)) <= 1))
+}
+
+/// Whether this todo is loaded with this status.
+fn loaded_with(m: &Model, id: TodoId, done: bool) -> bool {
+    matches!(&m.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == id && t.done == done))
+}
+
+/// Whether a completion or a reopen of this todo is in flight.
+fn changing(m: &Model, id: TodoId) -> bool {
+    m.is_pending(Pending::Complete(id)) || m.is_pending(Pending::Reopen(id))
 }
 
 // ───────────── Safety ─────────────
@@ -81,7 +109,7 @@ pub fn creates_what_user_typed(before: &Model, event: &Event, effects: &[Effect]
             Some(title) == draft_title(before).as_ref()
                 && matches!(event, Event::SubmitPressed { key: k } if k == key),
         ),
-        ApiCall::ListTodos | ApiCall::CompleteTodo { .. } => None,
+        ApiCall::ListTodos | ApiCall::CompleteTodo { .. } | ApiCall::ReopenTodo { .. } => None,
     }))
 }
 
@@ -96,6 +124,7 @@ pub fn effects_are_tracked(before: &Model, after: &Model, effects: &[Effect]) ->
                 ApiCall::ListTodos => Pending::List,
                 ApiCall::CreateTodo { .. } => Pending::Create,
                 ApiCall::CompleteTodo { id: todo, .. } => Pending::Complete(*todo),
+                ApiCall::ReopenTodo { id: todo, .. } => Pending::Reopen(*todo),
             };
             !before.pending.contains_key(id) && after.pending.get(id) == Some(&expected)
         }
@@ -115,10 +144,17 @@ pub fn button_tells_the_truth(before: &Model, event: &Event, effects: &[Effect])
 #[must_use]
 pub fn complete_only_open_todos(before: &Model, effects: &[Effect]) -> Verdict {
     Verdict::every(calls(effects).filter_map(|c| match c {
-        ApiCall::CompleteTodo { id, .. } => Some(
-            matches!(&before.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done)),
-        ),
-        ApiCall::ListTodos | ApiCall::CreateTodo { .. } => None,
+        ApiCall::CompleteTodo { id, .. } => Some(loaded_with(before, *id, false)),
+        ApiCall::ListTodos | ApiCall::CreateTodo { .. } | ApiCall::ReopenTodo { .. } => None,
+    }))
+}
+
+/// P8 – Only loaded, done todos can be reopened.
+#[must_use]
+pub fn reopen_only_done_todos(before: &Model, effects: &[Effect]) -> Verdict {
+    Verdict::every(calls(effects).filter_map(|c| match c {
+        ApiCall::ReopenTodo { id, .. } => Some(loaded_with(before, *id, true)),
+        ApiCall::ListTodos | ApiCall::CreateTodo { .. } | ApiCall::CompleteTodo { .. } => None,
     }))
 }
 
@@ -234,17 +270,33 @@ pub fn failures_are_shown(before: &Model, event: &Event, after: &Model) -> Verdi
     )
 }
 
-/// F7 – Ticking a loaded, open todo sends exactly one completion with this press's key.
+/// F7 – Ticking a loaded, open todo sends exactly one completion with this press's key, unless a
+/// change of its status is already in flight.
 #[must_use]
 pub fn complete_works(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
     let Event::CompletePressed { id, key } = event else {
         return Verdict::NotApplicable;
     };
-    let open = matches!(&before.todos, Remote::Loaded(items) if items.iter().any(|t| t.id == *id && !t.done));
     let sent: Vec<&ApiCall> = calls(effects).collect();
     Verdict::when(
-        open && !before.is_pending(Pending::Complete(*id)) && before.next_request != u64::MAX,
+        loaded_with(before, *id, false)
+            && !changing(before, *id)
+            && before.next_request != u64::MAX,
         sent.as_slice() == [&ApiCall::CompleteTodo { id: *id, key: *key }],
+    )
+}
+
+/// F11 – Unticking a loaded, done todo sends exactly one reopen with this press's key, unless a
+/// change of its status is already in flight.
+#[must_use]
+pub fn reopen_works(before: &Model, event: &Event, effects: &[Effect]) -> Verdict {
+    let Event::ReopenPressed { id, key } = event else {
+        return Verdict::NotApplicable;
+    };
+    let sent: Vec<&ApiCall> = calls(effects).collect();
+    Verdict::when(
+        loaded_with(before, *id, true) && !changing(before, *id) && before.next_request != u64::MAX,
+        sent.as_slice() == [&ApiCall::ReopenTodo { id: *id, key: *key }],
     )
 }
 
@@ -269,6 +321,31 @@ pub fn completion_marks_its_todo(before: &Model, event: &Event, after: &Model) -
         old.iter().any(|t| t.id == *target),
         matches!(&after.todos, Remote::Loaded(new)
             if new.iter().filter(|t| t.id == *target).all(|t| t.done)
+                && new.iter().any(|t| t.id == *target)),
+    )
+}
+
+/// F12 – A successful reopen marks that todo as open in the loaded list. (That it changes nothing
+/// else is its frame, U10.)
+#[must_use]
+pub fn reopen_marks_its_todo(before: &Model, event: &Event, after: &Model) -> Verdict {
+    let Event::HttpDone {
+        id,
+        result: ApiResult::Reopened,
+    } = event
+    else {
+        return Verdict::NotApplicable;
+    };
+    let Some(Pending::Reopen(target)) = before.pending.get(id) else {
+        return Verdict::NotApplicable;
+    };
+    let Remote::Loaded(old) = &before.todos else {
+        return Verdict::NotApplicable;
+    };
+    Verdict::when(
+        old.iter().any(|t| t.id == *target),
+        matches!(&after.todos, Remote::Loaded(new)
+            if new.iter().filter(|t| t.id == *target).all(|t| !t.done)
                 && new.iter().any(|t| t.id == *target)),
     )
 }
@@ -323,7 +400,7 @@ pub enum Place {
 
 /// The frame properties, one per kind of arm of [`footprint`]. Listed so that the model checker
 /// reports one it never reaches as vacuous; a rule missing here is still checked.
-pub const FRAMES: [&str; 8] = [U1, U2, U3, U4, U5, U6, U7, U8];
+pub const FRAMES: [&str; 10] = [U1, U2, U3, U4, U5, U6, U7, U8, U9, U10];
 const U1: &str = "U1 loading_changes_only_the_list";
 const U2: &str = "U2 typing_changes_only_the_draft";
 const U3: &str = "U3 submitting_changes_only_the_draft";
@@ -332,6 +409,8 @@ const U5: &str = "U5 list_response_changes_only_the_list";
 const U6: &str = "U6 create_response_changes_only_the_banner";
 const U7: &str = "U7 completion_response_changes_only_its_todo";
 const U8: &str = "U8 stale_response_changes_nothing";
+const U9: &str = "U9 unticking_changes_only_its_request";
+const U10: &str = "U10 reopen_response_changes_only_its_todo";
 
 /// What one event may change: the frame property that names it, its places, and the effects it
 /// may ask for (each at most once).
@@ -381,6 +460,11 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
             places: vec![Place::Request(next), Place::NextRequest],
             effects: vec![request(ApiCall::CompleteTodo { id: *id, key: *key })],
         },
+        Event::ReopenPressed { id, key } => Footprint {
+            rule: U9,
+            places: vec![Place::Request(next), Place::NextRequest],
+            effects: vec![request(ApiCall::ReopenTodo { id: *id, key: *key })],
+        },
         Event::HttpDone { id, result } => {
             let done = Place::Request(*id);
             match before.pending.get(id) {
@@ -408,6 +492,15 @@ pub fn footprint(before: &Model, event: &Event) -> Footprint {
                 Some(Pending::Complete(todo)) => Footprint {
                     rule: U7,
                     places: if matches!(result, ApiResult::Completed) {
+                        vec![done, Place::Done(*todo), Place::Banner]
+                    } else {
+                        vec![done, Place::Banner]
+                    },
+                    effects: vec![],
+                },
+                Some(Pending::Reopen(todo)) => Footprint {
+                    rule: U10,
+                    places: if matches!(result, ApiResult::Reopened) {
                         vec![done, Place::Done(*todo), Place::Banner]
                     } else {
                         vec![done, Place::Banner]
@@ -467,6 +560,9 @@ fn outside(m: &Model, places: &[Place]) -> Model {
 /// * U7 – A completion response changes only that request and the banner, and a successful one
 ///   also that todo's status; it asks for nothing.
 /// * U8 – A response nobody is waiting for changes nothing and asks for nothing.
+/// * U9 – Unticking a todo changes nothing but starting at most one reopen request for it.
+/// * U10 – A reopen response changes only that request and the banner, and a successful one
+///   also that todo's status; it asks for nothing.
 #[must_use]
 pub fn changes_only(
     footprint: &Footprint,
@@ -499,6 +595,8 @@ pub enum Input {
     SubmitPressed,
     /// The user ticked a todo.
     CompletePressed,
+    /// The user unticked a todo.
+    ReopenPressed,
     /// An HTTP call finished with this kind of result.
     Response(Answer),
 }
@@ -512,6 +610,8 @@ pub enum Answer {
     Created,
     /// A todo was completed.
     Completed,
+    /// A todo was reopened.
+    Reopened,
     /// The call failed (any reason).
     Failed,
 }
@@ -519,15 +619,17 @@ pub enum Answer {
 impl Input {
     /// Every kind of event. (A kind the model checker reaches that is missing here fails the
     /// coverage check.)
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Started,
         Self::RefreshPressed,
         Self::DraftChanged,
         Self::SubmitPressed,
         Self::CompletePressed,
+        Self::ReopenPressed,
         Self::Response(Answer::Todos),
         Self::Response(Answer::Created),
         Self::Response(Answer::Completed),
+        Self::Response(Answer::Reopened),
         Self::Response(Answer::Failed),
     ];
 
@@ -540,10 +642,12 @@ impl Input {
             Event::DraftChanged(_) => Self::DraftChanged,
             Event::SubmitPressed { .. } => Self::SubmitPressed,
             Event::CompletePressed { .. } => Self::CompletePressed,
+            Event::ReopenPressed { .. } => Self::ReopenPressed,
             Event::HttpDone { result, .. } => Self::Response(match result {
                 ApiResult::Todos(_) => Answer::Todos,
                 ApiResult::Created => Answer::Created,
                 ApiResult::Completed => Answer::Completed,
+                ApiResult::Reopened => Answer::Reopened,
                 ApiResult::Failed(_) => Answer::Failed,
             }),
         }
@@ -570,16 +674,19 @@ pub enum Call {
     Create,
     /// Complete a todo.
     Complete,
+    /// Reopen a todo.
+    Reopen,
 }
 
 impl Reaction {
     /// Every kind of reaction.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ignored,
         Self::Changed,
         Self::Asks(Call::List),
         Self::Asks(Call::Create),
         Self::Asks(Call::Complete),
+        Self::Asks(Call::Reopen),
     ];
 
     /// What `update` did: the first call it asked for, or whether the model changed.
@@ -589,6 +696,7 @@ impl Reaction {
             Some(ApiCall::ListTodos) => Self::Asks(Call::List),
             Some(ApiCall::CreateTodo { .. }) => Self::Asks(Call::Create),
             Some(ApiCall::CompleteTodo { .. }) => Self::Asks(Call::Complete),
+            Some(ApiCall::ReopenTodo { .. }) => Self::Asks(Call::Reopen),
             None if before == after => Self::Ignored,
             None => Self::Changed,
         }
@@ -602,8 +710,9 @@ const X1: &str = "X1 typing_asks_for_nothing";
 const X2: &str = "X2 loading_asks_for_the_list_or_nothing";
 /// X3 – Pressing "add" asks for nothing but a create.
 const X3: &str = "X3 add_asks_only_for_a_create";
-/// X4 – Ticking a todo either asks for its completion or does nothing at all.
-const X4: &str = "X4 ticking_asks_for_its_completion_or_nothing";
+/// X4 – Ticking a todo either asks for its completion or does nothing at all; unticking one either
+/// asks for its reopen or does nothing at all.
+const X4: &str = "X4 ticking_asks_for_its_change_or_nothing";
 /// X5 – A response asks for nothing, except a successful create, which asks for the list.
 const X5: &str = "X5 only_a_created_todo_reloads_the_list";
 
@@ -612,22 +721,33 @@ const X5: &str = "X5 only_a_created_todo_reloads_the_list";
 /// until every combination with it is decided here.
 #[must_use]
 pub const fn ruled_out(input: Input, reaction: Reaction) -> Option<&'static str> {
-    use Answer::{Completed, Created, Failed, Todos};
-    use Call::{Complete, Create, List};
-    use Input::{CompletePressed, DraftChanged, RefreshPressed, Response, Started, SubmitPressed};
+    use Answer::{Completed, Created, Failed, Reopened, Todos};
+    use Call::{Complete, Create, List, Reopen};
+    use Input::{
+        CompletePressed, DraftChanged, RefreshPressed, ReopenPressed, Response, Started,
+        SubmitPressed,
+    };
     use Reaction::{Asks, Changed, Ignored};
     match (input, reaction) {
         (Started | RefreshPressed, Ignored | Asks(List))
-        | (DraftChanged | Response(Todos | Created | Completed | Failed), Ignored | Changed)
+        | (
+            DraftChanged | Response(Todos | Created | Completed | Reopened | Failed),
+            Ignored | Changed,
+        )
         | (SubmitPressed, Ignored | Changed | Asks(Create))
         | (CompletePressed, Ignored | Asks(Complete))
+        | (ReopenPressed, Ignored | Asks(Reopen))
         | (Response(Created), Asks(List)) => None,
-        (DraftChanged, Asks(List | Create | Complete)) => Some(X1),
-        (Started | RefreshPressed, Changed | Asks(Create | Complete)) => Some(X2),
-        (SubmitPressed, Asks(List | Complete)) => Some(X3),
-        (CompletePressed, Changed | Asks(List | Create)) => Some(X4),
-        (Response(Todos | Completed | Failed), Asks(List | Create | Complete))
-        | (Response(Created), Asks(Create | Complete)) => Some(X5),
+        (DraftChanged, Asks(List | Create | Complete | Reopen)) => Some(X1),
+        (Started | RefreshPressed, Changed | Asks(Create | Complete | Reopen)) => Some(X2),
+        (SubmitPressed, Asks(List | Complete | Reopen)) => Some(X3),
+        (CompletePressed, Changed | Asks(List | Create | Reopen))
+        | (ReopenPressed, Changed | Asks(List | Create | Complete)) => Some(X4),
+        (
+            Response(Todos | Completed | Reopened | Failed),
+            Asks(List | Create | Complete | Reopen),
+        )
+        | (Response(Created), Asks(Create | Complete | Reopen)) => Some(X5),
     }
 }
 
@@ -674,7 +794,7 @@ pub fn judge_step(
         .iter()
         .filter(|rule| **rule != frame.rule)
         .map(|rule| (Verdict::NotApplicable, *rule));
-    let checks: [(Verdict, &'static str); 19] = [
+    let checks: [(Verdict, &'static str); 22] = [
         (pending_ids_issued(after), "I1 pending_ids_issued"),
         (no_duplicate_requests(after), "I2 no_duplicate_requests"),
         (
@@ -696,6 +816,10 @@ pub fn judge_step(
         (
             complete_only_open_todos(before, effects),
             "P6 complete_only_open_todos",
+        ),
+        (
+            reopen_only_done_todos(before, effects),
+            "P8 reopen_only_done_todos",
         ),
         (
             submit_works(before, event, after, effects),
@@ -720,6 +844,11 @@ pub fn judge_step(
         (
             completion_marks_its_todo(before, event, after),
             "F8 completion_marks_its_todo",
+        ),
+        (reopen_works(before, event, effects), "F11 reopen_works"),
+        (
+            reopen_marks_its_todo(before, event, after),
+            "F12 reopen_marks_its_todo",
         ),
         (
             first_load_shows_spinner(before, after, effects),

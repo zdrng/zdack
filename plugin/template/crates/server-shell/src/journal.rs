@@ -5,7 +5,7 @@
 //! Plain data on both sides: an `Entry` is a claim, and reading one back parses every value
 //! through the border's parsers (`wire.rs`).
 
-use crate::wire::{RawCmd, Reject, StoredEvent, claim, claim_text, key_text, parse_key};
+use crate::wire::{Reject, StoredClaim, StoredEvent, key_text, parse_key};
 use serde::{Deserialize, Serialize};
 use server_core::{Entry, Ledger};
 use std::fs::{File, OpenOptions};
@@ -78,22 +78,11 @@ pub(crate) struct StoredEntry {
     events: Vec<StoredEvent>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "snake_case")]
-enum StoredClaim {
-    Guest { command: RawCmd },
-    User { user: u32, command: RawCmd },
-}
-
 impl From<&Entry> for StoredEntry {
     fn from(entry: &Entry) -> Self {
-        let claim = match claim_text(&entry.claim) {
-            (None, command) => StoredClaim::Guest { command },
-            (Some(user), command) => StoredClaim::User { user, command },
-        };
         Self {
             key: key_text(entry.key),
-            claim,
+            claim: (&entry.claim).into(),
             events: entry.events.iter().map(StoredEvent::from).collect(),
         }
     }
@@ -102,13 +91,9 @@ impl From<&Entry> for StoredEntry {
 impl StoredEntry {
     /// The entry read back, every value through the border's parsers.
     pub(crate) fn parse(self) -> Result<Entry, Reject> {
-        let claim = match self.claim {
-            StoredClaim::Guest { command } => claim(None, command)?,
-            StoredClaim::User { user, command } => claim(Some(user), command)?,
-        };
         Ok(Entry {
             key: parse_key(self.key)?,
-            claim,
+            claim: self.claim.parse()?,
             events: self
                 .events
                 .into_iter()

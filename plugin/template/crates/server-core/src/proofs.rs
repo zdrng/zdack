@@ -12,10 +12,10 @@
 //! tests run the whole spec at `u32::MAX - 1` and `u32::MAX`.
 
 use crate::auth::Authenticated;
-use crate::ledger::{Claim, Entry};
+use crate::ledger::Entry;
 use crate::logic::{
-    DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete, completed,
-    decide_guest, delete, issue_id, owns,
+    Claim, DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete,
+    completed, decide_guest, delete, issue_id, key_check, owns, reopen, reopened,
 };
 use crate::model::Todo;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, visible};
@@ -76,8 +76,8 @@ fn title() -> Title {
 }
 
 /// P2 and P3 at the value level, for EVERY actor, owner, todo ID and done flag: only the
-/// owner of a todo gets the ownership proof, so only they can complete or delete it, and the
-/// events made from the proof name exactly that todo and that owner. A missing todo and a
+/// owner of a todo gets the ownership proof, so only they can complete, reopen or delete it, and
+/// the events made from the proof name exactly that todo and that owner. A missing todo and a
 /// foreign one are refused alike.
 #[kani::proof]
 #[kani::unwind(3)]
@@ -93,21 +93,23 @@ fn only_the_owner_can_mutate_a_todo() {
     match owns(actor, id, found) {
         Ok(proof) => {
             assert!(found.is_some() && todo.owner == actor);
-            let events = if kani::any() {
-                complete(&proof)
-            } else {
-                delete(&proof)
+            let which: u8 = kani::any();
+            let events = match which {
+                0 => complete(&proof),
+                1 => reopen(&proof),
+                _ => delete(&proof),
             };
             for e in &events {
                 match e.kind() {
                     EventKind::Completed { id: target, by }
+                    | EventKind::Reopened { id: target, by }
                     | EventKind::Deleted { id: target, by } => {
                         assert!(*target == id && *by == todo.owner);
                     }
                     EventKind::Created { .. }
                     | EventKind::Logged { .. }
                     | EventKind::KeyUsed { .. } => {
-                        kani::panic("complete/delete make only Completed/Deleted events");
+                        kani::panic("complete/reopen/delete make only their own events");
                     }
                 }
             }
@@ -115,7 +117,9 @@ fn only_the_owner_can_mutate_a_todo() {
         Err(DecideError::NotFound) => {
             assert!(found.is_none() || todo.owner != actor);
         }
-        Err(DecideError::IdSpaceExhausted) => kani::panic("ownership never exhausts IDs"),
+        Err(DecideError::IdSpaceExhausted | DecideError::KeyReused) => {
+            kani::panic("ownership never exhausts IDs or reuses a key");
+        }
     }
 }
 
@@ -133,6 +137,7 @@ fn a_guest_can_only_log() {
             EventKind::Logged { actor, .. } => assert!(actor.is_none()),
             EventKind::Created { .. }
             | EventKind::Completed { .. }
+            | EventKind::Reopened { .. }
             | EventKind::Deleted { .. }
             | EventKind::KeyUsed { .. } => {
                 kani::panic("a guest triggered something other than a log");
@@ -252,7 +257,8 @@ fn a_journal_claim_names_exactly_the_decided_request() {
         Claim::User(who, UserCmd::Delete { id: target }) => {
             assert!(*who == user && *target == id && !completes);
         }
-        Claim::User(_, UserCmd::Create { .. } | UserCmd::Log { .. }) | Claim::Guest(_) => {
+        Claim::User(_, UserCmd::Create { .. } | UserCmd::Reopen { .. } | UserCmd::Log { .. })
+        | Claim::Guest(_) => {
             kani::panic("the claim names another command");
         }
     }
@@ -260,7 +266,8 @@ fn a_journal_claim_names_exactly_the_decided_request() {
         Request::User(who, UserCmd::Complete { id: target } | UserCmd::Delete { id: target }) => {
             assert!(who.user() == user && target == id);
         }
-        Request::User(_, UserCmd::Create { .. } | UserCmd::Log { .. }) | Request::Guest(_) => {
+        Request::User(_, UserCmd::Create { .. } | UserCmd::Reopen { .. } | UserCmd::Log { .. })
+        | Request::Guest(_) => {
             kani::panic("restore rebuilt another request");
         }
     }
@@ -282,4 +289,51 @@ fn completing_changes_only_the_status() {
     };
     let after = completed(&before);
     assert!(after.done && after.owner == before.owner && after.title == before.title);
+}
+
+/// U6 at the value level, for EVERY owner and done flag: reopening a todo changes only its
+/// status, never its owner or title.
+#[kani::proof]
+#[kani::unwind(3)]
+fn reopening_changes_only_the_status() {
+    let before = Todo {
+        owner: UserId::from_raw(kani::any()),
+        title: title(),
+        done: kani::any(),
+    };
+    let after = reopened(&before);
+    assert!(!after.done && after.owner == before.owner && after.title == before.title);
+}
+
+// ───────────── Idempotency: a key never applies two different requests ─────────────
+
+/// A request for one todo, with EVERY user, todo ID and kind (complete, reopen or delete).
+fn any_claim() -> Claim {
+    let user = UserId::from_raw(kani::any());
+    let id = TodoId::from_raw(kani::any());
+    let which: u8 = kani::any();
+    let cmd = match which {
+        0 => UserCmd::Complete { id },
+        1 => UserCmd::Reopen { id },
+        _ => UserCmd::Delete { id },
+    };
+    Claim::User(user, cmd)
+}
+
+/// P12 and F9 at the value level, for EVERY two such requests: an unused key decides nothing yet;
+/// a key first used for exactly this request is a retry (accepted); a key first used for any
+/// other request (another user, todo or kind) is refused as reused. (`decide` looks the key up
+/// per requester; the model checker covers the lookup and every other kind of request.)
+#[kani::proof]
+#[kani::unwind(2)]
+fn a_key_is_a_retry_only_for_the_same_request() {
+    let (first, now) = (any_claim(), any_claim());
+    assert!(key_check(None, &now).is_none());
+    match key_check(Some(&first), &now) {
+        Some(Ok(())) => assert!(first == now),
+        Some(Err(DecideError::KeyReused)) => assert!(first != now),
+        Some(Err(DecideError::NotFound | DecideError::IdSpaceExhausted)) | None => {
+            kani::panic("a used key is a retry or reused, nothing else");
+        }
+    }
 }

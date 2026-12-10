@@ -141,15 +141,26 @@ fn run(app: &App, headers: &HeaderMap, route: &str, raw: RawCmd) -> Result<Vec<E
     let committed = lock(app)?.execute(&envelope);
     match committed {
         Ok(Ok(events)) => Ok(events),
-        Ok(Err(e)) => {
-            let code = match e {
-                DecideError::NotFound => StatusCode::NOT_FOUND,
-                DecideError::IdSpaceExhausted => StatusCode::INSUFFICIENT_STORAGE,
-            };
-            Err(code.into_response())
-        }
+        Ok(Err(e)) => Err(refusal(e)),
         // Not persisted, so not applied: the client may retry with the same key.
         Err(_not_persisted) => Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    }
+}
+
+/// The response to a request the core refused.
+///
+/// A key reused for a different request is 422, as the IETF HTTPAPI draft on the
+/// `Idempotency-Key` header specifies for "an idempotency key reused with a different request
+/// payload": the request is well-formed, but cannot be processed with this key.
+fn refusal(e: DecideError) -> Response {
+    match e {
+        DecideError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        DecideError::IdSpaceExhausted => StatusCode::INSUFFICIENT_STORAGE.into_response(),
+        DecideError::KeyReused => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Idempotency-Key already used for a different request",
+        )
+            .into_response(),
     }
 }
 
@@ -242,6 +253,7 @@ async fn create(
             let created = events.iter().find_map(|e| match e.kind() {
                 EventKind::Created { id, .. } => Some(id.get()),
                 EventKind::Completed { .. }
+                | EventKind::Reopened { .. }
                 | EventKind::Deleted { .. }
                 | EventKind::Logged { .. }
                 | EventKind::KeyUsed { .. } => None,
@@ -266,6 +278,22 @@ async fn complete(
         Err(r) => return r,
     };
     match run(&app, &headers, ROUTE, RawCmd::Complete { id }) {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn reopen(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    id: Result<Path<u32>, PathRejection>,
+) -> Response {
+    const ROUTE: &str = "POST /todos/{id}/reopen";
+    let id = match extracted(&app, &headers, ROUTE, id) {
+        Ok(Path(id)) => id,
+        Err(r) => return r,
+    };
+    match run(&app, &headers, ROUTE, RawCmd::Reopen { id }) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(r) => r,
     }
@@ -410,6 +438,7 @@ async fn serve(journal: Option<&FsPath>) -> io::Result<()> {
     let router = Router::new()
         .route("/todos", get(list).post(create))
         .route("/todos/{id}/complete", post(complete))
+        .route("/todos/{id}/reopen", post(reopen))
         .route("/todos/{id}", get(show).delete(remove))
         .route("/log", post(log))
         .with_state(app);
@@ -543,6 +572,7 @@ mod tests {
         events.iter().find_map(|e| match e.kind() {
             EventKind::Created { id, .. } => Some(id.get()),
             EventKind::Completed { .. }
+            | EventKind::Reopened { .. }
             | EventKind::Deleted { .. }
             | EventKind::Logged { .. }
             | EventKind::KeyUsed { .. } => None,
@@ -628,7 +658,9 @@ mod tests {
         assert_eq!(keys.len(), journal.len(), "every key is journaled once");
         let is_target = |id: &domain::TodoId| id.get() == target;
         let touches = |k: &EventKind| match k {
-            EventKind::Completed { id, .. } | EventKind::Deleted { id, .. } => is_target(id),
+            EventKind::Completed { id, .. }
+            | EventKind::Reopened { id, .. }
+            | EventKind::Deleted { id, .. } => is_target(id),
             EventKind::Created { .. } | EventKind::Logged { .. } | EventKind::KeyUsed { .. } => {
                 false
             }
@@ -718,7 +750,7 @@ mod tests {
         drop(app);
 
         let forged = format!(
-            r#"{{"key":"{:032x}","claim":{{"by":"user","user":2,"command":{{"cmd":"delete","id":{id}}}}},"events":[{{"event":"deleted","id":{id},"by":2}},{{"event":"key_used","actor":2,"key":"{:032x}"}}]}}"#,
+            r#"{{"key":"{:032x}","claim":{{"by":"user","user":2,"command":{{"cmd":"delete","id":{id}}}}},"events":[{{"event":"deleted","id":{id},"by":2}},{{"event":"key_used","key":"{:032x}","claim":{{"by":"user","user":2,"command":{{"cmd":"delete","id":{id}}}}}}}]}}"#,
             2_u128, 2_u128
         );
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -727,6 +759,59 @@ mod tests {
 
         let refused = journal::open_journal(&path).map(|_| ()).unwrap_err();
         assert_eq!(refused.to_string(), "journal line 2: Rejected(NotFound)");
+        let _ignored = std::fs::remove_file(&path);
+    }
+
+    /// The same key with the same request is a retry; with a different request it is refused
+    /// with 422 and changes nothing; another user's use of the key is another key. Reopen undoes
+    /// a complete, and the journal of all of it restores.
+    #[test]
+    fn a_reused_key_is_refused_and_a_done_todo_reopens() {
+        let path = journal_file("reuse-reopen");
+        let app = app_with(journal::open_journal(&path).unwrap());
+        let send = |token, key, raw| status(run(&app, &request(token, key), "", raw));
+        let first = send(ALICE, 1, create_cmd("milk")).unwrap();
+        let id = created_id(&first).unwrap();
+        assert_eq!(
+            send(ALICE, 1, create_cmd("milk")),
+            Ok(vec![]),
+            "a retry: accepted, nothing happens"
+        );
+        assert_eq!(
+            send(ALICE, 1, create_cmd("bread")),
+            Err(StatusCode::UNPROCESSABLE_ENTITY),
+            "the same key for another title"
+        );
+        assert_eq!(
+            send(ALICE, 1, RawCmd::Complete { id }),
+            Err(StatusCode::UNPROCESSABLE_ENTITY),
+            "the same key for another command"
+        );
+        assert!(
+            created_id(&send(BOB, 1, create_cmd("bread")).unwrap()).is_some(),
+            "bob's key 1 is another key"
+        );
+        assert!(send(ALICE, 2, RawCmd::Complete { id }).is_ok(), "completed");
+        assert_eq!(todos_of(&app, ALICE), vec![(id, "milk".to_owned(), true)]);
+        assert!(send(ALICE, 3, RawCmd::Reopen { id }).is_ok(), "reopened");
+        assert_eq!(todos_of(&app, ALICE), vec![(id, "milk".to_owned(), false)]);
+        assert_eq!(
+            send(BOB, 2, RawCmd::Reopen { id }),
+            Err(StatusCode::NOT_FOUND),
+            "a foreign todo, as if missing"
+        );
+        let restored = app_with(journal::open_journal(&path).unwrap());
+        assert_eq!(
+            todos_of(&restored, ALICE),
+            todos_of(&app, ALICE),
+            "restores"
+        );
+        let log = log_of(&app);
+        assert_eq!(
+            replay::replay(log.as_bytes(), replay::empty(), GIT_SHA, None).map(|_| ()),
+            Ok(()),
+            "and the log replays, refusals included"
+        );
         let _ignored = std::fs::remove_file(&path);
     }
 }

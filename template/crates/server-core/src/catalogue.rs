@@ -14,7 +14,8 @@
 //!    (or every pair of requests) for one kind of surprise:
 //!    * **after-end** – a request about a todo that has been deleted is accepted;
 //!    * **key-reused** – a retry whose key was first used for a *different* request (found with a
-//!      history variable: the world remembers what each key was first used for);
+//!      history variable: the world remembers what each key was first used for, whether or not the
+//!      state does; in the template P12 refuses such a request, so this lens finds nothing);
 //!    * **nothing-to-do** – a request is accepted, uses up its key, and changes nothing;
 //!    * **one-way** – a part of the state that steps change in one direction only, never back;
 //!    * **order** – two requests of two different requesters whose order changes the result.
@@ -24,13 +25,12 @@
 //! in `spec::INTENDED`, after which the question is listed as answered. A note whose question no
 //! longer comes up fails this test: the behaviour changed, and the note is stale.
 
-use crate::ledger::Claim;
-use crate::logic::{DecideError, Envelope, GuestCmd, Request, UserCmd, decide};
+use crate::logic::{Claim, DecideError, Envelope, GuestCmd, Request, UserCmd, decide};
 use crate::model::State;
 use crate::model_check::{BOUNDS, Case, all_acts, all_envelopes, decided_by, surveyed};
 use crate::read::{Query, QueryError};
 use crate::spec::{self, Act, Answered, Asked, Came, Command};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -92,7 +92,10 @@ fn remembering_step(w: &Remembering, act: &Act) -> Remembering {
 /// The todo a request names, if any.
 const fn target(request: &Request) -> Option<domain::TodoId> {
     match request {
-        Request::User(_, UserCmd::Complete { id } | UserCmd::Delete { id }) => Some(*id),
+        Request::User(
+            _,
+            UserCmd::Complete { id } | UserCmd::Reopen { id } | UserCmd::Delete { id },
+        ) => Some(*id),
         Request::Guest(GuestCmd::Log { .. })
         | Request::User(_, UserCmd::Create { .. } | UserCmd::Log { .. }) => None,
     }
@@ -132,8 +135,9 @@ fn moves(before: &State, after: &State) -> Vec<Surprise> {
     for id in before.deleted.symmetric_difference(&after.deleted) {
         moved(Part::Deleted, after.deleted.contains(id), true);
     }
-    for key in before.used_keys.symmetric_difference(&after.used_keys) {
-        moved(Part::Key, after.used_keys.contains(key), true);
+    let used = |s: &State| s.used_keys.keys().copied().collect::<BTreeSet<_>>();
+    for key in used(before).symmetric_difference(&used(after)) {
+        moved(Part::Key, after.used_keys.contains_key(key), true);
     }
     moved(Part::NextId, true, after.next_id > before.next_id);
     moved(Part::NextId, false, after.next_id < before.next_id);
@@ -328,7 +332,7 @@ fn order_questions() -> Vec<Question> {
 const fn after_end(came: Came) -> &'static str {
     match came {
         Came::Retry => {
-            ", sent with the key of an earlier request for it, is accepted as a retry of that request (which succeeded), not refused as not found"
+            ", sent again with the key of the same earlier request for it (which succeeded), is accepted as a retry, not refused as not found"
         }
         Came::Done => " is carried out",
         Came::NothingToDo => " is accepted with nothing to do",
@@ -340,7 +344,7 @@ const fn one_way(part: Part) -> &'static str {
     match part {
         Part::Done => "Once a todo is completed, nothing makes it open again.",
         Part::Key => {
-            "Once a requester has used a key, it stays used for good: every later request of theirs with it is a retry, however much later."
+            "Once a requester has used a key, it stays used for good: every later request of theirs with it is a retry (the same request) or refused as reused (another request), however much later."
         }
         Part::Todo => "A todo, once it exists, never disappears.",
         Part::Deleted => "A deleted ID never leaves the deleted list.",
@@ -353,6 +357,7 @@ const fn noun(command: Command) -> &'static str {
         Command::GuestLog => "guest log",
         Command::Create => "create",
         Command::Complete => "complete",
+        Command::Reopen => "reopen",
         Command::Delete => "delete",
         Command::Log => "log",
     }
@@ -365,6 +370,7 @@ const fn outcome(came: Came) -> &'static str {
         Came::Retry => "retry",
         Came::Refused(DecideError::NotFound) => "refused: not found",
         Came::Refused(DecideError::IdSpaceExhausted) => "refused: no ID left",
+        Came::Refused(DecideError::KeyReused) => "refused: key reused",
     }
 }
 
@@ -392,11 +398,11 @@ fn show(act: &Act) -> String {
     match act {
         Act::Request(env) => {
             let what = match &env.request {
-                Request::Guest(GuestCmd::Log { .. }) | Request::User(_, UserCmd::Log { .. }) => {
-                    "logs".into()
-                }
+                Request::Guest(GuestCmd::Log { message })
+                | Request::User(_, UserCmd::Log { message }) => format!("logs {message:?}"),
                 Request::User(_, UserCmd::Create { .. }) => "creates".into(),
                 Request::User(_, UserCmd::Complete { id }) => format!("completes #{}", id.get()),
+                Request::User(_, UserCmd::Reopen { id }) => format!("reopens #{}", id.get()),
                 Request::User(_, UserCmd::Delete { id }) => format!("deletes #{}", id.get()),
             };
             let key = env.key.get();
@@ -418,7 +424,7 @@ fn catalogue() -> String {
     let [main, boundary] = surveyed(&all_acts());
     let mut out = vec![
         "server-core: what each request and query can come to, with the shortest trace".into(),
-        "([kN] = idempotency key N; \"one ID left\" = the boundary world)".into(),
+        "([kN] = idempotency key N; \"boundary\" = the boundary start: one ID left, and the guests have used k1 for \"ho\")".into(),
     ];
     let mut ruled: BTreeMap<&'static str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     let mut last = String::new();
@@ -441,7 +447,7 @@ fn catalogue() -> String {
         };
         let trace = match (reached(&main), reached(&boundary)) {
             (Some(trace), _) => shown(&trace),
-            (None, Some(trace)) => format!("(one ID left) {}", shown(&trace)),
+            (None, Some(trace)) => format!("(boundary) {}", shown(&trace)),
             (None, None) => "NOT REACHED".into(),
         };
         let label = if kind == last { "" } else { kind };

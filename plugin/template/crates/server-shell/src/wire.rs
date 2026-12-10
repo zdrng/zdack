@@ -75,6 +75,7 @@ impl Reject {
 pub(crate) enum RawCmd {
     Create { title: String },
     Complete { id: u32 },
+    Reopen { id: u32 },
     Delete { id: u32 },
     Log { message: String },
 }
@@ -93,9 +94,38 @@ pub(crate) enum RawQuery {
 pub(crate) enum StoredEvent {
     Created { id: u32, owner: u32, title: String },
     Completed { id: u32, by: u32 },
+    Reopened { id: u32, by: u32 },
     Deleted { id: u32, by: u32 },
     Logged { actor: Option<u32>, message: String },
-    KeyUsed { actor: Option<u32>, key: String },
+    KeyUsed { key: String, claim: StoredClaim },
+}
+
+/// A claim as the journal and a key record write it: who asked (a guest, or the user it names)
+/// and the command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub(crate) enum StoredClaim {
+    Guest { command: RawCmd },
+    User { user: u32, command: RawCmd },
+}
+
+impl From<&Claim> for StoredClaim {
+    fn from(claim: &Claim) -> Self {
+        match claim_text(claim) {
+            (None, command) => Self::Guest { command },
+            (Some(user), command) => Self::User { user, command },
+        }
+    }
+}
+
+impl StoredClaim {
+    /// The claim read back, every value through the border's parsers.
+    pub(crate) fn parse(self) -> Result<Claim, Reject> {
+        match self {
+            Self::Guest { command } => claim(None, command),
+            Self::User { user, command } => claim(Some(user), command),
+        }
+    }
 }
 
 /// THE key parser: an `Idempotency-Key` header, a journal line and a log line all go through it.
@@ -139,6 +169,7 @@ pub(crate) fn command(raw: RawCmd) -> Result<UserCmd, Reject> {
             title: parse_title(title)?,
         },
         RawCmd::Complete { id } => UserCmd::Complete { id: todo_id(id) },
+        RawCmd::Reopen { id } => UserCmd::Reopen { id: todo_id(id) },
         RawCmd::Delete { id } => UserCmd::Delete { id: todo_id(id) },
         RawCmd::Log { message } => UserCmd::Log { message },
     })
@@ -157,9 +188,10 @@ pub(crate) fn query(raw: RawQuery) -> Query {
 pub(crate) fn guest_cmd(cmd: UserCmd) -> Result<GuestCmd, Reject> {
     match cmd {
         UserCmd::Log { message } => Ok(GuestCmd::Log { message }),
-        UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. } => {
-            Err(Reject::LoginRequired)
-        }
+        UserCmd::Create { .. }
+        | UserCmd::Complete { .. }
+        | UserCmd::Reopen { .. }
+        | UserCmd::Delete { .. } => Err(Reject::LoginRequired),
     }
 }
 
@@ -192,6 +224,7 @@ impl From<&UserCmd> for RawCmd {
                 title: title.as_str().to_owned(),
             },
             UserCmd::Complete { id } => Self::Complete { id: id.get() },
+            UserCmd::Reopen { id } => Self::Reopen { id: id.get() },
             UserCmd::Delete { id } => Self::Delete { id: id.get() },
             UserCmd::Log { message } => Self::Log {
                 message: message.clone(),
@@ -221,6 +254,10 @@ impl From<&EventKind> for StoredEvent {
                 id: id.get(),
                 by: by.get(),
             },
+            EventKind::Reopened { id, by } => Self::Reopened {
+                id: id.get(),
+                by: by.get(),
+            },
             EventKind::Deleted { id, by } => Self::Deleted {
                 id: id.get(),
                 by: by.get(),
@@ -229,9 +266,9 @@ impl From<&EventKind> for StoredEvent {
                 actor: actor.map(UserId::get),
                 message: message.clone(),
             },
-            EventKind::KeyUsed { actor, key } => Self::KeyUsed {
-                actor: actor.map(UserId::get),
+            EventKind::KeyUsed { key, claim } => Self::KeyUsed {
                 key: key_text(*key),
+                claim: claim.into(),
             },
         }
     }
@@ -250,6 +287,10 @@ impl StoredEvent {
                 id: todo_id(id),
                 by: user_id(by),
             },
+            Self::Reopened { id, by } => EventKind::Reopened {
+                id: todo_id(id),
+                by: user_id(by),
+            },
             Self::Deleted { id, by } => EventKind::Deleted {
                 id: todo_id(id),
                 by: user_id(by),
@@ -258,9 +299,9 @@ impl StoredEvent {
                 actor: actor.map(user_id),
                 message,
             },
-            Self::KeyUsed { actor, key } => EventKind::KeyUsed {
-                actor: actor.map(user_id),
+            Self::KeyUsed { key, claim } => EventKind::KeyUsed {
                 key: parse_key(key)?,
+                claim: claim.parse()?,
             },
         })
     }

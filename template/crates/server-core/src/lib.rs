@@ -39,7 +39,9 @@ mod model_check;
 mod proofs;
 
 pub use auth::{Actor, Authenticated, Sessions};
-pub use ledger::{Claim, Decision, Divergence, Entry, Ledger, Rerun, RestoreError, Tx};
-pub use logic::{DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd};
+pub use ledger::{Decision, Divergence, Entry, Ledger, Rerun, RestoreError, Tx};
+pub use logic::{
+    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd,
+};
 pub use model::State;
 pub use read::{Load, Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, needs};
