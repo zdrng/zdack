@@ -135,7 +135,7 @@ python3 tests/e2e/run.py                     # the real agent CLIs against a scr
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
-With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust, cargo-deny, cargo-mutants, Python, uv, actionlint), pinned by `flake.lock`. Kani is not included. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust, cargo-deny, cargo-mutants, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
@@ -158,7 +158,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
-- The Kani harnesses are part of the template. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They were not executed in the environment zdack was built in.
+- The Kani harnesses are part of the template: the `Cents` arithmetic in `domain` and the ID counter in `server-core`, seven harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. `app-core` has none. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach.
 
 ## Roadmap

@@ -22,6 +22,8 @@ Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's argume
 | Bridge | bindings fail to generate | make FFI types plain (`String`, ints, `Vec`, `Option`, enums) | – |
 | cargo-deny | advisory, license, wildcard version | update or replace the dependency; a scoped `ignore` only with a reason and the user's OK | blanket ignores |
 | Kani | harness fails or unwinding too small | fix the logic, or raise `#[kani::unwind]` deliberately | deleting the harness |
+| Kani | CBMC runs out of time or memory | prove a smaller value-level lemma (see `tooling.md`, "Kani in practice") | deleting the harness, claiming it as proven |
+| Kani | installed but cannot run (e.g. `gcc` missing for `goto-cc`) | fix the toolchain (`nix develop` provides it); report Kani as not run | treating it as skipped or proven |
 | Mutants | a mutant survives outside `spec.rs` | add a property (with approval) or a boundary test | excluding the file |
 
 Rules: fix causes, not symptoms. If the only fix is a spec or rule change, stop and ask the user, explaining the trade-off.

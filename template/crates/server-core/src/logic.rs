@@ -160,6 +160,17 @@ fn delete(proof: &Owns<'_>) -> Vec<Event> {
     }]
 }
 
+/// The ID the next create receives, or `None` when every ID is taken.
+/// `u32::MAX` is never issued: no counter value would be left above it (I1).
+pub(crate) fn issue_id(next_id: u32) -> Option<TodoId> {
+    (next_id != u32::MAX).then_some(TodoId::from_raw(next_id))
+}
+
+/// The counter after `id` was created: above every issued ID and never lower than before.
+pub(crate) fn advance(next_id: u32, id: TodoId) -> u32 {
+    next_id.max(id.get().saturating_add(1))
+}
+
 /// Decides which events an envelope produces. Pure and total.
 ///
 /// # Errors
@@ -187,11 +198,9 @@ fn decide_request(s: &State, request: &Request) -> Result<Vec<Event>, DecideErro
 fn decide_user(s: &State, user: UserId, cmd: &UserCmd) -> Result<Vec<Event>, DecideError> {
     match cmd {
         UserCmd::Create { title } => {
-            if s.next_id == u32::MAX {
-                return Err(DecideError::IdSpaceExhausted);
-            }
+            let id = issue_id(s.next_id).ok_or(DecideError::IdSpaceExhausted)?;
             Ok(vec![Event::Created {
-                id: TodoId::from_raw(s.next_id),
+                id,
                 owner: user,
                 title: title.clone(),
             }])
@@ -218,7 +227,7 @@ pub fn apply(mut s: State, e: &Event) -> State {
                     done: false,
                 },
             );
-            s.next_id = s.next_id.max(id.get().saturating_add(1));
+            s.next_id = advance(s.next_id, *id);
         }
         Event::Completed { id, .. } => {
             if let Some(t) = s.todos.get_mut(id) {

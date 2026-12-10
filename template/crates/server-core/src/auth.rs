@@ -18,8 +18,9 @@ impl Authenticated {
         self.user
     }
 
-    /// For proofs and tests only: "assume user X is logged in …"
-    #[cfg(any(test, kani))]
+    /// For tests only: "assume user X is logged in …"
+    /// (A Kani harness that needs it adds `kani`: `#[cfg(any(test, kani))]`.)
+    #[cfg(test)]
     pub(crate) fn assume(user: UserId) -> Self {
         Self { user }
     }

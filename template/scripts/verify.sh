@@ -68,12 +68,36 @@ need deny "cargo install --locked cargo-deny"
 cargo deny check
 
 step "Symbolic proofs (Kani)"
-if cargo kani --version >/dev/null 2>&1; then
-  for c in $CORE_CRATES; do cargo kani -p "$c"; done
-elif [[ "$MODE" == "--full" ]]; then
-  fail "Kani missing: cargo install --locked kani-verifier && cargo kani setup"
+# Three outcomes, never a silent pass: Kani missing (skipped, an error with --full),
+# Kani present but unable to run (an error), Kani ran (harness counts per crate).
+if ! cargo kani --version >/dev/null 2>&1; then
+  [[ "$MODE" == "--full" ]] && fail "Kani missing: cargo install --locked kani-verifier && cargo kani setup"
+  echo "  (skipped – Kani not installed; nothing is symbolically proven; mandatory with --full)"
 else
-  echo "  (skipped – Kani not installed; mandatory with --full)"
+  # Kani links every proof with CBMC's goto-cc, which runs `gcc` as its C preprocessor.
+  gcc -E -x c /dev/null >/dev/null 2>&1 \
+    || fail "Kani is installed but cannot run: CBMC's goto-cc preprocesses C with 'gcc', and 'gcc -E' fails here. The zdack Nix dev shell provides one; in other Nix shells on macOS Apple's /usr/bin/gcc does not work, add a gcc; without Nix install gcc or the Xcode Command Line Tools"
+  for c in $CORE_CRATES; do
+    if ! grep -rqE '^[[:space:]]*#\[kani::proof\]' "crates/$c/src"; then
+      echo "  – $c: no Kani harnesses (nothing in it is symbolically proven)"
+      continue
+    fi
+    log=$(mktemp)
+    if cargo kani -p "$c" --output-format terse >"$log" 2>&1; then status=0; else status=$?; fi
+    summary=$(grep -E '^Complete - [0-9]+ successfully verified harnesses' "$log" | tail -n 1 || true)
+    awk '/Checking harness/ { h = $NF; sub(/\.\.\.$/, "", h) }
+         /^Failed Checks:/   { print "      " $0 }
+         /^VERIFICATION:-/   { print "    " $2 " " h }' "$log"
+    if [[ $status -eq 0 && -n "$summary" ]]; then
+      echo "  ✓ $c: ${summary#Complete - }"
+    elif [[ -n "$summary" ]]; then
+      fail "$c: a Kani harness failed (${summary#Complete - }): a counterexample, an unwinding assertion or CBMC giving up (time, memory). Fix the logic, raise #[kani::unwind] deliberately, or prove a smaller value-level lemma; never delete the harness. Full log: $log"
+    else
+      tail -n 20 "$log"
+      fail "$c: Kani is installed but did not run (exit $status, no verification result): a tool problem, not a proof result. Full log: $log"
+    fi
+    rm -f "$log"
+  done
 fi
 
 if [[ "$MODE" == "--full" ]]; then

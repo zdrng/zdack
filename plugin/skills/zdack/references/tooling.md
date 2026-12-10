@@ -63,13 +63,22 @@ Everything coming from outside is translated **once**, at the boundary, into str
 
 | Tool | Approach | Maturity | When |
 |---|---|---|---|
-| **Kani** (0.68) | Bit-precise model checker (CBMC) on plain Rust; `kani::any()` = all values | Production use (AWS, Firecracker, Rust std verification). Function contracts still unstable (`-Z function-contracts`). | **Default.** Harnesses in `proofs.rs` behind `#[cfg(kani)]`. Needs its own nightly toolchain (`cargo kani setup`). |
+| **Kani** (0.68) | Bit-precise model checker (CBMC) on plain Rust; `kani::any()` = all values | Production use (AWS, Firecracker, Rust std verification). Function contracts still unstable (`-Z function-contracts`). | **Default.** Harnesses in `proofs.rs` behind `#[cfg(kani)]`, value-level (see below). Needs its own nightly toolchain (`cargo kani setup`). |
 | **Verus** | Deductive, SMT-based; specs and proofs in Rust syntax (`verus!`, `requires`/`ensures`) | Active (Microsoft Research and others), proven on systems software; a lot of research on AI-generated Verus proofs. Supports a subset of Rust. | Critical cores (money, authorization decisions) when unbounded proofs are needed. |
 | **Aeneas / hax → Lean** | Translates safe Rust into pure Lean 4; proofs in Lean | Production use in cryptography (Microsoft SymCrypt). hax 0.4 has a Lean backend via Charon/Aeneas. | When proofs should stay separate from the code (code remains plain Rust). |
 | **Creusot** | Deductive via Why3 | Active, monthly releases (0.9, Jan 2026), still experimental. | Alternative to Verus for safe Rust. |
 | **Flux** | Refinement types (`i32{v: v > 0}`) as attributes | Research stage, needs a pinned nightly. | Watch. Conceptually ideal for this approach. |
 | Rust-native contracts | `#[requires]`/`#[ensures]` in the compiler | Nightly only, experimental (tracking issue #128044). | Watch. |
 | ~~Prusti~~ | – | No longer maintained. | Do not use. |
+
+### Kani in practice
+
+- **Prove value-level lemmas, not whole steps.** A harness takes scalars or fixed-size arrays from `kani::any()` and calls one small pure function: arithmetic (`Cents`), counters (`issue_id`/`advance` in `server-core`), parsers on bounded input. It finishes in seconds. Whole steps over the state (`spec::check_step`, `decide` + `apply` on `BTreeMap`s, iterating a `Vec` of events) do not: measured with Kani 0.68, such a harness took 20 minutes or more and over 6 GB; one with two symbolic keys in one `BTreeMap` passed 15 GB within 5 minutes. Whole steps are the model checker's job.
+- **Split the work.** When a state machine depends on a value range the small world cannot reach (a counter near `u32::MAX`), extract the arithmetic into a function, prove it for every value with Kani, and let the model checker show that `decide`/`apply` use it correctly; add a boundary test that runs the whole spec at the extreme values.
+- **Teeth.** Break the function on purpose once (e.g. drop the `+ 1` in `advance`) and watch the harness fail before trusting it.
+- **A harness that cannot finish is not a proof.** Shrink it to a lemma; never delete it to get green, never claim it.
+- **`verify.sh` reports one of three outcomes:** Kani missing (skipped, nothing is symbolically proven; an error with `--full`), Kani installed but unable to run (an error: a tool problem, not a proof result), or Kani ran (verified/failed/total harnesses per core crate). A core crate without harnesses is listed as such; nothing in it may be called symbolically proven.
+- **C toolchain.** Kani links each proof with CBMC's `goto-cc`, which preprocesses C with `gcc`. On macOS `gcc` is Apple's clang shim, which does not work inside a Nix shell (`error: tool 'gcc' not found`); the zdack dev shell provides a `gcc` that is its own clang.
 
 ## F. Bridge and shells
 
@@ -94,6 +103,6 @@ Everything coming from outside is translated **once**, at the boundary, into str
 
 ```bash
 cargo install --locked cargo-deny cargo-mutants
-cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC
+cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC; not in nixpkgs
 cargo install --locked sqlx-cli --no-default-features --features postgres   # if using sqlx
 ```

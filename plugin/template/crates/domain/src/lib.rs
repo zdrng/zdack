@@ -26,5 +26,7 @@ pub use secret::Secret;
 pub use title::{Title, TitleError};
 pub use untrusted::{FromUntrusted, Untrusted};
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod props;

@@ -46,7 +46,8 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       # Normal mode: formatting, lints, core purity, tests, docs, bridge and supply chain
-      # (cargo-deny). Kani is not in the shell; verify.sh skips it outside --full.
+      # (cargo-deny). Kani is not in nixpkgs and not installed here; verify.sh reports it as
+      # skipped (it is mandatory only with --full).
       - name: Definition of Done
         working-directory: template
         run: nix develop .. -c bash scripts/verify.sh

@@ -2,79 +2,53 @@
 //! `kani::any()` stands for EVERY possible value: Kani checks all of them at once.
 //!
 //! Run:  cargo kani -p server-core
+//!
+//! Kani proves the value-level lemmas the state machine relies on for value ranges the
+//! model checker's small world cannot reach (here: every counter value). Whole steps
+//! (`spec::check_step` over the `BTreeMap` state) are the model checker's job: under Kani
+//! they are impractical (measured with Kani 0.68: 20 minutes or more and over 6 GB per
+//! harness; two symbolic keys in one `BTreeMap` passed 15 GB within 5 minutes). The model
+//! checker shows that `decide`/`apply` use these functions correctly, and its boundary
+//! tests run the whole spec at `u32::MAX - 1` and `u32::MAX`.
 
-use crate::auth::Authenticated;
-use crate::logic::{Envelope, GuestCmd, Request, UserCmd, decide};
-use crate::model::State;
-use crate::spec;
-use alloc::string::String;
-use domain::{IdempotencyKey, Title, TodoId, Untrusted, UserId};
+use crate::logic::{advance, issue_id};
+use domain::TodoId;
 
-fn any_key() -> IdempotencyKey {
-    IdempotencyKey::from_raw(kani::any())
-}
-
-fn title() -> Title {
-    Untrusted::new(String::from("x")).parse().unwrap()
-}
-
-/// For EVERY counter value, user and key: a create step satisfies the whole spec.
-/// (The model checker cannot reach counter values near `u32::MAX`.)
+/// F1 / `IdSpaceExhausted`, for EVERY counter value: a create receives exactly the counter
+/// as its ID, and is refused only when the counter is `u32::MAX`.
 #[kani::proof]
-#[kani::unwind(4)]
-fn create_is_correct_for_every_counter_value() {
-    let mut s = State::default();
-    s.next_id = kani::any();
-    let env = Envelope {
-        key: any_key(),
-        request: Request::User(
-            Authenticated::assume(UserId::from_raw(kani::any())),
-            UserCmd::Create { title: title() },
-        ),
-    };
-    assert!(spec::check_step(decide, &s, &env).is_ok());
+fn the_issued_id_is_the_counter_for_every_value() {
+    let next_id: u32 = kani::any();
+    match issue_id(next_id) {
+        Some(id) => {
+            assert!(id.get() == next_id && next_id != u32::MAX);
+        }
+        None => {
+            assert!(next_id == u32::MAX);
+        }
+    }
 }
 
-/// For EVERY owner, requester, target ID and key: complete/delete satisfy the whole spec.
+/// I1 and P4, for EVERY counter value: after a create the counter is above the new ID and
+/// not below its old value. So every existing ID stays below the counter (I1), and the next
+/// issued ID (the counter) differs from every earlier one (P4).
 #[kani::proof]
-#[kani::unwind(4)]
-fn only_the_owner_can_mutate() {
-    let owner = UserId::from_raw(kani::any());
-    let setup = Envelope {
-        key: IdempotencyKey::from_raw(0),
-        request: Request::User(
-            Authenticated::assume(owner),
-            UserCmd::Create { title: title() },
-        ),
+fn the_counter_passes_every_issued_id() {
+    let next_id: u32 = kani::any();
+    let Some(id) = issue_id(next_id) else {
+        return;
     };
-    let s = match decide(&State::default(), &setup) {
-        Ok(events) => crate::logic::apply_all(State::default(), &events),
-        Err(_) => State::default(),
-    };
-    let id = TodoId::from_raw(kani::any());
-    let cmd = if kani::any() {
-        UserCmd::Complete { id }
-    } else {
-        UserCmd::Delete { id }
-    };
-    let env = Envelope {
-        key: any_key(),
-        request: Request::User(Authenticated::assume(UserId::from_raw(kani::any())), cmd),
-    };
-    assert!(spec::check_step(decide, &s, &env).is_ok());
+    let after = advance(next_id, id);
+    assert!(after > id.get() && after >= next_id);
 }
 
-/// For EVERY counter value and key: a guest only ever logs.
+/// `apply` replays stored events too, whose IDs need not equal the counter: for EVERY
+/// counter value and EVERY created ID below `u32::MAX`, the counter never moves backwards
+/// and ends up above that ID.
 #[kani::proof]
-#[kani::unwind(4)]
-fn guests_can_only_log() {
-    let mut s = State::default();
-    s.next_id = kani::any();
-    let env = Envelope {
-        key: any_key(),
-        request: Request::Guest(GuestCmd::Log {
-            message: String::new(),
-        }),
-    };
-    assert!(spec::check_step(decide, &s, &env).is_ok());
+fn the_counter_passes_every_replayed_id() {
+    let (next_id, raw): (u32, u32) = (kani::any(), kani::any());
+    kani::assume(raw != u32::MAX);
+    let after = advance(next_id, TodoId::from_raw(raw));
+    assert!(after > raw && after >= next_id);
 }

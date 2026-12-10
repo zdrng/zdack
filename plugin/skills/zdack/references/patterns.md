@@ -266,7 +266,7 @@ fn spec_has_teeth() {
 }
 ```
 
-Add explicit boundary tests for values the small world never reaches (`u32::MAX`, maximum lengths) and Kani harnesses for whole value ranges.
+Add explicit boundary tests for values the small world never reaches (`u32::MAX`, maximum lengths) and Kani harnesses for whole value ranges. Kani proves value-level lemmas (the counter arithmetic, extracted into its own function), not whole steps over the state: see "Kani in practice" in `tooling.md`.
 
 ## 16. App core: `update`/`view`, effects as data
 
