@@ -11,8 +11,14 @@
 //! checker shows that `decide`/`apply` use these functions correctly, and its boundary
 //! tests run the whole spec at `u32::MAX - 1` and `u32::MAX`.
 
-use crate::logic::{advance, issue_id};
-use domain::TodoId;
+use crate::auth::Authenticated;
+use crate::logic::{
+    DecideError, Event, GuestCmd, advance, complete, decide_guest, delete, issue_id, owns,
+};
+use crate::model::Todo;
+use crate::read::{Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, visible};
+use alloc::string::String;
+use domain::{Title, TitleError, TodoId, Untrusted, UserId};
 
 /// F1 / `IdSpaceExhausted`, for EVERY counter value: a create receives exactly the counter
 /// as its ID, and is refused only when the counter is `u32::MAX`.
@@ -51,4 +57,121 @@ fn the_counter_passes_every_replayed_id() {
     kani::assume(raw != u32::MAX);
     let after = advance(next_id, TodoId::from_raw(raw));
     assert!(after > raw && after >= next_id);
+}
+
+// ───────────── Authority: lemmas over one todo, one row, one guest command ─────────────
+// The model checker covers how `decide` and `query` look rows up in the `BTreeMap` state;
+// these lemmas cover the rules themselves for EVERY user ID, todo ID and flag.
+
+/// One valid title. Its content is irrelevant to these rules.
+fn title() -> Title {
+    let parsed: Result<Title, TitleError> = Untrusted::new(String::from("t")).parse();
+    assert!(parsed.is_ok());
+    match parsed {
+        Ok(title) => title,
+        Err(_) => kani::panic("unreachable: \"t\" is a valid title"),
+    }
+}
+
+/// P2 and P3 at the value level, for EVERY actor, owner, todo ID and done flag: only the
+/// owner of a todo gets the ownership proof, so only they can complete or delete it, and the
+/// events made from the proof name exactly that todo and that owner. A missing todo and a
+/// foreign one are refused alike.
+#[kani::proof]
+#[kani::unwind(3)]
+fn only_the_owner_can_mutate_a_todo() {
+    let actor = UserId::from_raw(kani::any());
+    let id = TodoId::from_raw(kani::any());
+    let todo = Todo {
+        owner: UserId::from_raw(kani::any()),
+        title: title(),
+        done: kani::any(),
+    };
+    let found = if kani::any() { Some(&todo) } else { None };
+    match owns(actor, id, found) {
+        Ok(proof) => {
+            assert!(found.is_some() && todo.owner == actor);
+            let events = if kani::any() {
+                complete(&proof)
+            } else {
+                delete(&proof)
+            };
+            for e in &events {
+                match e {
+                    Event::Completed { id: target, by } | Event::Deleted { id: target, by } => {
+                        assert!(*target == id && *by == todo.owner);
+                    }
+                    Event::Created { .. } | Event::Logged { .. } | Event::KeyUsed { .. } => {
+                        kani::panic("complete/delete make only Completed/Deleted events");
+                    }
+                }
+            }
+        }
+        Err(DecideError::NotFound) => {
+            assert!(found.is_none() || todo.owner != actor);
+        }
+        Err(DecideError::IdSpaceExhausted) => kani::panic("ownership never exhausts IDs"),
+    }
+}
+
+/// P1 at the value level: a guest can only log. `decide_guest` takes no state, so this holds
+/// in every state; `decide` adds only the `KeyUsed` of the envelope. (The message is copied,
+/// never inspected, so its content does not matter.)
+#[kani::proof]
+fn a_guest_can_only_log() {
+    let events = decide_guest(&GuestCmd::Log {
+        message: String::new(),
+    });
+    assert!(events.len() == 1);
+    for e in &events {
+        match e {
+            Event::Logged { actor, .. } => assert!(actor.is_none()),
+            Event::Created { .. }
+            | Event::Completed { .. }
+            | Event::Deleted { .. }
+            | Event::KeyUsed { .. } => kani::panic("a guest triggered something other than a log"),
+        }
+    }
+}
+
+/// P7 at the value level, for EVERY reader and two rows with EVERY ID, owner and done flag,
+/// possibly duplicated: whatever the shell loaded, the visibility filter every read goes
+/// through keeps only rows the reader owns, unchanged, and asking for one todo returns it only
+/// if the reader owns it. Over-fetching cannot leak. (The list's sorting and deduplication
+/// only reorder and drop items; the model checker covers `answer` and `query` as a whole.)
+#[kani::proof]
+#[kani::unwind(3)]
+fn a_view_never_contains_a_foreign_todo() {
+    let shared = title();
+    let row = || Row {
+        id: TodoId::from_raw(kani::any()),
+        owner: UserId::from_raw(kani::any()),
+        title: shared.clone(),
+        done: kani::any(),
+    };
+    let rows = [row(), row()];
+    let reader = UserId::from_raw(kani::any());
+    let is_visible = |v: &TodoView| {
+        rows.iter()
+            .any(|r| r.id == v.id && r.owner == reader && r.done == v.done)
+    };
+
+    let listed = visible(reader, &rows);
+    assert!(listed.len() <= rows.len());
+    for v in &listed {
+        assert!(is_visible(v));
+    }
+
+    let id = TodoId::from_raw(kani::any());
+    let q = QueryEnvelope {
+        reader: Authenticated::assume(reader),
+        query: Query::Todo { id },
+    };
+    match answer(&q, &rows) {
+        Ok(View::Todo(v)) => assert!(v.id == id && is_visible(&v)),
+        Ok(View::Todos(_)) => kani::panic("one todo was asked for"),
+        Err(QueryError::NotFound) => {
+            assert!(!rows.iter().any(|r| r.id == id && r.owner == reader));
+        }
+    }
 }

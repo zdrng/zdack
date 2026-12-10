@@ -18,9 +18,8 @@ impl Authenticated {
         self.user
     }
 
-    /// For tests only: "assume user X is logged in …"
-    /// (A Kani harness that needs it adds `kani`: `#[cfg(any(test, kani))]`.)
-    #[cfg(test)]
+    /// For tests and proofs only: "assume user X is logged in …"
+    #[cfg(any(test, kani))]
     pub(crate) fn assume(user: UserId) -> Self {
         Self { user }
     }
@@ -36,7 +35,9 @@ pub enum Actor {
 }
 
 /// Session token → user. Tokens are `Secret`s: they never show up in logs.
-/// (Login itself, password hashing and constant-time comparison belong in the shell.)
+/// (Login itself, password hashing and constant-time comparison belong in the shell. The
+/// shell turns a credential on the wire into an [`Actor`] in exactly one function, its
+/// authentication point, which is unproven and tested.)
 #[derive(Debug, Default)]
 pub struct Sessions {
     tokens: BTreeMap<Secret<String>, UserId>,

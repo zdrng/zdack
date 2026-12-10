@@ -73,12 +73,19 @@ fn load_list(m: &mut Model) -> Vec<Effect> {
     effects
 }
 
+/// The ID the next request receives and the counter after it, or `None` when every ID is
+/// taken. `u64::MAX` is never issued: no counter value would be left above it (I1).
+pub(crate) fn issue_request(next_request: u64) -> Option<(RequestId, u64)> {
+    next_request
+        .checked_add(1)
+        .map(|after| (RequestId::from_raw(next_request), after))
+}
+
 /// Registers a pending request and returns its effect. No effect if IDs are exhausted.
 fn start(m: &mut Model, kind: Pending, call: ApiCall) -> Vec<Effect> {
-    let Some(next) = m.next_request.checked_add(1) else {
+    let Some((id, next)) = issue_request(m.next_request) else {
         return vec![];
     };
-    let id = RequestId::from_raw(m.next_request);
     m.next_request = next;
     m.pending.insert(id, kind);
     vec![Effect::Http { id, call }]

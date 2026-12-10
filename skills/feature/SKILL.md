@@ -19,13 +19,13 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 
 ## 1. Core
 
-- Implement the new arms in `decide`/`apply` (server) or `update`/`view` (app). Pure, total, panic-free; `checked_*` arithmetic; exhaustive `match`.
+- Implement the new arms in `decide`/`apply` or `query` (server) or `update`/`view` (app). Pure, total, panic-free; `checked_*` arithmetic; exhaustive `match`.
 - Use the existing patterns: witnesses for data-dependent permissions, `Untrusted` → parse, idempotency for mutations.
 - Loop: `cargo test --release -p <core>` until green. Read the counterexample: `testkit` prints the **shortest** input sequence and the violated property.
 
 ## 2. Shell
 
-- **Server:** add the route/handler in `server-shell`: wrap input in `Untrusted`, parse, build the `Envelope` (idempotency key from the header), call `decide`/`apply`, map errors to status codes. No `if` about business rules.
+- **Server:** add the route/handler in `server-shell`: wrap input in `Untrusted`, parse, get the actor from the shell's single authentication function, build the `Envelope` (idempotency key from the header), call `decide`/`apply`, map errors to status codes. Reads build a `QueryEnvelope` and call `query` (with a database: run what `needs` asks for, pass the rows to `answer`); a handler never reads state or storage itself. No `if` about business rules.
 - **Bridge:** mirror new events/effects/screen fields in `bindings` (the exhaustive matches show where), then regenerate Kotlin (see `references/bridge.md`).
 - **Kotlin:** handle new sealed-class cases in `when` without `else`; render new `Screen` fields; execute new effects in `EffectRunner`. See `references/shell-kotlin.md`.
 

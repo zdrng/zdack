@@ -1,6 +1,7 @@
 //! `view(&Model) -> ViewModel`: everything a shell needs to draw, nothing it could misuse.
 
 use crate::model::{ApiFailure, Model, Pending, Remote};
+use crate::update::issue_request;
 use alloc::string::String;
 use alloc::vec::Vec;
 use domain::{Title, TitleError, TodoId, Untrusted};
@@ -60,7 +61,9 @@ pub fn view(m: &Model) -> ViewModel {
         } else {
             None
         },
-        can_submit: parsed.is_ok() && !m.is_pending(Pending::Create) && m.next_request < u64::MAX,
+        can_submit: parsed.is_ok()
+            && !m.is_pending(Pending::Create)
+            && issue_request(m.next_request).is_some(),
         banner: m.banner,
     }
 }

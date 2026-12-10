@@ -1,0 +1,29 @@
+error[E0639]: cannot create non-exhaustive variant using struct expression
+ --> tests/ui/forge_event.rs:9:13
+  |
+9 |     let _ = Event::Created { id: TodoId::from_raw(0), owner: UserId::from_raw(1), title };
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> tests/ui/forge_event.rs:10:13
+   |
+10 |     let _ = Event::Completed { id: TodoId::from_raw(0), by: UserId::from_raw(1) };
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> tests/ui/forge_event.rs:11:13
+   |
+11 |     let _ = Event::Deleted { id: TodoId::from_raw(0), by: UserId::from_raw(1) };
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> tests/ui/forge_event.rs:12:13
+   |
+12 |     let _ = Event::Logged { actor: None, message: String::new() };
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0639]: cannot create non-exhaustive variant using struct expression
+  --> tests/ui/forge_event.rs:13:13
+   |
+13 |     let _ = Event::KeyUsed { key: IdempotencyKey::from_raw(1) };
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,13 +1,14 @@
 //! Exhaustive, bounded model checking of the specification.
 //!
 //! The world: 2 users + a guest, 3 todo IDs, 6 idempotency keys, up to 6 steps deep.
-//! Every reachable state is visited and every possible request is checked in it.
-//! Within these bounds this is exhaustive, not random.
+//! Every reachable state is visited and every possible request and every possible query is
+//! checked in it. Within these bounds this is exhaustive, not random.
 
 use crate::auth::{Actor, Authenticated, Sessions};
 use crate::logic::{DecideError, Envelope, Event, GuestCmd, Request, UserCmd, apply_all, decide};
 use crate::model::State;
-use crate::spec::{self, Decide, Outcome};
+use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
+use crate::spec::{self, Answer, Ask, Decide, Outcome};
 use alloc::vec;
 use alloc::vec::Vec;
 use domain::{IdempotencyKey, Secret, Title, TodoId, Untrusted, UserId};
@@ -69,7 +70,26 @@ fn all_envelopes() -> Vec<Envelope> {
         .collect()
 }
 
-fn check_with(decide: Decide) -> Result<Stats, Failure<State, Envelope>> {
+fn all_queries() -> Vec<QueryEnvelope> {
+    let mut queries = Vec::new();
+    for u in USERS {
+        let reader = || Authenticated::assume(u);
+        queries.push(QueryEnvelope {
+            reader: reader(),
+            query: Query::MyTodos,
+        });
+        for id in IDS {
+            queries.push(QueryEnvelope {
+                reader: reader(),
+                query: Query::Todo { id },
+            });
+        }
+    }
+    queries
+}
+
+fn check_with(decide: Decide, ask: Ask) -> Result<Stats, Failure<State, Envelope>> {
+    let queries = all_queries();
     explore(
         State::default(),
         &all_envelopes(),
@@ -79,10 +99,8 @@ fn check_with(decide: Decide) -> Result<Stats, Failure<State, Envelope>> {
             Err(_) => s.clone(),
         },
         |s, env| {
-            for u in USERS {
-                if !spec::list_is_exactly_own(s, &Authenticated::assume(u)) {
-                    return Err("P7 list_is_exactly_own".into());
-                }
+            for q in &queries {
+                spec::check_query(ask, s, q)?;
             }
             spec::check_step(decide, s, env).map_err(Into::into)
         },
@@ -91,7 +109,7 @@ fn check_with(decide: Decide) -> Result<Stats, Failure<State, Envelope>> {
 
 #[test]
 fn every_reachable_state_satisfies_the_spec() {
-    let stats = assert_holds(check_with(decide));
+    let stats = assert_holds(check_with(decide, query));
     #[expect(
         clippy::print_stdout,
         reason = "shows the size of the explored state space"
@@ -159,12 +177,77 @@ fn broken_rejects_all(_: &State, _: &Envelope) -> Outcome {
     Err(DecideError::NotFound)
 }
 
+/// Every row of the state, as a sloppy shell would load them: no `WHERE` clause, no
+/// `ORDER BY`, and a join that repeats each row (reverse ID order, twice).
+fn every_row(s: &State) -> Vec<Row> {
+    let once = s.todos.iter().rev().map(|(id, t)| Row {
+        id: *id,
+        owner: t.owner,
+        title: t.title.clone(),
+        done: t.done,
+    });
+    once.clone().chain(once).collect()
+}
+
+/// Leaks: shows every todo to everyone, skipping the visibility rule.
+fn broken_query_leaks(s: &State, q: &QueryEnvelope) -> Answer {
+    let views = every_row(s).into_iter().map(|r| crate::read::TodoView {
+        id: r.id,
+        title: r.title,
+        done: r.done,
+    });
+    match q.query {
+        Query::MyTodos => Ok(View::Todos(views.collect())),
+        Query::Todo { id } => views
+            .into_iter()
+            .find(|v| v.id == id)
+            .map(View::Todo)
+            .ok_or(QueryError::NotFound),
+    }
+}
+
+/// Shows nothing. Never leaks, never useful.
+fn broken_query_empty(_: &State, q: &QueryEnvelope) -> Answer {
+    match q.query {
+        Query::MyTodos => Ok(View::Todos(vec![])),
+        Query::Todo { .. } => Err(QueryError::NotFound),
+    }
+}
+
+/// Tells foreign todos apart from missing ones: an empty list instead of `NotFound`.
+fn broken_query_tells_foreign_apart(s: &State, q: &QueryEnvelope) -> Answer {
+    match (q.query, query(s, q)) {
+        (Query::Todo { id }, Err(QueryError::NotFound)) if s.todo(id).is_some() => {
+            Ok(View::Todos(vec![]))
+        }
+        (_, ans) => ans,
+    }
+}
+
 #[test]
 fn spec_has_teeth() {
-    assert_caught("noop", check_with(broken_noop));
-    assert_caught("permissive", check_with(broken_permissive));
-    assert_caught("no_idempotency", check_with(broken_no_idempotency));
-    assert_caught("rejects_all", check_with(broken_rejects_all));
+    assert_caught("noop", check_with(broken_noop, query));
+    assert_caught("permissive", check_with(broken_permissive, query));
+    assert_caught("no_idempotency", check_with(broken_no_idempotency, query));
+    assert_caught("rejects_all", check_with(broken_rejects_all, query));
+    assert_caught("query_leaks", check_with(decide, broken_query_leaks));
+    assert_caught("query_empty", check_with(decide, broken_query_empty));
+    assert_caught(
+        "query_tells_foreign_apart",
+        check_with(decide, broken_query_tells_foreign_apart),
+    );
+}
+
+/// A shell that over-fetches (loads every row, not what `needs` asked for, in the wrong order
+/// and repeated) cannot leak or confuse the view: `answer` checks each row again and orders
+/// the list itself. Every reachable state, every query, still satisfies the spec.
+fn overfetching_shell(s: &State, q: &QueryEnvelope) -> Answer {
+    answer(q, &every_row(s))
+}
+
+#[test]
+fn over_fetching_is_caught_by_the_core() {
+    let _stats = assert_holds(check_with(decide, overfetching_shell));
 }
 
 // ───────────── Boundaries the small world never reaches ─────────────

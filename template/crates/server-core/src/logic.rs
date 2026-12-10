@@ -5,6 +5,11 @@
 //!
 //! Both are pure and total, so properties are proven by induction:
 //! holds initially + preserved by every step ⇒ always holds.
+//!
+//! Complete mediation for writes: an [`Event`] can only be made here, from a capability
+//! (`Authenticated`) or a witness (`Owns`). Every variant is `#[non_exhaustive]`, so outside
+//! this crate an event can be inspected but not constructed, and `State` changes only by
+//! applying events `decide` returned.
 
 use crate::auth::Authenticated;
 use crate::model::{State, Todo};
@@ -69,9 +74,13 @@ pub struct Envelope {
 }
 
 /// What happened. The single source of truth.
+///
+/// Every variant is `#[non_exhaustive]`: shells match on events (with `..`) but cannot build
+/// one. A new variant gets the attribute too, or a shell could forge it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A todo was created.
+    #[non_exhaustive]
     Created {
         /// New ID.
         id: TodoId,
@@ -81,6 +90,7 @@ pub enum Event {
         title: Title,
     },
     /// A todo was completed.
+    #[non_exhaustive]
     Completed {
         /// Target.
         id: TodoId,
@@ -88,6 +98,7 @@ pub enum Event {
         by: UserId,
     },
     /// A todo was deleted.
+    #[non_exhaustive]
     Deleted {
         /// Target.
         id: TodoId,
@@ -95,6 +106,7 @@ pub enum Event {
         by: UserId,
     },
     /// Log entry.
+    #[non_exhaustive]
     Logged {
         /// Who (`None` = guest).
         actor: Option<UserId>,
@@ -102,6 +114,7 @@ pub enum Event {
         message: String,
     },
     /// An accepted request's key. Later requests with this key are no-ops.
+    #[non_exhaustive]
     KeyUsed {
         /// The key.
         key: IdempotencyKey,
@@ -120,16 +133,21 @@ pub enum DecideError {
 /// Witness: "`by` owns `id`", bound to exactly this state snapshot.
 /// While it is alive the state is borrowed and cannot change.
 #[derive(Debug)]
-struct Owns<'s> {
+pub(crate) struct Owns<'s> {
     id: TodoId,
     by: UserId,
     todo: &'s Todo,
     _snapshot: PhantomData<&'s State>,
 }
 
-/// The only way to obtain an [`Owns`].
-fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideError> {
-    match s.todos.get(&id) {
+/// THE ownership rule, the only way to obtain an [`Owns`]: `found` is what the state holds
+/// under `id`, and only its owner gets a proof. Missing and foreign look the same.
+pub(crate) fn owns(
+    user: UserId,
+    id: TodoId,
+    found: Option<&Todo>,
+) -> Result<Owns<'_>, DecideError> {
+    match found {
         Some(todo) if todo.owner == user => Ok(Owns {
             id,
             by: user,
@@ -140,8 +158,13 @@ fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideEr
     }
 }
 
+/// Looks `id` up in this snapshot and applies the ownership rule.
+fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideError> {
+    owns(user, id, s.todos.get(&id))
+}
+
 /// Completing requires a proof of ownership.
-fn complete(proof: &Owns<'_>) -> Vec<Event> {
+pub(crate) fn complete(proof: &Owns<'_>) -> Vec<Event> {
     if proof.todo.done {
         vec![] // already done: accepted, nothing changes
     } else {
@@ -153,7 +176,7 @@ fn complete(proof: &Owns<'_>) -> Vec<Event> {
 }
 
 /// Deleting requires a proof of ownership.
-fn delete(proof: &Owns<'_>) -> Vec<Event> {
+pub(crate) fn delete(proof: &Owns<'_>) -> Vec<Event> {
     vec![Event::Deleted {
         id: proof.id,
         by: proof.by,
@@ -187,11 +210,18 @@ pub fn decide(s: &State, envelope: &Envelope) -> Result<Vec<Event>, DecideError>
 
 fn decide_request(s: &State, request: &Request) -> Result<Vec<Event>, DecideError> {
     match request {
-        Request::Guest(GuestCmd::Log { message }) => Ok(vec![Event::Logged {
+        Request::Guest(cmd) => Ok(decide_guest(cmd)),
+        Request::User(auth, cmd) => decide_user(s, auth.user(), cmd),
+    }
+}
+
+/// What a guest's command produces. It needs no state: a guest can only log (P1).
+pub(crate) fn decide_guest(cmd: &GuestCmd) -> Vec<Event> {
+    match cmd {
+        GuestCmd::Log { message } => vec![Event::Logged {
             actor: None,
             message: message.clone(),
-        }]),
-        Request::User(auth, cmd) => decide_user(s, auth.user(), cmd),
+        }],
     }
 }
 
@@ -250,14 +280,4 @@ pub fn apply(mut s: State, e: &Event) -> State {
 #[must_use]
 pub fn apply_all(s: State, events: &[Event]) -> State {
     events.iter().fold(s, apply)
-}
-
-/// Read access: only the caller's own todos.
-#[must_use]
-pub fn list_for<'a>(s: &'a State, who: &Authenticated) -> Vec<(TodoId, &'a Todo)> {
-    s.todos
-        .iter()
-        .filter(|(_, t)| t.owner == who.user())
-        .map(|(id, t)| (*id, t))
-        .collect()
 }

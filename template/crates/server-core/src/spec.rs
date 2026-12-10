@@ -11,10 +11,13 @@
 //! Safety alone is not enough: a server that ignores every request satisfies all `P…`.
 //! The "spec has teeth" test in `model_check.rs` proves that the `F…` properties rule
 //! such implementations out.
+//!
+//! Writes are judged by `check_step`, reads by `check_query`. That a read changes nothing is
+//! guaranteed by types: `query` takes `&State` and returns a view, no events.
 
-use crate::auth::Authenticated;
 use crate::logic::{DecideError, Envelope, Event, GuestCmd, Request, UserCmd, apply_all};
-use crate::model::{State, Todo};
+use crate::model::State;
+use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
 use alloc::vec::Vec;
 use domain::TodoId;
 
@@ -24,6 +27,20 @@ pub type Outcome = Result<Vec<Event>, DecideError>;
 /// The shape of a `decide` function. The spec can judge any implementation,
 /// including deliberately broken ones (see the teeth test).
 pub type Decide = fn(&State, &Envelope) -> Outcome;
+
+/// The result of `query`.
+pub type Answer = Result<View, QueryError>;
+
+/// The shape of a `query` function, so the spec can judge broken ones too.
+pub type Ask = fn(&State, &QueryEnvelope) -> Answer;
+
+fn items(ans: &Answer) -> &[TodoView] {
+    match ans {
+        Ok(View::Todos(items)) => items,
+        Ok(View::Todo(item)) => core::slice::from_ref(item),
+        Err(QueryError::NotFound) => &[],
+    }
+}
 
 fn domain_events(out: &Outcome) -> impl Iterator<Item = &Event> {
     out.iter()
@@ -112,12 +129,27 @@ pub fn rejected_changes_nothing(before: &State, out: &Outcome, after: &State) ->
     out.is_ok() || before == after
 }
 
-/// P7 – A user's list contains exactly their own todos.
+/// P7 – A view contains only todos the reader owns, exactly as they are stored.
 #[must_use]
-pub fn list_is_exactly_own(s: &State, who: &Authenticated) -> bool {
-    let listed: Vec<(TodoId, &Todo)> = crate::logic::list_for(s, who);
-    let own = s.todos.values().filter(|t| t.owner == who.user()).count();
-    listed.len() == own && listed.iter().all(|(_, t)| t.owner == who.user())
+pub fn view_only_visible(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool {
+    items(ans).iter().all(|v| {
+        s.todo(v.id)
+            .is_some_and(|t| t.owner == q.reader.user() && t.title == v.title && t.done == v.done)
+    })
+}
+
+/// P10 – A view answers the question asked: a list for the list; for one todo, that todo or
+/// `NotFound`. With P7, a foreign todo and a missing one get the same answer.
+#[must_use]
+pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> bool {
+    match (q.query, ans) {
+        (Query::MyTodos, Ok(View::Todos(_))) | (Query::Todo { .. }, Err(QueryError::NotFound)) => {
+            true
+        }
+        (Query::Todo { id }, Ok(View::Todo(v))) => v.id == id,
+        (Query::MyTodos, Ok(View::Todo(_)) | Err(QueryError::NotFound))
+        | (Query::Todo { .. }, Ok(View::Todos(_))) => false,
+    }
 }
 
 /// P8 – Idempotency: repeating an accepted request (same key) changes nothing.
@@ -205,7 +237,47 @@ pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> boo
     logged.as_slice() == [&expected]
 }
 
+/// F5 – The owner sees their own todos: the list holds each of them once, in ID order, and
+/// asking for one of them by ID finds it.
+#[must_use]
+pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool {
+    let me = q.reader.user();
+    match q.query {
+        Query::MyTodos => {
+            let own: Vec<TodoId> = s
+                .todos
+                .iter()
+                .filter(|(_, t)| t.owner == me)
+                .map(|(id, _)| *id)
+                .collect();
+            let listed: Vec<TodoId> = items(ans).iter().map(|v| v.id).collect();
+            listed == own
+        }
+        Query::Todo { id } => match s.todo(id) {
+            Some(t) if t.owner == me => items(ans).iter().any(|v| v.id == id),
+            Some(_) | None => true,
+        },
+    }
+}
+
 // ───────────── Everything together ─────────────
+
+/// Judges one read of an implementation. `Err` names the first violated property.
+///
+/// # Errors
+/// The identifier and name of the violated property.
+pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'static str> {
+    let ans = ask(s, q);
+    let checks: [(bool, &'static str); 3] = [
+        (view_only_visible(s, q, &ans), "P7 view_only_visible"),
+        (view_answers_query(q, &ans), "P10 view_answers_query"),
+        (owner_sees_own(s, q, &ans), "F5 owner_sees_own"),
+    ];
+    match checks.iter().find(|(ok, _)| !ok) {
+        Some((_, name)) => Err(name),
+        None => Ok(()),
+    }
+}
 
 /// Judges one step of an implementation. `Err` names the first violated property.
 ///

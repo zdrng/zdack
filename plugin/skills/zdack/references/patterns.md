@@ -22,6 +22,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 16. App core: `update`/`view`, effects as data
 17. Negative proofs with `trybuild`
 18. Finding spec gaps with mutation testing
+19. Complete mediation – every read and write goes through the core
 
 ---
 
@@ -155,11 +156,16 @@ pub enum Request {
 ```rust
 struct Owns<'s> { id: TodoId, by: UserId, todo: &'s Todo, _snapshot: PhantomData<&'s State> }
 
-fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideError> {
-    match s.todos.get(&id) {
+/// THE ownership rule: `found` is what the state holds under `id`.
+fn owns(user: UserId, id: TodoId, found: Option<&Todo>) -> Result<Owns<'_>, DecideError> {
+    match found {
         Some(todo) if todo.owner == user => Ok(Owns { id, by: user, todo, _snapshot: PhantomData }),
         Some(_) | None => Err(DecideError::NotFound),
     }
+}
+
+fn check_owner(s: &State, user: UserId, id: TodoId) -> Result<Owns<'_>, DecideError> {
+    owns(user, id, s.todos.get(&id))
 }
 
 fn delete(proof: &Owns<'_>) -> Vec<Event> { vec![Event::Deleted { id: proof.id, by: proof.by }] }
@@ -167,7 +173,7 @@ fn delete(proof: &Owns<'_>) -> Vec<Event> { vec![Event::Deleted { id: proof.id, 
 
 Check → modify state → use the old proof is a borrow error (`E0502`). Time-of-check/time-of-use bugs cannot be written.
 
-**Rule:** Events are created from proofs, never from raw IDs.
+**Rule:** Events are created from proofs, never from raw IDs. Keep the rule itself (`owns`) apart from the lookup (`check_owner`): the rule takes one todo and is small enough for a Kani lemma over every user and todo ID (`only_the_owner_can_mutate_a_todo` in the template); the lookup in the `BTreeMap` is the model checker's. Reads use the same pattern with a `Sees` witness (pattern 19).
 
 ## 9. Typestate
 
@@ -248,21 +254,26 @@ pub struct Config { pub host: String, pub port: u16, #[builder(default = 5_000)]
 ```rust
 pub fn decide(s: &State, env: &Envelope) -> Result<Vec<Event>, DecideError>;   // pure, total
 pub fn apply(s: State, e: &Event) -> State;                                    // pure, total
+pub fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError>;         // pure, total, reads
 
 pub type Decide = fn(&State, &Envelope) -> Outcome;
 pub fn check_step(decide: Decide, before: &State, env: &Envelope) -> Result<(), &'static str>;
+pub type Ask = fn(&State, &QueryEnvelope) -> Answer;
+pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'static str>;
 ```
 
-`model_check.rs` explores every reachable state of a small world (users × IDs × keys × depth) with `testkit::explore` and runs `check_step` on every transition. `spec_has_teeth` runs the same exploration on broken implementations and asserts that each is caught:
+`model_check.rs` explores every reachable state of a small world (users × IDs × keys × depth) with `testkit::explore`, runs `check_step` on every transition and `check_query` on every query in every state. `spec_has_teeth` runs the same exploration on broken implementations and asserts that each is caught:
 
 ```rust
 fn broken_noop(_: &State, _: &Envelope) -> Outcome { Ok(vec![]) }
 #[test]
 fn spec_has_teeth() {
-    assert_caught("noop", check_with(broken_noop));
-    assert_caught("permissive", check_with(broken_permissive));
-    assert_caught("no_idempotency", check_with(broken_no_idempotency));
-    assert_caught("rejects_all", check_with(broken_rejects_all));
+    assert_caught("noop", check_with(broken_noop, query));
+    assert_caught("permissive", check_with(broken_permissive, query));
+    assert_caught("no_idempotency", check_with(broken_no_idempotency, query));
+    assert_caught("rejects_all", check_with(broken_rejects_all, query));
+    assert_caught("query_leaks", check_with(decide, broken_query_leaks));
+    assert_caught("query_empty", check_with(decide, broken_query_empty));
 }
 ```
 
@@ -300,8 +311,105 @@ fn illegal_code_does_not_compile() { trybuild::TestCases::new().compile_fail("te
 
 `TRYBUILD=overwrite cargo test --test compile_fail` writes the `.stderr` snapshots; review and commit them.
 
+Complete mediation has its own cases (pattern 19): `forge_event` (every `Event` variant), `forge_state` (mutate), `read_state` (fields and getters), `forge_view`.
+
 **Rule:** `trybuild`, not ```` ```compile_fail ```` doctests: doctests accept any error (codes are not checked on stable).
 
 ## 18. Finding spec gaps with mutation testing
 
 `cargo mutants --package <core>` changes the code (e.g. `==` → `!=`, deletes `!`, returns defaults) and reruns the tests. A surviving mutant outside `spec.rs` means the spec or the tests cannot tell the difference: add a property or a boundary test. In the template this found 12 gaps in the app core (completion progress, spinner behaviour, data loss on failed refresh) before they were closed.
+
+## 19. Complete mediation – every read and write goes through the core
+
+**When:** Always. Every access to every object is checked for authority, every time, and there is no path around the check (Saltzer and Schroeder, 1975). In zdack the check lives in the core, because only the core is proven. That includes reads: a list endpoint that runs `SELECT … WHERE owner = $1` in the handler has its permission check in unproven code.
+
+**Writes: no bypass.** The shell holds a `State` but cannot touch it, and cannot make an event:
+
+```rust
+pub struct State {                                  // no pub field, no pub getter
+    pub(crate) todos: BTreeMap<TodoId, Todo>,
+    // …
+}
+#[cfg(not(test))]
+impl core::fmt::Debug for State {                   // a debug string is a read path too
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("State").finish_non_exhaustive()
+    }
+}
+
+pub enum Event {
+    #[non_exhaustive]                               // shells match with `..`, never construct
+    Deleted { id: TodoId, by: UserId },
+    // … every variant, including new ones
+}
+```
+
+`#[non_exhaustive]` goes on each **variant**, not on the enum: on the enum it would force a `_` arm in every shell `match`, which the lints forbid. The only events that exist are the ones `decide` made from a capability or a witness, and `State` changes only by applying them.
+
+**Reads: a pure query path, separate from `decide`.** Same capability, its own witness, no events:
+
+```rust
+pub enum Query { MyTodos, Todo { id: TodoId } }
+pub struct QueryEnvelope { pub reader: Authenticated, pub query: Query }   // guests read nothing
+pub enum QueryError { NotFound }                    // foreign and missing look the same
+
+pub enum Load { TodosOwnedBy(UserId), Todo(TodoId) }           // what to fetch, as data
+pub struct Row { pub id: TodoId, pub owner: UserId, pub title: Title, pub done: bool }
+
+#[non_exhaustive]                                   // only the core builds a view
+pub struct TodoView { pub id: TodoId, pub title: Title, pub done: bool }
+
+struct Sees<'r> { row: &'r Row }                    // witness: "the reader may see this row"
+
+/// THE visibility rule, the only way to a `Sees`, and so to a `TodoView`.
+fn sees(reader: UserId, row: &Row) -> Option<Sees<'_>> {
+    (row.owner == reader).then_some(Sees { row })
+}
+
+pub fn needs(q: &QueryEnvelope) -> Load;                                   // what to load
+pub fn answer(q: &QueryEnvelope, rows: &[Row]) -> Result<View, QueryError>; // checks every row
+pub fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError> {    // in memory
+    answer(q, &load(s, needs(q)))
+}
+```
+
+`query` takes `&State` and returns no events, so "a read changes nothing" is guaranteed by types. Every read path, in memory or from a database, ends in `answer`, and every row in `answer` passes `sees`: a loader that fetches too much cannot leak.
+
+**Spec.** Every query gets a visibility P and an F property, judged by `check_query` in every reachable state:
+
+```rust
+/// P7 – A view contains only todos the reader owns, exactly as they are stored.
+pub fn view_only_visible(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool;
+/// P10 – A view answers the question asked: a list for the list; for one todo, that todo or
+/// `NotFound`. With P7, a foreign todo and a missing one get the same answer.
+pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> bool;
+/// F5 – The owner sees their own todos: the list holds each of them once, in ID order, and
+/// asking for one of them by ID finds it.
+pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool;
+```
+
+Teeth: a query that leaks (skips `sees`) is caught by P7, one that returns nothing by F5, one that answers a foreign todo differently from a missing one by P10. A positive test runs the whole model check with a loader that fetches every row: it must stay green.
+
+**Proofs.**
+- trybuild: `forge_event` (no variant can be constructed outside the core), `forge_state` (no field can be assigned), `read_state` (no field, no getter), `forge_view`, plus `forge_authenticated`.
+- Kani, as value-level lemmas over one todo or two rows (not over the `BTreeMap` state, see `tooling.md`): `only_the_owner_can_mutate_a_todo` over `owns`, `a_guest_can_only_log` over `decide_guest`, `a_view_never_contains_a_foreign_todo` over `visible` and `answer`.
+- An integration test (it links the crate as a shell does) shows that `format!("{state:?}")` is `State { .. }`.
+
+**The authentication point.** One step of authority is in the shell and unproven: turning a credential on the wire into an `Actor`. Keep it in one small function that every read and write handler calls, and test it (registered token, unknown token, no header, other scheme, malformed header):
+
+```rust
+/// THE AUTHENTICATION POINT – the only place where a credential becomes an `Actor`.
+fn authenticate(sessions: &Sessions, headers: &HeaderMap) -> Actor {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| Secret::new(token.to_owned()));
+    sessions.authenticate(token.as_ref())
+}
+```
+
+**Rule:** No handler reads or changes state, storage or the event log except through a core function. Each new `Event` variant is `#[non_exhaustive]`; each new view type is `#[non_exhaustive]` and built from a witness; each new query has its visibility P and F property and a broken implementation in the teeth test. With a database, the shell runs what `needs` asks for and passes every row to `answer` (see `operations.md`, section 11).
+
+What this does not cover: the shell still owns storage. It can drop a `State` and start again from `State::default()`, apply the same decided events twice or to another state, or read its own event log. Binding decided events to the state they were decided on is part of the commit design, not of this pattern.

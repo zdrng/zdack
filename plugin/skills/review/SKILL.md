@@ -36,6 +36,7 @@ Then look for, with file:line examples:
 - primitive obsession: `String`/`u32`/`i64` for emails, money, IDs, titles in signatures
 - `bool` flags and clusters of `Option` fields that encode a state
 - authorization as `if user.is_admin` checks instead of capability values; ownership checks far from the action
+- **Complete mediation:** every read and every write goes through the core. Look for handlers that query the database or read state, caches or the event log themselves (`SELECT … WHERE owner = $1` in a handler is a permission check in unproven code), state types with public fields or getters, events a shell can construct, and more than one place where a credential becomes a user. In a zdack project: `State` fields private, every `Event` variant `#[non_exhaustive]`, reads through `query` (or `needs`/`answer` with a database), one authentication function in the shell.
 - raw request data reaching business logic; secrets in `Debug`/logs
 - money or quantities as floats; unchecked arithmetic
 - missing idempotency on mutating endpoints
@@ -47,7 +48,7 @@ Then look for, with file:line examples:
 
 ## 3. Score
 
-Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · idempotency · spec + model checking · lints/CI · supply chain.
+Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · complete mediation (reads and writes) · idempotency · spec + model checking · lints/CI · supply chain.
 
 ## 4. Plan
 
@@ -58,7 +59,7 @@ Default skeleton, adapt to the findings:
 1. **Lints** – adopt the zdack lint set as warnings, fix by category (most dangerous first: panics, arithmetic, casts), then switch to deny. No mass `#[expect]`.
 2. **Vocabulary** – a `domain` crate with `Untrusted`, `Secret`, typed IDs, units, the first newtypes; push parsing to the boundary.
 3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F, model check, teeth test.
-4. **Thin the shell** – route that area's handlers through the core; delete the old logic.
+4. **Thin the shell** – route that area's handlers through the core, reads included (`query`, or `needs`/`answer` over the database); delete the old logic and the direct queries.
 5. **Next areas** – repeat 3–4 by risk.
 6. **Proof depth** – Kani harnesses and `cargo mutants` in CI; app core and bridge if there is a UI.
 

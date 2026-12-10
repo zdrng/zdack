@@ -107,8 +107,9 @@ pub struct Facts {
 pub fn decide(facts: &Facts, env: &Envelope) -> Result<Vec<Event>, DecideError>
 ```
 
-- Optionally the core also decides what to load: `fn needs(cmd: &Command) -> Query`. The shell runs that query, then calls `decide`.
+- Optionally the core also decides what to load for a command: `fn facts_needed(cmd: &Command) -> FactsQuery`. The shell runs that query, then calls `decide`. Reads work the same way and always do (section 11).
 - The model checker can still explore the full `State`: derive `Facts` from `State` in the spec crate, and check that both paths agree.
+- The shell never reads the facts for a decision of its own. It loads them, hands them over, and writes what `decide` returned; `Event` cannot be constructed outside the core (pattern 19 in `patterns.md`).
 
 ## 9. Transactions
 
@@ -132,10 +133,41 @@ No transaction spans a payment provider, an email service or another API.
 - A worker sends the outbox entries with the idempotency key, so retries are harmless.
 - The provider's answer comes back as a new `Envelope`.
 
-## 11. Reads
+## 11. Reads go through the core
 
-- Queries change nothing and produce no events. They may go straight to the database (`SELECT … WHERE owner = $1`).
-- Route reads through the core only when visibility follows rules worth proving, for example shared todos. Then the shell loads the rows and the core filters them.
+Every read goes through the core, like every write: the core is the part that is proven, so the check "may this reader see this?" lives there and nowhere else (complete mediation, pattern 19 in `patterns.md`). A read changes nothing and produces no events, but it needs authority just as a write does: the same capability (`Authenticated`), the same rule as data in the core (a `Sees` witness next to `Owns`), and the same answer for foreign and missing resources (`NotFound`).
+
+In memory, the shell calls `query(&state, &QueryEnvelope { reader, query })` and renders the `View`. It cannot read `State` itself: its fields and getters are private and its `Debug` is redacted.
+
+With a database, the core says what to load, the shell runs it, and the core checks every returned row again before it reaches the view:
+
+```rust
+pub enum Load { TodosOwnedBy(UserId), Todo(TodoId) }             // a query, as data
+pub struct Row { pub id: TodoId, pub owner: UserId, pub title: Title, pub done: bool }
+
+pub fn needs(q: &QueryEnvelope) -> Load;                          // core: what to fetch
+pub fn answer(q: &QueryEnvelope, rows: &[Row]) -> Result<View, QueryError>; // core: every row checked
+```
+
+```rust
+// shell
+let q = QueryEnvelope { reader, query: Query::MyTodos };
+let rows: Vec<Row> = match needs(&q) {             // the shell's DB code parses columns into a Row
+    Load::TodosOwnedBy(user) => db.todos_where_owner(user).await?,  // SELECT … WHERE owner = $1
+    Load::Todo(id) => db.todo_by_id(id).await?,                     // SELECT … WHERE id = $1
+};
+let view = answer(&q, &rows);                      // the permission check
+```
+
+- The `WHERE` clause is a load hint for efficiency, not the permission check. The check is `answer`: a row the reader may not see never reaches the view, whatever the SQL returned.
+- `Load::Todo(id)` deliberately fetches the row whoever owns it; `answer` turns a foreign row into the same `NotFound` as a missing one.
+- The template's in-memory `query` is exactly `answer(q, &load(state, needs(q)))`, so the model checker covers this path, and a test runs the whole model check with a loader that returns every row, to show that over-fetching cannot leak.
+
+The boundary, honestly:
+- **Over-fetching** (rows of other users, rows that were not asked for) is caught by the core: exhaustively checked (bounded) in the model checker, and the row check is symbolically proven by a Kani lemma.
+- **Under-fetching** (a row the reader owns that the SQL missed, a stale replica, a wrong join) is not caught: the core cannot check rows it never receives. That stays **tested**: integration tests of the shell's SQL against a real database, comparing `answer(needs)` with the in-memory `query` on the same events.
+- **The rows themselves** are trusted to be what is stored. A shell that invents a row with the reader as owner is a broken shell; the core cannot tell. Rows come from the event projections the core's events built (section 5).
+- Reads are logged like writes (one line, the parsed `QueryEnvelope` and the outcome), but without the view's content: it is personal data, and replay does not need it, because a read changes nothing.
 
 ## 12. Witnesses and `decide`
 
