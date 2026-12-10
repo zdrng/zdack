@@ -37,6 +37,11 @@
                 git # cargo-deny fetches the RustSec advisory database with it
                 # Hook engine, its tests and scripts/build.py (the hooks need python3 >= 3.9).
                 python3
+                # Runs the hook tests on Python 3.9, the minimum the README promises (nixpkgs no
+                # longer ships 3.9): `uv run --no-project --python 3.9 python -m unittest ...`.
+                uv
+                # Lints .github/workflows (CI cannot be run locally).
+                actionlint
                 gh
               ]
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ libiconv ];

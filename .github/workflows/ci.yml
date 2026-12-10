@@ -1,5 +1,10 @@
 name: ci
 
+# Every step runs inside the flake's dev shell (`nix develop -c ...`), so CI uses exactly the
+# compiler, cargo-deny and Python pinned in flake.lock: the same toolchain as a local
+# `nix develop`. A check that is green locally is green here, and the compile-fail
+# expectations (trybuild .stderr files) match one known compiler.
+
 on:
   push:
   pull_request:
@@ -8,25 +13,40 @@ jobs:
   hooks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
         with:
-          python-version: "3.9"
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Workflow lint
+        run: nix develop -c actionlint
       - name: Generated adapters are up to date
-        run: python3 scripts/build.py --check
-      - name: Hook engine
-        run: python3 -m unittest discover -s tests
+        run: nix develop -c python3 scripts/build.py --check
+      - name: Hook engine (flake Python)
+        run: nix develop -c python3 -m unittest discover -s tests
+      # The README promises python3 >= 3.9 for the hooks. nixpkgs no longer ships 3.9, so the
+      # shell's uv fetches a standalone CPython 3.9 (reproducible locally with the same command).
+      - name: Hook engine (Python 3.9, the documented minimum)
+        run: |
+          nix develop -c uv run --no-project --python 3.9 python scripts/build.py --check
+          nix develop -c uv run --no-project --python 3.9 python -m unittest discover -s tests
 
   template:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/cache@v6
         with:
-          workspaces: template
-      - name: Definition of Done (quick)
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            template/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      # Normal mode: formatting, lints, core purity, tests, docs, bridge and supply chain
+      # (cargo-deny). Kani is not in the shell; verify.sh skips it outside --full.
+      - name: Definition of Done
         working-directory: template
-        run: bash scripts/verify.sh --quick
+        run: nix develop .. -c bash scripts/verify.sh
