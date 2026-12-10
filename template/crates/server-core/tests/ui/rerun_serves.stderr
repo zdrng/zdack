@@ -1,0 +1,5 @@
+error[E0616]: field `ledger` of struct `Rerun` is private
+ --> tests/ui/rerun_serves.rs:9:22
+  |
+9 |     serve(&mut rerun.ledger);
+  |                      ^^^^^^ private field

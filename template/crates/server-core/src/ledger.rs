@@ -26,13 +26,19 @@
 //! [`Ledger::restore`] rebuilds a ledger from a stored journal by deciding every entry's claim
 //! again and accepting it only if the core decides exactly the stored events (see
 //! `references/operations.md`, section 5, for the trust boundary).
+//!
+//! The request log (every request that reached the core, accepted or not, with its outcome) is
+//! replayed through a [`Rerun`]: a ledger given up by value, on which every logged request is
+//! decided and committed again as its [`Claim`], through the same `transact`/`decide`/`commit`
+//! as in production. Nothing turns a `Rerun` back into a `Ledger` (trybuild case
+//! `rerun_serves`), so a claim taken from a log never changes a ledger that serves requests.
 
 use crate::auth::Authenticated;
 use crate::logic::{
     DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd, apply_all, decide,
 };
 use crate::model::State;
-use crate::read::{QueryEnvelope, QueryError, View, query};
+use crate::read::{Query, QueryEnvelope, QueryError, View, query};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use domain::{IdempotencyKey, UserId};
@@ -91,6 +97,19 @@ pub struct Entry {
     pub events: Vec<EventKind>,
 }
 
+/// A ledger given up to rerun a request log (`references/operations.md`, section 6): every
+/// logged request is decided and committed again as its [`Claim`], through
+/// [`Ledger::transact`], [`Tx::decide`] and [`Tx::commit`], exactly as in production.
+///
+/// Made only by [`Ledger::rerun`], which takes the ledger by value (`Ledger` has no `Clone`),
+/// and never turned back into a `Ledger`: who asked, as a log claims it, changes only a ledger
+/// that no longer serves requests. (Like a journal, a log is trusted for who asked; a rerun
+/// shows what the core decides for those claims, it does not authenticate them.)
+#[derive(Debug)]
+pub struct Rerun {
+    pub(crate) ledger: Ledger,
+}
+
 /// Why a stored journal does not restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreError {
@@ -147,6 +166,50 @@ impl Ledger {
             })
             .map(|state| Self { state })
     }
+
+    /// Gives this ledger up for rerunning a request log, starting from its state: the empty
+    /// ledger for a log that starts with the first request, a restored journal for a log that
+    /// starts where that journal ended. By value, and there is no way back.
+    #[must_use]
+    pub fn rerun(self) -> Rerun {
+        Rerun { ledger: self }
+    }
+}
+
+impl Rerun {
+    /// Reruns one logged request: the request `claim` names, with idempotency key `key`,
+    /// decided and committed in one transaction, as in production. `persist` stands in for the
+    /// journal write: `Ok` for a request whose entry was written, `Err` for one the log records
+    /// as not persisted (then, as in production, nothing changes).
+    ///
+    /// # Errors
+    /// What `persist` returned; then nothing changed.
+    pub fn command<E>(
+        &mut self,
+        key: IdempotencyKey,
+        claim: &Claim,
+        persist: impl FnOnce(&Entry) -> Result<(), E>,
+    ) -> Result<Outcome, E> {
+        let envelope = Envelope {
+            key,
+            request: claim.request(),
+        };
+        self.ledger.transact(|tx| {
+            let decision = tx.decide(&envelope);
+            tx.commit(decision, persist)
+        })
+    }
+
+    /// Reruns one logged read, as the reader the log names, through [`Ledger::query`].
+    ///
+    /// # Errors
+    /// [`QueryError::NotFound`] when the asked-for todo is missing or foreign.
+    pub fn query(&self, reader: UserId, query: Query) -> Result<View, QueryError> {
+        self.ledger.query(&QueryEnvelope {
+            reader: Authenticated::claimed(reader),
+            query,
+        })
+    }
 }
 
 impl<'tx> Tx<'tx> {
@@ -187,8 +250,10 @@ impl<'tx> Tx<'tx> {
 }
 
 impl Claim {
-    /// What a request claims: its command and the user its proof names.
-    pub(crate) fn of(request: &Request) -> Self {
+    /// What a request claims: its command and the user its proof names. This is what a shell
+    /// logs and journals of a request; everything `decide` depends on is in it (F7).
+    #[must_use]
+    pub fn of(request: &Request) -> Self {
         match request {
             Request::Guest(cmd) => Self::Guest(cmd.clone()),
             Request::User(who, cmd) => Self::User(who.user(), cmd.clone()),

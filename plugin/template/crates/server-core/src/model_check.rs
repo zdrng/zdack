@@ -7,16 +7,17 @@
 //!
 //! Two more worlds: two clients whose requests interleave (arrive, then commit) against a store
 //! (6 conflicting requests with two keys each, either client may send any of them, 8 steps
-//! deep), and every real or forged journal entry of a small world against restore.
+//! deep), with its journal restored (F6) and its request log rerun (F7) after the steps, and
+//! every real or forged journal entry of a small world against restore.
 
 use crate::auth::{Actor, Authenticated, Sessions};
-use crate::ledger::{Claim, Divergence, Entry, Ledger, replay};
+use crate::ledger::{Claim, Divergence, Entry, Ledger, Rerun, replay};
 use crate::logic::{
     DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply, apply_all, decide,
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
-use crate::spec::{self, Answer, Ask, Decide, Outcome, Replay, Step};
+use crate::spec::{self, Answer, Ask, Decide, Logged, Outcome, Replay, RerunStep, Step};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -859,7 +860,8 @@ fn d1_is_the_only_flow_and_it_is_real() {
 // A request takes two steps at a store: it arrives (a store may decide on it already), and it is
 // committed. Two clients send requests at the same time, and every interleaving of their steps is
 // explored. Each commit is judged by `spec::check_commit` against the state it lands on, and
-// after every step the journal must restore to the state (F6).
+// after every step the journal must restore to the state (F6). Whenever nothing is in flight,
+// the request log must rerun to the same outcomes and the same state (F7).
 
 const CLIENTS: usize = 2;
 
@@ -878,14 +880,46 @@ enum Flight {
     Sent(usize),
     /// Decided on the snapshot of its arrival, not committed yet (only a non-atomic store).
     Decided(usize, Outcome),
+    /// Committed, its log line not written yet (only a store that logs after unlocking).
+    Unlogged(usize, Outcome),
 }
 
-/// The store's ledger, its journal, and what each client has in flight.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// The store's ledger, its journal, its request log, and what each client has in flight.
+///
+/// The model keeps the log as what rerunning it gives (`replayed`), line by line as the store
+/// writes them (`spec::rerun_line`, the step of F7). Two logs that rerun to the same state are
+/// the same for F7 from then on, so the model need not keep every order of no-op lines apart.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct World {
     ledger: Ledger,
     journal: Vec<Entry>,
+    /// Log lines the store wrote in the current step, until [`absorb`] reruns them.
+    log: Vec<Logged>,
+    /// The state the log written so far reruns to, or `None` once a line reran differently.
+    replayed: Option<State>,
     flights: [Flight; CLIENTS],
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            ledger: Ledger::default(),
+            journal: Vec::new(),
+            log: Vec::new(),
+            replayed: Some(State::default()),
+            flights: Default::default(),
+        }
+    }
+}
+
+/// Reruns the log lines the store just wrote, in order, onto what the log so far reran to.
+fn absorb(mut w: World, rerun: RerunStep) -> World {
+    for line in core::mem::take(&mut w.log) {
+        w.replayed = w
+            .replayed
+            .and_then(|state| spec::rerun_line(rerun, state, &line));
+    }
+    w
 }
 
 /// One step of one client.
@@ -895,6 +929,9 @@ enum Op {
     Send { client: usize, envelope: usize },
     /// The store commits the client's request.
     Commit { client: usize },
+    /// The store writes the log line of the client's committed request (only a store that logs
+    /// after unlocking; the others write it in the commit step, under the lock).
+    Log { client: usize },
 }
 
 /// What one commit did, for the spec to judge.
@@ -908,9 +945,27 @@ struct Committed {
 /// A store as the model sees it: one step of one client on a world.
 type Store = fn(&World, Op, &[Envelope]) -> (World, Option<Committed>);
 
-/// The real ledger. `decide` and `commit` happen in one `transact`, whose `Decision` cannot
-/// leave it (trybuild cases): no commit of another request can come in between, so a request is
-/// decided on the state its commit lands on. Arrival only queues the envelope.
+/// Commits `envelope` through the real ledger in one `transact`, journaling its entry.
+fn commit_through_ledger(next: &mut World, envelope: &Envelope) -> Outcome {
+    let journal = &mut next.journal;
+    let committed = next.ledger.transact(|tx| {
+        let decision = tx.decide(envelope);
+        tx.commit(decision, |entry| {
+            journal.push(entry.clone());
+            Ok::<(), Infallible>(())
+        })
+    });
+    match committed {
+        Ok(outcome) => outcome,
+        Err(never) => match never {},
+    }
+}
+
+/// The real ledger, as the template's shell uses it. `decide` and `commit` happen in one
+/// `transact`, whose `Decision` cannot leave it (trybuild cases): no commit of another request
+/// can come in between, so a request is decided on the state its commit lands on. The log line
+/// is written in the same step, while the store is still locked, so the log order is the commit
+/// order. Arrival only queues the envelope.
 fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Committed>) {
     let mut next = w.clone();
     match op {
@@ -926,18 +981,8 @@ fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Com
             };
             let envelope = envelopes[index].clone();
             let before = next.ledger.state.clone();
-            let journal = &mut next.journal;
-            let committed = next.ledger.transact(|tx| {
-                let decision = tx.decide(&envelope);
-                tx.commit(decision, |entry| {
-                    journal.push(entry.clone());
-                    Ok::<(), Infallible>(())
-                })
-            });
-            let outcome = match committed {
-                Ok(outcome) => outcome,
-                Err(never) => match never {},
-            };
+            let outcome = commit_through_ledger(&mut next, &envelope);
+            next.log.push(Logged::of(&envelope, &outcome));
             next.flights[client] = Flight::Idle;
             let after = next.ledger.state.clone();
             let done = Committed {
@@ -947,6 +992,51 @@ fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Com
                 after,
             };
             (next, Some(done))
+        }
+        Op::Log { .. } => (next, None),
+    }
+}
+
+/// Broken: commits through the real ledger, but writes the log line in a later step, after the
+/// lock is released (a shell that logs after `drop(store)`). Every commit is correct; the log of
+/// two racing requests can come out in the other order.
+fn store_logs_after_unlock(
+    w: &World,
+    op: Op,
+    envelopes: &[Envelope],
+) -> (World, Option<Committed>) {
+    let mut next = w.clone();
+    match op {
+        Op::Send { client, envelope } => {
+            if next.flights[client] == Flight::Idle {
+                next.flights[client] = Flight::Sent(envelope);
+            }
+            (next, None)
+        }
+        Op::Commit { client } => {
+            let Flight::Sent(index) = next.flights[client] else {
+                return (next, None);
+            };
+            let envelope = envelopes[index].clone();
+            let before = next.ledger.state.clone();
+            let outcome = commit_through_ledger(&mut next, &envelope);
+            next.flights[client] = Flight::Unlogged(index, outcome.clone());
+            let after = next.ledger.state.clone();
+            let done = Committed {
+                before,
+                envelope,
+                outcome,
+                after,
+            };
+            (next, Some(done))
+        }
+        Op::Log { client } => {
+            if let Flight::Unlogged(index, outcome) = core::mem::take(&mut next.flights[client]) {
+                next.log.push(Logged::of(&envelopes[index], &outcome));
+                (next, None)
+            } else {
+                (w.clone(), None)
+            }
         }
     }
 }
@@ -976,6 +1066,7 @@ fn non_atomic_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option
                     next.ledger.state = apply_all(before.clone(), events);
                 }
             }
+            next.log.push(Logged::of(&envelope, &outcome));
             let after = next.ledger.state.clone();
             let done = Committed {
                 before,
@@ -985,6 +1076,7 @@ fn non_atomic_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option
             };
             (next, Some(done))
         }
+        Op::Log { .. } => (next, None),
     }
 }
 
@@ -1015,9 +1107,35 @@ fn one_envelope_each() -> Vec<Op> {
         .collect()
 }
 
+/// The same ops, and a log step for every client (for a store that logs after unlocking).
+fn with_log_steps(mut ops: Vec<Op>) -> Vec<Op> {
+    ops.extend((0..CLIENTS).map(|client| Op::Log { client }));
+    ops
+}
+
+/// The real rerun: a ledger on `s`, given up for rerunning, and the request committed on it
+/// through `Rerun::command`, as the shell's `replay` does.
+fn rerun_step(s: State, key: IdempotencyKey, claim: &Claim) -> (State, Outcome) {
+    let mut rerun: Rerun = Ledger { state: s }.rerun();
+    let outcome = match rerun.command(key, claim, |_| Ok::<(), Infallible>(())) {
+        Ok(outcome) => outcome,
+        Err(never) => match never {},
+    };
+    (rerun.ledger.state, outcome)
+}
+
+/// Broken: a replay tool that treats idempotency keys as noise and gives every line a fresh
+/// one. A retry in the log is then carried out again.
+fn broken_rerun_fresh_keys(s: State, _: IdempotencyKey, claim: &Claim) -> (State, Outcome) {
+    let used = u128::try_from(s.used_keys.len()).unwrap();
+    let fresh = IdempotencyKey::from_raw(u128::MAX.saturating_sub(used));
+    rerun_step(s, fresh, claim)
+}
+
 fn check_store(
     store: Store,
     replay: Replay,
+    rerun: RerunStep,
     initial: World,
     envelopes: &[Envelope],
     ops: &[Op],
@@ -1026,17 +1144,21 @@ fn check_store(
         initial,
         ops,
         CONCURRENT_BOUNDS,
-        |w, op| store(w, *op, envelopes).0,
+        |w, op| absorb(store(w, *op, envelopes).0, rerun),
         |w, op| {
             let (next, committed) = store(w, *op, envelopes);
             if let Some(c) = committed {
                 spec::check_commit(&c.before, &c.envelope, &c.outcome, &c.after)?;
             }
-            if spec::journal_restores(replay, &next.journal, &next.ledger.state) {
-                Ok(())
-            } else {
-                Err("F6 journal_restores".into())
+            if !spec::journal_restores(replay, &next.journal, &next.ledger.state) {
+                return Err("F6 journal_restores".into());
             }
+            let next = absorb(next, rerun);
+            let quiet = next.flights.iter().all(|f| *f == Flight::Idle);
+            if quiet && next.replayed.as_ref() != Some(&next.ledger.state) {
+                return Err("F7 log_replays".into());
+            }
+            Ok(())
         },
     )
 }
@@ -1107,7 +1229,10 @@ fn world_after(envelopes: &[Envelope]) -> World {
             envelopes,
         )
         .0;
-        ledger_store(&sent, Op::Commit { client: 0 }, envelopes).0
+        absorb(
+            ledger_store(&sent, Op::Commit { client: 0 }, envelopes).0,
+            rerun_step,
+        )
     })
 }
 
@@ -1117,6 +1242,7 @@ fn concurrent_requests_through_the_ledger_satisfy_the_spec() {
     let stats = assert_holds(check_store(
         ledger_store,
         replay,
+        rerun_step,
         World::default(),
         &envelopes,
         &any_client_any_envelope(&envelopes),
@@ -1143,6 +1269,7 @@ fn a_non_atomic_store_is_caught() {
         check_store(
             non_atomic_store,
             replay,
+            rerun_step,
             World::default(),
             &[envelope(0, create(0)), envelope(1, create(1))],
             &one_envelope_each(),
@@ -1156,6 +1283,7 @@ fn a_non_atomic_store_is_caught() {
         check_store(
             non_atomic_store,
             replay,
+            rerun_step,
             World::default(),
             &[envelope(0, guest_log())],
             &any_client_any_envelope(&[envelope(0, guest_log())]),
@@ -1170,11 +1298,126 @@ fn a_non_atomic_store_is_caught() {
         check_store(
             non_atomic_store,
             replay,
+            rerun_step,
             world_after(&with_todo),
             &[envelope(1, complete(0, 0)), envelope(2, delete(0, 0))],
             &one_envelope_each(),
         ),
     );
+}
+
+// ───────────── Replay: the request log reruns ─────────────
+
+#[test]
+fn a_log_written_after_unlocking_is_caught() {
+    // Every commit is correct and the journal restores, but two creates race: the second to
+    // commit writes its log line first, so rerunning the log gives the IDs the other way round.
+    let creates = [envelope(0, create(0)), envelope(1, create(1))];
+    assert_caught_by(
+        "logs_after_unlock",
+        "F7",
+        check_store(
+            store_logs_after_unlock,
+            replay,
+            rerun_step,
+            World::default(),
+            &creates,
+            &with_log_steps(one_envelope_each()),
+        ),
+    );
+    // A rerun that does not use the logged key carries out a logged retry again.
+    let envelopes = concurrent_envelopes();
+    assert_caught_by(
+        "rerun_fresh_keys",
+        "F7",
+        check_store(
+            ledger_store,
+            replay,
+            broken_rerun_fresh_keys,
+            World::default(),
+            &envelopes,
+            &any_client_any_envelope(&envelopes),
+        ),
+    );
+}
+
+/// The whole log of a run, as F7 states it: a create, its retry, a foreign delete (refused), a
+/// guest's log. It reruns; with one outcome changed, or two lines swapped, it does not.
+#[test]
+fn a_whole_log_replays_and_a_changed_one_does_not() {
+    let envelopes = [
+        envelope(0, create(0)),
+        envelope(0, create(0)),
+        envelope(1, delete(1, 0)),
+        envelope(2, guest_log()),
+        envelope(1, create(1)),
+    ];
+    let mut world = World::default();
+    let mut log = Vec::new();
+    for index in 0..envelopes.len() {
+        let sent = ledger_store(
+            &world,
+            Op::Send {
+                client: 0,
+                envelope: index,
+            },
+            &envelopes,
+        )
+        .0;
+        world = ledger_store(&sent, Op::Commit { client: 0 }, &envelopes).0;
+        log.append(&mut world.log);
+    }
+    let state = &world.ledger.state;
+    assert!(spec::log_replays(rerun_step, &log, state), "the log reruns");
+    let mut changed = log.clone();
+    changed[2].outcome = Ok(vec![]);
+    assert!(
+        !spec::log_replays(rerun_step, &changed, state),
+        "a changed outcome"
+    );
+    let mut swapped = log.clone();
+    swapped.swap(0, 4);
+    assert!(
+        !spec::log_replays(rerun_step, &swapped, state),
+        "two lines in another order"
+    );
+    assert!(
+        !spec::log_replays(rerun_step, &log[..4], state),
+        "a line missing"
+    );
+}
+
+/// A rerun answers every read as the ledger does, in every reachable state of the small world.
+#[test]
+fn a_rerun_reads_like_the_ledger() {
+    let shallow = Bounds {
+        max_depth: 3,
+        ..BOUNDS
+    };
+    let worlds = reachable(
+        State::default(),
+        &all_envelopes(),
+        shallow,
+        |s, env| match decide(s, env) {
+            Ok(events) => apply_all(s.clone(), &events),
+            Err(_) => s.clone(),
+        },
+    )
+    .unwrap();
+    for world in worlds {
+        let rerun = Ledger {
+            state: world.state.clone(),
+        }
+        .rerun();
+        for q in all_queries() {
+            assert_eq!(
+                rerun.query(q.reader.user(), q.query),
+                query(&world.state, &q),
+                "{q:?} in {:?}",
+                world.state
+            );
+        }
+    }
 }
 
 // ───────────── Restore: real and forged journal entries ─────────────
@@ -1320,6 +1563,7 @@ fn restore_has_teeth() {
         check_store(
             ledger_store,
             broken_replay_rejects_all,
+            rerun_step,
             World::default(),
             &concurrent_envelopes(),
             &any_client_any_envelope(&concurrent_envelopes()),

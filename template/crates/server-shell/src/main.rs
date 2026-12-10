@@ -1,43 +1,59 @@
 //! # server-shell – the thin, unproven shell
 //!
-//! EVERYTHING that touches the outside world happens here (HTTP, storage, secrets).
+//! EVERYTHING that touches the outside world happens here (HTTP, storage, secrets, logs).
 //! NOTHING that makes a business decision – only `server-core` does that.
 //! Complete mediation: every write AND every read goes through the core.
 //!   write: HTTP → Untrusted input → parse → `Envelope`      → `Ledger::transact` (core) → HTTP
 //!   read:  HTTP → Untrusted input → parse → `QueryEnvelope` → `Ledger::query` (core)    → HTTP
-//! The shell holds the core's `Ledger` in a `Mutex`, but cannot read or change it itself, and
-//! cannot commit a decision made on another snapshot (see `server-core/src/ledger.rs`).
+//! The shell holds the core's `Ledger` in a `Mutex<Store>`, but cannot read or change it itself,
+//! and cannot commit a decision made on another snapshot (see `server-core/src/ledger.rs`).
 //!
 //! The one unproven step of authority is [`authenticate`]: a credential on the wire becomes
 //! an `Actor`. It is the only place that does so, and it is tested below.
 //!
-//! Storage: with `--journal <file>`, every accepted request is appended to the file as one JSON
-//! line (an `Entry`: key, claimed request, events) and synced before the ledger changes; at
-//! startup `Ledger::restore` rebuilds the ledger from it, deciding every entry again. Without the
-//! flag nothing is persisted. The file's format and its durability are unproven and tested.
-//!
-//! Every request that reaches the core is logged as ONE JSON line: the git sha of this binary,
-//! the parsed `Envelope` and the outcome. With the same sha, the log replays exactly
-//! (see `references/operations.md` of the zdack skill).
+//! - `wire.rs`: the border's parsers, one set for HTTP, the journal and the request log.
+//! - `journal.rs`: with `--journal <file>`, every accepted request is appended as one JSON line
+//!   and synced before the ledger changes; at startup `Ledger::restore` decides every entry again.
+//! - `log.rs`, `store.rs`: one JSON line per request on stdout, written under the store's lock,
+//!   so the log order is the commit order. A line that reached the core is a replayable input.
+//! - `replay.rs`: `server-shell replay <log>` reruns a log through the core and stops at the
+//!   first line the core decides differently (`references/operations.md` of the zdack skill).
+
+mod journal;
+mod log;
+mod replay;
+mod store;
+#[cfg(test)]
+mod testing;
+mod wire;
 
 use axum::{
     Json, Router,
-    extract::{Path, State as Ax},
+    extract::{
+        Path, State as Ax,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use domain::{IdempotencyKey, Secret, Title, TitleError, TodoId, Untrusted, UserId};
-use serde::{Deserialize, Serialize};
+use domain::{IdempotencyKey, Secret, UserId};
+use log::Sink;
+use replay::Report;
+use serde::Deserialize;
 use serde_json::json;
 use server_core::{
-    Actor, Claim, DecideError, Entry, Envelope, Event, EventKind, GuestCmd, Ledger, Outcome, Query,
-    QueryEnvelope, QueryError, Request, Sessions, TodoView, UserCmd, View,
+    Actor, DecideError, Envelope, Event, EventKind, Ledger, QueryEnvelope, QueryError, Request,
+    Sessions, TodoView, UserCmd, View,
 };
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, BufReader, Write};
 use std::path::{Path as FsPath, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
+use store::Store;
+use wire::{RawCmd, RawQuery, Reject, command, guest_cmd, parse_key};
 
 /// The commit this binary (and so its core) was built from. CI sets it:
 /// `GIT_SHA=$(git rev-parse --short HEAD) cargo build --release`.
@@ -50,273 +66,6 @@ const GIT_SHA: &str = match option_env!("GIT_SHA") {
 struct App {
     sessions: Sessions,
     store: Mutex<Store>,
-}
-
-/// The core's ledger and the journal its commits are persisted to. The `Mutex` around it is how
-/// the shell gets the `&mut Ledger` that `transact` needs; without one the compiler rejects
-/// sharing the ledger between requests.
-#[derive(Debug, Default)]
-struct Store {
-    ledger: Ledger,
-    journal: Journal,
-}
-
-impl Store {
-    /// THE COMMIT POINT – one transaction per request: decide on the transaction's snapshot,
-    /// persist the entry, apply. The decision cannot be kept or committed anywhere else.
-    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
-        let journal = &mut self.journal;
-        self.ledger.transact(|tx| {
-            let decision = tx.decide(envelope);
-            tx.commit(decision, |entry| journal.append(entry))
-        })
-    }
-}
-
-/// Where committed entries go: an append-only JSON-lines file, or nowhere.
-#[derive(Debug, Default)]
-struct Journal {
-    file: Option<File>,
-}
-
-impl Journal {
-    /// Appends one entry as one line and syncs it, before the ledger changes (write-ahead).
-    fn append(&mut self, entry: &Entry) -> io::Result<()> {
-        let Some(file) = &mut self.file else {
-            return Ok(());
-        };
-        let mut line = serde_json::to_vec(&StoredEntry::from(entry))?;
-        line.push(b'\n');
-        file.write_all(&line)?;
-        file.sync_data()
-    }
-}
-
-/// Opens (or creates) a journal file and restores the ledger from it. A line that does not parse
-/// or an entry the core does not decide again the same way stops the start: the file is not
-/// what this core wrote.
-fn open_journal(path: &FsPath) -> io::Result<Store> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    let entries = BufReader::new(&file)
-        .lines()
-        .enumerate()
-        .map(|(n, line)| {
-            let stored: StoredEntry = serde_json::from_str(&line?)?;
-            stored.parse().map_err(|what| {
-                io::Error::other(format!(
-                    "journal line {}: invalid {what}",
-                    n.saturating_add(1)
-                ))
-            })
-        })
-        .collect::<io::Result<Vec<Entry>>>()?;
-    let ledger = Ledger::restore(entries).map_err(|e| {
-        io::Error::other(format!(
-            "journal line {}: {:?}",
-            e.entry.saturating_add(1),
-            e.divergence
-        ))
-    })?;
-    Ok(Store {
-        ledger,
-        journal: Journal { file: Some(file) },
-    })
-}
-
-// ─────────────── The journal's file format ───────────────
-// Plain data on both sides: an `Entry` is a claim, and reading one back parses every value
-// through the domain's parsers. The exhaustive matches make a new `EventKind` or command
-// variant a compile error here until it is stored and read back.
-
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredEntry {
-    key: String,
-    claim: StoredClaim,
-    events: Vec<StoredEvent>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "snake_case")]
-enum StoredClaim {
-    Guest { command: StoredCmd },
-    User { user: u32, command: StoredCmd },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum StoredCmd {
-    Create { title: String },
-    Complete { id: u32 },
-    Delete { id: u32 },
-    Log { message: String },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum StoredEvent {
-    Created { id: u32, owner: u32, title: String },
-    Completed { id: u32, by: u32 },
-    Deleted { id: u32, by: u32 },
-    Logged { actor: Option<u32>, message: String },
-    KeyUsed { actor: Option<u32>, key: String },
-}
-
-fn key_text(key: IdempotencyKey) -> String {
-    format!("{:032x}", key.get())
-}
-
-fn parse_key(raw: String) -> Result<IdempotencyKey, &'static str> {
-    Untrusted::new(raw).parse().map_err(|_malformed| "key")
-}
-
-fn parse_title(raw: String) -> Result<Title, &'static str> {
-    Untrusted::new(raw).parse().map_err(|_invalid| "title")
-}
-
-fn todo_id(raw: u32) -> TodoId {
-    match Untrusted::new(raw).parse() {
-        Ok(id) => id,
-        Err(never) => match never {},
-    }
-}
-
-fn user_id(raw: u32) -> UserId {
-    match Untrusted::new(raw).parse() {
-        Ok(id) => id,
-        Err(never) => match never {},
-    }
-}
-
-impl From<&UserCmd> for StoredCmd {
-    fn from(cmd: &UserCmd) -> Self {
-        match cmd {
-            UserCmd::Create { title } => Self::Create {
-                title: title.as_str().to_owned(),
-            },
-            UserCmd::Complete { id } => Self::Complete { id: id.get() },
-            UserCmd::Delete { id } => Self::Delete { id: id.get() },
-            UserCmd::Log { message } => Self::Log {
-                message: message.clone(),
-            },
-        }
-    }
-}
-
-impl From<&EventKind> for StoredEvent {
-    fn from(e: &EventKind) -> Self {
-        match e {
-            EventKind::Created { id, owner, title } => Self::Created {
-                id: id.get(),
-                owner: owner.get(),
-                title: title.as_str().to_owned(),
-            },
-            EventKind::Completed { id, by } => Self::Completed {
-                id: id.get(),
-                by: by.get(),
-            },
-            EventKind::Deleted { id, by } => Self::Deleted {
-                id: id.get(),
-                by: by.get(),
-            },
-            EventKind::Logged { actor, message } => Self::Logged {
-                actor: actor.map(UserId::get),
-                message: message.clone(),
-            },
-            EventKind::KeyUsed { actor, key } => Self::KeyUsed {
-                actor: actor.map(UserId::get),
-                key: key_text(*key),
-            },
-        }
-    }
-}
-
-impl From<&Entry> for StoredEntry {
-    fn from(entry: &Entry) -> Self {
-        let claim = match &entry.claim {
-            Claim::Guest(GuestCmd::Log { message }) => StoredClaim::Guest {
-                command: StoredCmd::Log {
-                    message: message.clone(),
-                },
-            },
-            Claim::User(user, cmd) => StoredClaim::User {
-                user: user.get(),
-                command: cmd.into(),
-            },
-        };
-        Self {
-            key: key_text(entry.key),
-            claim,
-            events: entry.events.iter().map(StoredEvent::from).collect(),
-        }
-    }
-}
-
-impl StoredCmd {
-    fn parse(self) -> Result<UserCmd, &'static str> {
-        Ok(match self {
-            Self::Create { title } => UserCmd::Create {
-                title: parse_title(title)?,
-            },
-            Self::Complete { id } => UserCmd::Complete { id: todo_id(id) },
-            Self::Delete { id } => UserCmd::Delete { id: todo_id(id) },
-            Self::Log { message } => UserCmd::Log { message },
-        })
-    }
-}
-
-impl StoredEvent {
-    fn parse(self) -> Result<EventKind, &'static str> {
-        Ok(match self {
-            Self::Created { id, owner, title } => EventKind::Created {
-                id: todo_id(id),
-                owner: user_id(owner),
-                title: parse_title(title)?,
-            },
-            Self::Completed { id, by } => EventKind::Completed {
-                id: todo_id(id),
-                by: user_id(by),
-            },
-            Self::Deleted { id, by } => EventKind::Deleted {
-                id: todo_id(id),
-                by: user_id(by),
-            },
-            Self::Logged { actor, message } => EventKind::Logged {
-                actor: actor.map(user_id),
-                message,
-            },
-            Self::KeyUsed { actor, key } => EventKind::KeyUsed {
-                actor: actor.map(user_id),
-                key: parse_key(key)?,
-            },
-        })
-    }
-}
-
-impl StoredEntry {
-    fn parse(self) -> Result<Entry, &'static str> {
-        let claim = match self.claim {
-            StoredClaim::Guest { command } => match command.parse()? {
-                UserCmd::Log { message } => Claim::Guest(GuestCmd::Log { message }),
-                UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. } => {
-                    return Err("guest command");
-                }
-            },
-            StoredClaim::User { user, command } => Claim::User(user_id(user), command.parse()?),
-        };
-        Ok(Entry {
-            key: parse_key(self.key)?,
-            claim,
-            events: self
-                .events
-                .into_iter()
-                .map(StoredEvent::parse)
-                .collect::<Result<_, _>>()?,
-        })
-    }
 }
 
 type Shared = Arc<App>;
@@ -344,44 +93,52 @@ fn authenticate(sessions: &Sessions, headers: &HeaderMap) -> Actor {
     sessions.authenticate(token.as_ref())
 }
 
+/// Who an actor is, as the log writes it.
+fn user_of(actor: &Actor) -> Option<UserId> {
+    match actor {
+        Actor::User(a) => Some(a.user()),
+        Actor::Guest => None,
+    }
+}
+
 /// Every mutating request must carry an `Idempotency-Key` header (32 hex digits / UUID).
-fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, Response> {
+fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey, Reject> {
     let raw = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing Idempotency-Key").into_response())?;
-    Untrusted::new(raw.to_owned())
-        .parse()
-        .map_err(|_malformed| {
-            (StatusCode::BAD_REQUEST, "malformed Idempotency-Key").into_response()
-        })
+        .ok_or(Reject::MissingKey)?;
+    parse_key(raw.to_owned())
 }
 
 /// The only place where the HTTP world and the domain meet.
 /// A guest CANNOT build a `Request::User`: they lack the `Authenticated` for it.
-fn to_request(actor: Actor, cmd: UserCmd) -> Result<Request, Response> {
-    match (actor, cmd) {
-        (Actor::User(a), cmd) => Ok(Request::User(a, cmd)),
-        (Actor::Guest, UserCmd::Log { message }) => Ok(Request::Guest(GuestCmd::Log { message })),
-        (
-            Actor::Guest,
-            UserCmd::Create { .. } | UserCmd::Complete { .. } | UserCmd::Delete { .. },
-        ) => Err(StatusCode::UNAUTHORIZED.into_response()),
+fn to_request(actor: Actor, cmd: UserCmd) -> Result<Request, Reject> {
+    match actor {
+        Actor::User(a) => Ok(Request::User(a, cmd)),
+        Actor::Guest => Ok(Request::Guest(guest_cmd(cmd)?)),
     }
 }
 
-fn run(app: &App, headers: &HeaderMap, cmd: UserCmd) -> Result<Vec<Event>, Response> {
+/// The border for writes: key, command and actor parsed into the envelope the core receives.
+fn envelope(headers: &HeaderMap, actor: Actor, raw: RawCmd) -> Result<Envelope, Reject> {
     let key = idempotency_key(headers)?;
-    let request = to_request(authenticate(&app.sessions, headers), cmd)?;
-    let envelope = Envelope { key, request };
-    let committed = {
-        let mut store = lock(app)?;
-        let committed = store.execute(&envelope);
-        // Logged while the store is locked, so the log order is the order of execution: replay
-        // depends on it. `Secret` and `Untrusted` redact themselves in `Debug`.
-        tracing::info!(git_sha = GIT_SHA, input = ?envelope, outcome = ?committed, "request");
-        committed
+    let request = to_request(actor, command(raw)?)?;
+    Ok(Envelope { key, request })
+}
+
+/// Every write: parse at the border (a refusal is logged with its reason), then one transaction
+/// through the store, which logs the line while it holds the lock.
+fn run(app: &App, headers: &HeaderMap, route: &str, raw: RawCmd) -> Result<Vec<Event>, Response> {
+    let actor = authenticate(&app.sessions, headers);
+    let user = user_of(&actor);
+    let envelope = match envelope(headers, actor, raw) {
+        Ok(envelope) => envelope,
+        Err(reason) => {
+            lock(app)?.refused(route, user, reason);
+            return Err(reason.response());
+        }
     };
+    let committed = lock(app)?.execute(&envelope);
     match committed {
         Ok(Ok(events)) => Ok(events),
         Ok(Err(e)) => {
@@ -397,17 +154,33 @@ fn run(app: &App, headers: &HeaderMap, cmd: UserCmd) -> Result<Vec<Event>, Respo
 }
 
 /// Every read: authenticate, build the `QueryEnvelope`, ask the core. Guests read nothing.
-fn ask(app: &App, headers: &HeaderMap, q: Query) -> Result<View, Response> {
+fn ask(app: &App, headers: &HeaderMap, route: &str, raw: RawQuery) -> Result<View, Response> {
     let Actor::User(reader) = authenticate(&app.sessions, headers) else {
-        return Err(StatusCode::UNAUTHORIZED.into_response());
+        lock(app)?.refused(route, None, Reject::LoginRequired);
+        return Err(Reject::LoginRequired.response());
     };
-    let envelope = QueryEnvelope { reader, query: q };
-    let answer = lock(app)?.ledger.query(&envelope);
-    // One line per read, like writes; the view's content (personal data) is not logged.
-    let outcome = answer.as_ref().map(|_view| "view");
-    tracing::info!(git_sha = GIT_SHA, input = ?envelope, outcome = ?outcome, "query");
-    answer.map_err(|e| match e {
+    let envelope = QueryEnvelope {
+        reader,
+        query: wire::query(raw),
+    };
+    lock(app)?.ask(&envelope).map_err(|e| match e {
         QueryError::NotFound => StatusCode::NOT_FOUND.into_response(),
+    })
+}
+
+/// What an axum extractor parsed, or its refusal, logged like every border refusal.
+fn extracted<T>(
+    app: &App,
+    headers: &HeaderMap,
+    route: &str,
+    parsed: Result<T, impl IntoResponse>,
+) -> Result<T, Response> {
+    parsed.map_err(|rejection| {
+        let user = user_of(&authenticate(&app.sessions, headers));
+        if let Ok(mut store) = app.store.lock() {
+            store.refused(route, user, Reject::BadRequest);
+        }
+        rejection.into_response()
     })
 }
 
@@ -420,18 +193,10 @@ fn wrong_view() -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-fn title_error(e: TitleError) -> Response {
-    let msg = match e {
-        TitleError::Empty => "title must not be empty",
-        TitleError::TooLong => "title is too long",
-    };
-    (StatusCode::UNPROCESSABLE_ENTITY, msg).into_response()
-}
-
 // ─────────────── Handlers ───────────────
 
 async fn list(Ax(app): Ax<Shared>, headers: HeaderMap) -> Response {
-    match ask(&app, &headers, Query::MyTodos) {
+    match ask(&app, &headers, "GET /todos", RawQuery::MyTodos) {
         Ok(View::Todos(items)) => {
             Json(items.iter().map(todo_json).collect::<Vec<_>>()).into_response()
         }
@@ -440,12 +205,17 @@ async fn list(Ax(app): Ax<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn show(Ax(app): Ax<Shared>, headers: HeaderMap, Path(id): Path<u32>) -> Response {
-    let id: TodoId = match Untrusted::new(id).parse() {
-        Ok(id) => id,
-        Err(never) => match never {},
+async fn show(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    id: Result<Path<u32>, PathRejection>,
+) -> Response {
+    const ROUTE: &str = "GET /todos/{id}";
+    let id = match extracted(&app, &headers, ROUTE, id) {
+        Ok(Path(id)) => id,
+        Err(r) => return r,
     };
-    match ask(&app, &headers, Query::Todo { id }) {
+    match ask(&app, &headers, ROUTE, RawQuery::Todo { id }) {
         Ok(View::Todo(item)) => Json(todo_json(&item)).into_response(),
         Ok(View::Todos(_)) => wrong_view(),
         Err(r) => r,
@@ -457,12 +227,17 @@ struct CreateBody {
     title: String,
 }
 
-async fn create(Ax(app): Ax<Shared>, headers: HeaderMap, Json(body): Json<CreateBody>) -> Response {
-    let title: Title = match Untrusted::new(body.title).parse() {
-        Ok(t) => t,
-        Err(e) => return title_error(e),
+async fn create(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    body: Result<Json<CreateBody>, JsonRejection>,
+) -> Response {
+    const ROUTE: &str = "POST /todos";
+    let title = match extracted(&app, &headers, ROUTE, body) {
+        Ok(Json(body)) => body.title,
+        Err(r) => return r,
     };
-    match run(&app, &headers, UserCmd::Create { title }) {
+    match run(&app, &headers, ROUTE, RawCmd::Create { title }) {
         Ok(events) => {
             let created = events.iter().find_map(|e| match e.kind() {
                 EventKind::Created { id, .. } => Some(id.get()),
@@ -480,23 +255,33 @@ async fn create(Ax(app): Ax<Shared>, headers: HeaderMap, Json(body): Json<Create
     }
 }
 
-async fn complete(Ax(app): Ax<Shared>, headers: HeaderMap, Path(id): Path<u32>) -> Response {
-    let id: TodoId = match Untrusted::new(id).parse() {
-        Ok(id) => id,
-        Err(never) => match never {},
+async fn complete(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    id: Result<Path<u32>, PathRejection>,
+) -> Response {
+    const ROUTE: &str = "POST /todos/{id}/complete";
+    let id = match extracted(&app, &headers, ROUTE, id) {
+        Ok(Path(id)) => id,
+        Err(r) => return r,
     };
-    match run(&app, &headers, UserCmd::Complete { id }) {
+    match run(&app, &headers, ROUTE, RawCmd::Complete { id }) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(r) => r,
     }
 }
 
-async fn remove(Ax(app): Ax<Shared>, headers: HeaderMap, Path(id): Path<u32>) -> Response {
-    let id: TodoId = match Untrusted::new(id).parse() {
-        Ok(id) => id,
-        Err(never) => match never {},
+async fn remove(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    id: Result<Path<u32>, PathRejection>,
+) -> Response {
+    const ROUTE: &str = "DELETE /todos/{id}";
+    let id = match extracted(&app, &headers, ROUTE, id) {
+        Ok(Path(id)) => id,
+        Err(r) => return r,
     };
-    match run(&app, &headers, UserCmd::Delete { id }) {
+    match run(&app, &headers, ROUTE, RawCmd::Delete { id }) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(r) => r,
     }
@@ -507,45 +292,119 @@ struct LogBody {
     message: String,
 }
 
-async fn log(Ax(app): Ax<Shared>, headers: HeaderMap, Json(body): Json<LogBody>) -> Response {
-    match run(
-        &app,
-        &headers,
-        UserCmd::Log {
-            message: body.message,
-        },
-    ) {
+async fn log(
+    Ax(app): Ax<Shared>,
+    headers: HeaderMap,
+    body: Result<Json<LogBody>, JsonRejection>,
+) -> Response {
+    const ROUTE: &str = "POST /log";
+    let message = match extracted(&app, &headers, ROUTE, body) {
+        Ok(Json(body)) => body.message,
+        Err(r) => return r,
+    };
+    match run(&app, &headers, ROUTE, RawCmd::Log { message }) {
         Ok(_) => StatusCode::ACCEPTED.into_response(),
         Err(r) => r,
     }
 }
 
-/// `server-shell [--journal <file>]`.
-fn journal_path() -> io::Result<Option<PathBuf>> {
-    let mut args = std::env::args_os().skip(1);
-    match (args.next(), args.next(), args.next()) {
-        (None, _, _) => Ok(None),
-        (Some(flag), Some(path), None) if flag == "--journal" => Ok(Some(path.into())),
-        (Some(_), _, _) => Err(io::Error::other("usage: server-shell [--journal <file>]")),
+// ─────────────── Command line ───────────────
+
+const USAGE: &str = "usage: server-shell [--journal <file>]
+       server-shell replay <log> [--from <journal>] [--emit-test <line>]";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    /// Serve HTTP, optionally persisted to a journal.
+    Serve { journal: Option<PathBuf> },
+    /// Replay a request log (`replay.rs`).
+    Replay {
+        log: PathBuf,
+        from: Option<PathBuf>,
+        emit_test: Option<usize>,
+    },
+}
+
+fn cli(args: Vec<OsString>) -> Option<Cli> {
+    let mut args = args.into_iter();
+    match args.next() {
+        None => Some(Cli::Serve { journal: None }),
+        Some(flag) if flag == "--journal" => match (args.next(), args.next()) {
+            (Some(path), None) => Some(Cli::Serve {
+                journal: Some(path.into()),
+            }),
+            (None | Some(_), _) => None,
+        },
+        Some(sub) if sub == "replay" => {
+            let log = args.next()?.into();
+            let (mut from, mut emit_test) = (None, None);
+            while let Some(flag) = args.next() {
+                let value = args.next()?;
+                if flag == "--from" && from.is_none() {
+                    from = Some(value.into());
+                } else if flag == "--emit-test" && emit_test.is_none() {
+                    emit_test = Some(value.to_str()?.parse().ok()?);
+                } else {
+                    return None;
+                }
+            }
+            Some(Cli::Replay {
+                log,
+                from,
+                emit_test,
+            })
+        }
+        Some(_) => None,
     }
 }
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
-    tracing_subscriber::fmt().json().flatten_event(true).init();
+/// Writes `text` as one line and ends with `code` (or a failure, if the line cannot be written).
+fn report(code: ExitCode, mut out: impl Write, text: &str) -> ExitCode {
+    if writeln!(out, "{text}").is_ok() {
+        code
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
+fn run_replay(log: &FsPath, from: Option<&FsPath>, emit_test: Option<usize>) -> ExitCode {
+    let restored = match from {
+        Some(journal) => replay::from_journal(journal),
+        None => Ok(replay::empty()),
+    };
+    let opened = restored.and_then(|start| Ok((start, File::open(log)?)));
+    let (start, file) = match opened {
+        Ok(opened) => opened,
+        Err(e) => return report(ExitCode::FAILURE, io::stderr(), &format!("replay: {e}")),
+    };
+    match replay::replay(BufReader::new(file), start, GIT_SHA, emit_test) {
+        Ok(Report::Replayed(counts)) => report(
+            ExitCode::SUCCESS,
+            io::stdout(),
+            &format!(
+                "replayed with build {GIT_SHA}: every line as logged ({} requests decided, {} reads answered, {} refused at the border with nothing to replay)",
+                counts.commands, counts.queries, counts.refused
+            ),
+        ),
+        Ok(Report::Test(test)) => report(ExitCode::SUCCESS, io::stdout(), &test),
+        Err(e) => report(ExitCode::FAILURE, io::stderr(), &format!("replay: {e}")),
+    }
+}
+
+async fn serve(journal: Option<&FsPath>) -> io::Result<()> {
     // Demo sessions. Real app: issue tokens at login, store only hashes.
     let mut sessions = Sessions::default();
     sessions.insert(Secret::new("alice-token".to_owned()), UserId::from_raw(1));
     sessions.insert(Secret::new("bob-token".to_owned()), UserId::from_raw(2));
 
-    let store = match journal_path()? {
-        Some(path) => open_journal(&path)?,
-        None => Store::default(),
+    let (ledger, journal) = match journal {
+        Some(path) => journal::open_journal(path)?,
+        None => (Ledger::default(), journal::Journal::default()),
     };
     let app: Shared = Arc::new(App {
         sessions,
-        store: Mutex::new(store),
+        store: Mutex::new(Store::new(ledger, journal, Sink::Stdout)),
     });
 
     let router = Router::new()
@@ -560,30 +419,44 @@ async fn main() -> io::Result<()> {
     axum::serve(listener, router).await
 }
 
+#[tokio::main]
+async fn main() -> ExitCode {
+    // Diagnostics go to stderr; stdout is the request log, one JSON line per request.
+    tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_writer(io::stderr)
+        .init();
+    match cli(std::env::args_os().skip(1).collect()) {
+        Some(Cli::Serve { journal }) => match serve(journal.as_deref()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => report(
+                ExitCode::FAILURE,
+                io::stderr(),
+                &format!("server-shell: {e}"),
+            ),
+        },
+        Some(Cli::Replay {
+            log,
+            from,
+            emit_test,
+        }) => run_replay(&log, from.as_deref(), emit_test),
+        None => report(ExitCode::from(2), io::stderr(), USAGE),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
+    use crate::testing::{ALICE, BOB, app_with, journal_file, log_of, request, with_authorization};
     use std::collections::BTreeSet;
+    use std::fs::OpenOptions;
     use std::thread;
 
     fn sessions() -> Sessions {
         let mut sessions = Sessions::default();
         sessions.insert(Secret::new("alice-token".to_owned()), UserId::from_raw(1));
         sessions
-    }
-
-    fn with_authorization(value: &[u8]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_bytes(value).unwrap());
-        headers
-    }
-
-    fn user(actor: &Actor) -> Option<UserId> {
-        match actor {
-            Actor::User(a) => Some(a.user()),
-            Actor::Guest => None,
-        }
     }
 
     #[test]
@@ -595,7 +468,7 @@ mod tests {
             b"BEARER alice-token",
         ] {
             assert_eq!(
-                user(&authenticate(&s, &with_authorization(header))),
+                user_of(&authenticate(&s, &with_authorization(header))),
                 Some(UserId::from_raw(1)),
                 "{header:?}"
             );
@@ -606,7 +479,7 @@ mod tests {
     fn everything_else_is_a_guest() {
         let s = sessions();
         assert_eq!(
-            user(&authenticate(&s, &HeaderMap::new())),
+            user_of(&authenticate(&s, &HeaderMap::new())),
             None,
             "no header"
         );
@@ -619,40 +492,50 @@ mod tests {
             b"Bearer alice-token\xff", // not visible ASCII
         ] {
             assert_eq!(
-                user(&authenticate(&s, &with_authorization(header))),
+                user_of(&authenticate(&s, &with_authorization(header))),
                 None,
                 "{header:?}"
             );
         }
     }
 
-    // ─────────────── The store under concurrency, and its journal ───────────────
-
-    const ALICE: &str = "alice-token";
-    const BOB: &str = "bob-token";
-
-    fn app_with(store: Store) -> App {
-        let mut sessions = Sessions::default();
-        sessions.insert(Secret::new(ALICE.to_owned()), UserId::from_raw(1));
-        sessions.insert(Secret::new(BOB.to_owned()), UserId::from_raw(2));
-        App {
-            sessions,
-            store: Mutex::new(store),
+    #[test]
+    fn the_command_line_names_serve_or_replay() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(cli(args(&[])), Some(Cli::Serve { journal: None }), "serve");
+        assert_eq!(
+            cli(args(&["--journal", "j"])),
+            Some(Cli::Serve {
+                journal: Some("j".into())
+            }),
+            "serve with a journal"
+        );
+        assert_eq!(
+            cli(args(&["replay", "l", "--emit-test", "3", "--from", "j"])),
+            Some(Cli::Replay {
+                log: "l".into(),
+                from: Some("j".into()),
+                emit_test: Some(3)
+            }),
+            "replay"
+        );
+        for wrong in [
+            &["--journal"][..],
+            &["replay"],
+            &["replay", "l", "--emit-test", "x"],
+            &["replay", "l", "--from"],
+            &["replay", "l", "--from", "a", "--from", "b"],
+            &["serve"],
+        ] {
+            assert_eq!(cli(args(wrong)), None, "{wrong:?}");
         }
     }
 
-    fn request(token: &str, key: u128) -> HeaderMap {
-        let mut headers = with_authorization(format!("Bearer {token}").as_bytes());
-        headers.insert(
-            "idempotency-key",
-            HeaderValue::from_str(&format!("{key:032x}")).unwrap(),
-        );
-        headers
-    }
+    // ─────────────── The store under concurrency, its journal and its log ───────────────
 
-    fn create_cmd(title: &str) -> UserCmd {
-        UserCmd::Create {
-            title: Untrusted::new(title.to_owned()).parse().unwrap(),
+    fn create_cmd(title: &str) -> RawCmd {
+        RawCmd::Create {
+            title: title.to_owned(),
         }
     }
 
@@ -671,7 +554,8 @@ mod tests {
         match ask(
             app,
             &with_authorization(format!("Bearer {token}").as_bytes()),
-            Query::MyTodos,
+            "GET /todos",
+            RawQuery::MyTodos,
         ) {
             Ok(View::Todos(items)) => items
                 .iter()
@@ -681,20 +565,12 @@ mod tests {
         }
     }
 
-    /// A fresh journal file for one test.
-    fn journal_file(name: &str) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("zdack-journal-{name}-{}.jsonl", std::process::id()));
-        let _ignored = std::fs::remove_file(&path);
-        path
-    }
-
-    fn read_journal(path: &FsPath) -> Vec<Entry> {
+    fn read_journal(path: &FsPath) -> Vec<server_core::Entry> {
         std::fs::read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| {
-                serde_json::from_str::<StoredEntry>(line)
+                serde_json::from_str::<journal::StoredEntry>(line)
                     .unwrap()
                     .parse()
                     .unwrap()
@@ -718,36 +594,26 @@ mod tests {
 
     /// `threads` threads at once: each sends the same create (one key), its own create, a
     /// complete (even threads) or a delete (odd threads) of `target`, and bob's delete of it.
-    fn race(app: &App, threads: u128, target: TodoId) -> Vec<Raced> {
+    fn race(app: &App, threads: u128, target: u32) -> Vec<Raced> {
         thread::scope(|scope| {
             let handles: Vec<_> = (0..threads)
                 .map(|t| {
                     scope.spawn(move || {
                         let deletes = t % 2 == 1;
                         let cmd = if deletes {
-                            UserCmd::Delete { id: target }
+                            RawCmd::Delete { id: target }
                         } else {
-                            UserCmd::Complete { id: target }
+                            RawCmd::Complete { id: target }
                         };
-                        let bob_deletes = UserCmd::Delete { id: target };
+                        let bob_deletes = RawCmd::Delete { id: target };
+                        let send =
+                            |token, key, raw| status(run(app, &request(token, key), "", raw));
                         Raced {
                             deletes,
-                            shared: status(run(app, &request(ALICE, 100), create_cmd("shared"))),
-                            own: status(run(
-                                app,
-                                &request(ALICE, t.saturating_add(200)),
-                                create_cmd("own"),
-                            )),
-                            conflicting: status(run(
-                                app,
-                                &request(ALICE, t.saturating_add(300)),
-                                cmd,
-                            )),
-                            foreign: status(run(
-                                app,
-                                &request(BOB, t.saturating_add(400)),
-                                bob_deletes,
-                            )),
+                            shared: send(ALICE, 100, create_cmd("shared")),
+                            own: send(ALICE, t.saturating_add(200), create_cmd("own")),
+                            conflicting: send(ALICE, t.saturating_add(300), cmd),
+                            foreign: send(BOB, t.saturating_add(400), bob_deletes),
                         }
                     })
                 })
@@ -757,11 +623,12 @@ mod tests {
     }
 
     /// The journal holds every key at most once, and nothing touches `target` after its delete.
-    fn check_journal(journal: &[Entry], target: TodoId) {
+    fn check_journal(journal: &[server_core::Entry], target: u32) {
         let keys: BTreeSet<_> = journal.iter().map(|e| e.key).collect();
         assert_eq!(keys.len(), journal.len(), "every key is journaled once");
+        let is_target = |id: &domain::TodoId| id.get() == target;
         let touches = |k: &EventKind| match k {
-            EventKind::Completed { id, .. } | EventKind::Deleted { id, .. } => *id == target,
+            EventKind::Completed { id, .. } | EventKind::Deleted { id, .. } => is_target(id),
             EventKind::Created { .. } | EventKind::Logged { .. } | EventKind::KeyUsed { .. } => {
                 false
             }
@@ -769,23 +636,24 @@ mod tests {
         let mut after_delete = journal
             .iter()
             .flat_map(|e| &e.events)
-            .skip_while(|k| !matches!(k, EventKind::Deleted { id, .. } if *id == target))
+            .skip_while(|k| !matches!(k, EventKind::Deleted { id, .. } if is_target(id)))
             .skip(1);
         assert!(!after_delete.any(touches), "nothing happens after a delete");
     }
 
     /// N threads at once against the real store, with duplicate and conflicting requests.
     /// Afterwards: one create for the shared key, unique IDs, exactly one winning delete, nothing
-    /// done to the todo after it, bob refused every time, and the journal restores to a ledger
-    /// that answers the same. ("tested": one schedule per run; every interleaving of two
-    /// requests is model-checked in `server-core`.)
+    /// done to the todo after it, bob refused every time, the journal restores to a ledger that
+    /// answers the same, and the request log replays: its order is the commit order. ("tested":
+    /// one schedule per run; every interleaving of two requests is model-checked in
+    /// `server-core`, F6 and F7.)
     #[test]
     fn concurrent_conflicting_and_duplicate_requests_keep_the_spec() {
         let path = journal_file("concurrent");
-        let app = app_with(open_journal(&path).unwrap());
-        let first = run(&app, &request(ALICE, 1), create_cmd("first")).unwrap();
+        let app = app_with(journal::open_journal(&path).unwrap());
+        let first = run(&app, &request(ALICE, 1), "", create_cmd("first")).unwrap();
         let target = created_id(&first).unwrap();
-        let raced = race(&app, 8, todo_id(target));
+        let raced = race(&app, 8, target);
 
         let shared: Vec<u32> = raced
             .iter()
@@ -812,7 +680,7 @@ mod tests {
             .filter(|r| r.deletes && r.conflicting.is_ok())
             .count();
         assert_eq!(deletes_won, 1, "one delete wins, the others find nothing");
-        check_journal(&read_journal(&path), todo_id(target));
+        check_journal(&read_journal(&path), target);
 
         let listed = todos_of(&app, ALICE);
         let ids_left: Vec<u32> = ids.into_iter().filter(|id| *id != target).collect();
@@ -822,13 +690,20 @@ mod tests {
             "every created todo but the deleted one"
         );
 
-        let restored = app_with(open_journal(&path).unwrap());
+        let restored = app_with(journal::open_journal(&path).unwrap());
         assert_eq!(
             todos_of(&restored, ALICE),
             listed,
             "the journal restores alice's"
         );
         assert_eq!(todos_of(&restored, BOB), todos_of(&app, BOB), "and bob's");
+
+        let log = log_of(&app);
+        assert_eq!(
+            replay::replay(log.as_bytes(), replay::empty(), GIT_SHA, None).map(|_| ()),
+            Ok(()),
+            "the log of racing requests replays"
+        );
         let _ignored = std::fs::remove_file(&path);
     }
 
@@ -837,8 +712,8 @@ mod tests {
     #[test]
     fn a_forged_journal_line_does_not_restore() {
         let path = journal_file("forged");
-        let app = app_with(open_journal(&path).unwrap());
-        let first = run(&app, &request(ALICE, 1), create_cmd("mine")).unwrap();
+        let app = app_with(journal::open_journal(&path).unwrap());
+        let first = run(&app, &request(ALICE, 1), "", create_cmd("mine")).unwrap();
         let id = created_id(&first).unwrap();
         drop(app);
 
@@ -850,7 +725,7 @@ mod tests {
         writeln!(file, "{forged}").unwrap();
         drop(file);
 
-        let refused = open_journal(&path).map(|_| ()).unwrap_err();
+        let refused = journal::open_journal(&path).map(|_| ()).unwrap_err();
         assert_eq!(refused.to_string(), "journal line 2: Rejected(NotFound)");
         let _ignored = std::fs::remove_file(&path);
     }

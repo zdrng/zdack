@@ -9,6 +9,7 @@
 //! write: ledger.transact(|tx| { let d = tx.decide(&envelope); tx.commit(d, persist) })
 //! read:  ledger.query(&query_envelope)
 //! boot:  Ledger::restore(stored_journal)
+//! replay: ledger.rerun().command(key, &claim, persist)   (a request log, line by line)
 //! ```
 //!
 //! Complete mediation: every write and every read goes through the core. A shell cannot
@@ -29,12 +30,14 @@ pub mod read;
 pub mod spec;
 
 #[cfg(test)]
+mod incident;
+#[cfg(test)]
 mod model_check;
 #[cfg(kani)]
 mod proofs;
 
 pub use auth::{Actor, Authenticated, Sessions};
-pub use ledger::{Claim, Decision, Divergence, Entry, Ledger, RestoreError, Tx};
+pub use ledger::{Claim, Decision, Divergence, Entry, Ledger, Rerun, RestoreError, Tx};
 pub use logic::{DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd};
 pub use model::State;
 pub use read::{Load, Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, needs};

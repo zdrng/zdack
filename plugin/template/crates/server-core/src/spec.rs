@@ -36,9 +36,16 @@
 //!
 //! Restore: a journal entry is judged by `check_replay` (P11) like a commit, and the journal of
 //! every commit must restore to the current state (F6).
+//!
+//! Replay: the request log records every request that reached the core, accepted or not, in
+//! commit order. Rerunning it from the initial state must give every request the outcome the log
+//! records and end in the current state (F7). So the log order is the commit order, and what a
+//! log line records of a request (its key and its claim) is everything `decide` depends on.
 
-use crate::ledger::{Divergence, Entry};
-use crate::logic::{Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all};
+use crate::ledger::{Claim, Divergence, Entry};
+use crate::logic::{
+    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all,
+};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
 use alloc::vec;
@@ -55,6 +62,41 @@ pub type Decide = fn(&State, &Envelope) -> Outcome;
 /// The shape of restoring one journal entry onto a state: the state after, or why the entry
 /// is refused. So the spec can judge broken restores too.
 pub type Replay = fn(State, &Entry) -> Result<State, Divergence>;
+
+/// The shape of rerunning one logged request on a state: its claim, with its key, decided and
+/// committed again. It sees what the log records of the input, never the logged outcome.
+pub type RerunStep = fn(State, IdempotencyKey, &Claim) -> (State, Outcome);
+
+/// One request as the request log records it: its key, its claim (who asked for what, without
+/// the proof of login) and what the core decided, as plain data.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Logged {
+    /// The request's idempotency key.
+    pub key: IdempotencyKey,
+    /// Who asked for what.
+    pub claim: Claim,
+    /// The events the core decided, or why it refused.
+    pub outcome: Result<Vec<EventKind>, DecideError>,
+}
+
+impl Logged {
+    /// The log line of a request the core decided as `out`.
+    #[must_use]
+    pub fn of(env: &Envelope, out: &Outcome) -> Self {
+        Self {
+            key: env.key,
+            claim: Claim::of(&env.request),
+            outcome: logged(out),
+        }
+    }
+}
+
+/// An outcome as plain data, the way a log records it.
+fn logged(out: &Outcome) -> Result<Vec<EventKind>, DecideError> {
+    out.as_ref()
+        .map(|events| events.iter().map(|e| e.kind().clone()).collect())
+        .map_err(|e| *e)
+}
 
 /// The result of `query`.
 pub type Answer = Result<View, QueryError>;
@@ -301,6 +343,27 @@ pub fn journal_restores(replay: Replay, journal: &[Entry], s: &State) -> bool {
         .iter()
         .try_fold(State::default(), replay)
         .is_ok_and(|restored| restored == *s)
+}
+
+/// F7 – The request log replays: rerunning every logged request in log order, from the initial
+/// state, as its claim with its key, gives each one the outcome the log records, and ends in the
+/// current state. (A log written out of commit order, or one that leaves out something `decide`
+/// depends on, does not.)
+#[must_use]
+pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> bool {
+    log.iter()
+        .try_fold(State::default(), |state, line| {
+            rerun_line(rerun, state, line)
+        })
+        .is_some_and(|replayed| replayed == *s)
+}
+
+/// One step of F7: `line` rerun on `replayed`, the state the log before it reran to. The state
+/// after, or `None` when the rerun outcome is not the one the line records.
+#[must_use]
+pub fn rerun_line(rerun: RerunStep, replayed: State, line: &Logged) -> Option<State> {
+    let (after, outcome) = rerun(replayed, line.key, &line.claim);
+    (logged(&outcome) == line.outcome).then_some(after)
 }
 
 // ───────────── Frame: what each step may change ─────────────

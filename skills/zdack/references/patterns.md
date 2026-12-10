@@ -265,6 +265,12 @@ impl Ledger {
     pub fn transact<R>(&mut self, work: impl for<'tx> FnOnce(Tx<'tx>) -> R) -> R;   // writes (pattern 20)
     pub fn query(&self, q: &QueryEnvelope) -> Result<View, QueryError>;            // reads
     pub fn restore(journal: impl IntoIterator<Item = Entry>) -> Result<Ledger, RestoreError>;
+    pub fn rerun(self) -> Rerun;                    // given up by value, to replay a request log
+}
+impl Rerun {                                         // no way back to a Ledger
+    pub fn command<E>(&mut self, key: IdempotencyKey, claim: &Claim,
+                      persist: impl FnOnce(&Entry) -> Result<(), E>) -> Result<Outcome, E>; // transact/decide/commit
+    pub fn query(&self, reader: UserId, query: Query) -> Result<View, QueryError>;
 }
 
 pub type Decide = fn(&State, &Envelope) -> Outcome;
@@ -274,6 +280,8 @@ pub type Ask = fn(&State, &QueryEnvelope) -> Answer;
 pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'static str>;
 pub type Replay = fn(State, &Entry) -> Result<State, Divergence>;
 pub fn check_replay(replay: Replay, before: &State, entry: &Entry) -> Result<(), &'static str>;
+pub type RerunStep = fn(State, IdempotencyKey, &Claim) -> (State, Outcome);
+pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> bool;     // F7
 ```
 
 `check_step` is `decide` on `before`, committed onto `before`, judged by `check_commit`; `check_commit` judges any commit against the state it lands on, which is how atomicity is checked (pattern 20). `decide`, `apply` and `query` are crate-private: the spec and the model checker call them directly, shells go through the `Ledger`.
@@ -295,7 +303,7 @@ fn spec_has_teeth() {
 
 `frame_has_teeth` does the same for side effects: each broken implementation does what was asked plus one change the spec does not name, and must be caught by that command's frame property (pattern 21).
 
-Two more explorations check the commit path and the journal (pattern 20): two clients' requests interleaved against the real ledger and against a non-atomic store, and every real or forged journal entry against restore. `testkit::assert_caught_by(name, "P4", …)` asserts that a broken implementation is caught by the intended property, not by accident.
+Two more explorations check the commit path, the journal and the request log (pattern 20): two clients' requests interleaved against the real ledger, a non-atomic store and a store that logs after unlocking, and every real or forged journal entry against restore. `testkit::assert_caught_by(name, "P4", …)` asserts that a broken implementation is caught by the intended property, not by accident.
 
 Add explicit boundary tests for values the small world never reaches (`u32::MAX`, maximum lengths) and Kani harnesses for whole value ranges. Kani proves value-level lemmas (the counter arithmetic, extracted into its own function), not whole steps over the state: see "Kani in practice" in `tooling.md`.
 
@@ -501,12 +509,16 @@ Why each part is needed:
 - Concurrency model: two clients, each request in two steps (it arrives, it is committed), every interleaving explored. The real ledger store decides inside `transact`, so its decision is always on the state the commit lands on; it passes. A deliberately non-atomic store (decide on arrival, commit later onto the then-current state) is caught in `a_non_atomic_store_is_caught`: by P4 (lost update), P8 (a key used twice) and P3 (a complete after a delete), each asserted with `assert_caught_by`.
 - After every step the journal must restore to the state: **F6** `journal_restores`. A restore that refuses everything is caught by F6.
 - Restore model: every real or forged entry of a small world, in every state restore can reach, judged by `check_replay`: **P11** `restore_applies_stored` (it applies exactly what the entry stores) plus every property of `check_commit` for the claimed request. A restore that trusts the storage is caught; one that re-decides but applies its own events instead of the stored ones is caught by P11.
-- Kani: `a_journal_claim_names_exactly_the_decided_request` (for every user and todo ID, the journaled claim names the requester and the command, and restore rebuilds that request).
+- Kani: `a_journal_claim_names_exactly_the_decided_request` (for every user and todo ID, the journaled claim names the requester and the command, and restore rebuilds that request). The request log records the same `Claim::of`.
 - Shell, **tested**: N threads send duplicate and conflicting requests to the real store; afterwards one create per key, unique IDs, one winning delete, nothing after it, every foreign request refused, and the journal file restores to a ledger that answers the same. A forged journal line stops the start.
+
+**The request log and replay.** The journal holds what was accepted; the request log holds every request that reached the core, accepted or not, as `Logged { key, claim, outcome }`, written in the same lock as the commit. `Ledger::rerun(self) -> Rerun` gives a ledger up by value (no `Clone`, no way back: trybuild `rerun_serves`), and `Rerun::command(key, &claim, persist)` decides and commits each logged request again through `transact`/`decide`/`commit`; `persist` fails for a line logged as not persisted, as it did. So replay is the production path, and a claim taken from a log never changes a ledger that serves requests.
+- **F7** `log_replays`: rerunning the log from the initial state gives every line its logged outcome and ends in the current state. The concurrency model folds each line into what the log reruns to (`rerun_line`) and checks F7 whenever nothing is in flight. A store that writes the log line after releasing the lock is caught by F7 (two racing creates log their IDs the other way round), and so is a rerun that does not use the logged key (a logged retry is carried out again).
+- Shell, **tested**: every logged line reads back through the border's parsers to the same key and claim (property test), random sessions replay, the log of N racing threads replays, a changed outcome is reported at its line, a line of another build is refused (`operations.md`, sections 3 and 6).
 
 **With a database** the shape is the same: facts are loaded only through a transaction, events written only through the same transaction, and `commit(self)` consumes it (`operations.md`, section 9). That the decision is bound to its transaction is guaranteed by types; that the database isolates the transaction (isolation level, `SELECT … FOR UPDATE`, optimistic versions, a `UNIQUE` key on the idempotency key) is outside the proof and stays **tested**.
 
-**Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal format in the shell (the exhaustive matches show where), and the journal is persisted before the commit applies.
+**Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`, replay through `Ledger::rerun`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal and log format and its `--emit-test` rendering in the shell (the exhaustive matches show where), and the journal is persisted before the commit applies.
 
 What this does not cover: a shell can drop its ledger and start from `Ledger::default()` (a reset), or skip persisting; the core cannot tell that memory or a disk went away. A reset that keeps writing to the old journal is caught at the next start as soon as the second history disagrees with the first (an ID issued again: `OtherEvents`; a key used again: `Retry`); durability itself is the storage's and tested.
 
