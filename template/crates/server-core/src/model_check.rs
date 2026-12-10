@@ -1,12 +1,13 @@
 //! Exhaustive, bounded model checking of the specification.
 //!
-//! The world: 2 users + a guest, 3 todo IDs, 6 idempotency keys, up to 6 steps deep.
+//! The world: 2 users + a guest, 3 todo IDs, 3 idempotency keys per requester, up to 6 steps
+//! deep.
 //! Every reachable state is visited and every possible request and every possible query is
 //! checked in it. Within these bounds this is exhaustive, not random.
 //!
 //! Two more worlds: two clients whose requests interleave (arrive, then commit) against a store
-//! (3 keys × 6 conflicting requests, either client may send any of them, 8 steps deep), and
-//! every real or forged journal entry of a small world (1911 of them) against restore.
+//! (6 conflicting requests with two keys each, either client may send any of them, 8 steps
+//! deep), and every real or forged journal entry of a small world against restore.
 
 use crate::auth::{Actor, Authenticated, Sessions};
 use crate::ledger::{Claim, Divergence, Entry, Ledger, replay};
@@ -15,13 +16,16 @@ use crate::logic::{
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
-use crate::spec::{self, Answer, Ask, Decide, Outcome, Replay};
+use crate::spec::{self, Answer, Ask, Decide, Outcome, Replay, Step};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use domain::{IdempotencyKey, Secret, Title, TodoId, Untrusted, UserId};
-use testkit::{Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore};
+use testkit::{
+    Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore,
+    noninterference, reachable,
+};
 
 const USERS: [UserId; 2] = [UserId::from_raw(1), UserId::from_raw(2)];
 const IDS: [TodoId; 3] = [
@@ -29,13 +33,12 @@ const IDS: [TodoId; 3] = [
     TodoId::from_raw(1),
     TodoId::from_raw(2),
 ];
-const KEYS: [IdempotencyKey; 6] = [
+/// Each requester's keys: keys are per requester, so the same three serve the guests and both
+/// users, and one requester's use of a key meets another's use of the same key.
+const KEYS: [IdempotencyKey; 3] = [
     IdempotencyKey::from_raw(1),
     IdempotencyKey::from_raw(2),
     IdempotencyKey::from_raw(3),
-    IdempotencyKey::from_raw(4),
-    IdempotencyKey::from_raw(5),
-    IdempotencyKey::from_raw(6),
 ];
 const BOUNDS: Bounds = Bounds {
     max_depth: 6,
@@ -171,7 +174,10 @@ fn broken_permissive(s: &State, env: &Envelope) -> Outcome {
     };
     Ok(vec![
         Event::new(event),
-        Event::new(EventKind::KeyUsed { key: env.key }),
+        Event::new(EventKind::KeyUsed {
+            actor: me,
+            key: env.key,
+        }),
     ])
 }
 
@@ -308,7 +314,10 @@ fn broken_completes_siblings(s: &State, env: &Envelope) -> Outcome {
 /// nothing but its key, so a retry later is silently a no-op.
 fn broken_swallows_refusal(s: &State, env: &Envelope) -> Outcome {
     match decide(s, env) {
-        Err(DecideError::NotFound) => Ok(vec![Event::new(EventKind::KeyUsed { key: env.key })]),
+        Err(DecideError::NotFound) => Ok(vec![Event::new(EventKind::KeyUsed {
+            actor: env.request.actor(),
+            key: env.key,
+        })]),
         other @ (Ok(_) | Err(DecideError::IdSpaceExhausted)) => other,
     }
 }
@@ -338,7 +347,7 @@ fn broken_apply_counts_requests(s: State, e: &Event) -> State {
 fn store_keeps_refused_key(s: &State, env: &Envelope) -> (Outcome, State) {
     let (out, mut after) = decided_and_applied_by(apply, s, env);
     if out.is_err() {
-        after.used_keys.insert(env.key);
+        after.used_keys.insert((env.request.actor(), env.key));
     }
     (out, after)
 }
@@ -397,6 +406,453 @@ fn overfetching_shell(s: &State, q: &QueryEnvelope) -> Answer {
 #[test]
 fn over_fetching_is_caught_by_the_core() {
     let _stats = assert_holds(check_with(decide, overfetching_shell));
+}
+
+// ───────────── Noninterference: two runs, one observer ─────────────
+// N1 pairs every two reachable states that are the same for an observer (`spec::seen_by`) and
+// runs the same acts of the observer in both: every request and query, every request followed by
+// a query, and every request followed by a create. N2 runs two worlds side by side: the observer
+// acts in both, other users and guests act in both, in one, or in the other. The world adds a
+// second title, so other users' todos differ in title too.
+
+const OBSERVERS: [spec::Observer; 3] = [None, Some(USERS[0]), Some(USERS[1])];
+
+/// With two keys per requester at most six requests are accepted, so depth 6 reaches every state
+/// of the N1 world (2,368; a seventh step adds none).
+const NI_BOUNDS: Bounds = Bounds {
+    max_depth: 6,
+    max_states: 200_000,
+};
+
+fn titled(text: &str) -> Title {
+    Untrusted::new(text.to_owned()).parse().unwrap()
+}
+
+/// Every request of `who` (`None` = a guest) with every key, creates with both titles.
+fn requests_of(who: spec::Observer, ids: &[TodoId]) -> Vec<Request> {
+    let Some(user) = who else {
+        return vec![guest_log()];
+    };
+    let a = || Authenticated::assume(user);
+    let mut reqs = vec![
+        Request::User(a(), UserCmd::Create { title: title() }),
+        Request::User(a(), UserCmd::Create { title: titled("u") }),
+        Request::User(
+            a(),
+            UserCmd::Log {
+                message: "hi".into(),
+            },
+        ),
+    ];
+    for id in ids {
+        reqs.push(Request::User(a(), UserCmd::Complete { id: *id }));
+        reqs.push(Request::User(a(), UserCmd::Delete { id: *id }));
+    }
+    reqs
+}
+
+fn with_keys(requests: &[Request], keys: &[IdempotencyKey]) -> Vec<Envelope> {
+    keys.iter()
+        .flat_map(|key| {
+            requests.iter().map(|request| Envelope {
+                key: *key,
+                request: request.clone(),
+            })
+        })
+        .collect()
+}
+
+fn queries_of(who: spec::Observer, ids: &[TodoId]) -> Vec<QueryEnvelope> {
+    let Some(user) = who else {
+        return vec![]; // a guest reads nothing (guaranteed by types)
+    };
+    let reader = || Authenticated::assume(user);
+    let mut queries = vec![QueryEnvelope {
+        reader: reader(),
+        query: Query::MyTodos,
+    }];
+    for id in ids {
+        queries.push(QueryEnvelope {
+            reader: reader(),
+            query: Query::Todo { id: *id },
+        });
+    }
+    queries
+}
+
+/// What `who` does in N1: every request (with every key) and query, and every request followed
+/// by a query or by a create (what the next ID says after it). A guest logs, twice.
+fn probes_of(who: spec::Observer) -> Vec<Vec<spec::Act>> {
+    let requests: Vec<spec::Act> = with_keys(&requests_of(who, &IDS), &KEYS)
+        .into_iter()
+        .map(spec::Act::Request)
+        .collect();
+    let queries: Vec<spec::Act> = queries_of(who, &IDS)
+        .into_iter()
+        .map(spec::Act::Query)
+        .collect();
+    let create = match who {
+        Some(user) => Request::User(
+            Authenticated::assume(user),
+            UserCmd::Create { title: title() },
+        ),
+        None => guest_log(),
+    };
+    let creates: Vec<spec::Act> = with_keys(&[create], &KEYS)
+        .into_iter()
+        .map(spec::Act::Request)
+        .collect();
+    let mut probes: Vec<Vec<spec::Act>> = requests
+        .iter()
+        .chain(&queries)
+        .map(|a| vec![a.clone()])
+        .collect();
+    for first in &requests {
+        for then in queries.iter().chain(&creates) {
+            probes.push(vec![first.clone(), then.clone()]);
+        }
+    }
+    probes
+}
+
+/// Every request of everyone in the N1 world, with two keys per requester: the probes' third
+/// key is fresh in every state.
+fn ni_envelopes() -> Vec<Envelope> {
+    let requests: Vec<Request> = OBSERVERS
+        .iter()
+        .flat_map(|who| requests_of(*who, &IDS))
+        .collect();
+    with_keys(&requests, &KEYS[..2])
+}
+
+/// An implementation's `decide`, committed with the real `apply`.
+fn decided_by(decide: Decide, s: &State, env: &Envelope) -> (Outcome, State) {
+    let out = decide(s, env);
+    let after = match &out {
+        Ok(events) => apply_all(s.clone(), events),
+        Err(_) => s.clone(),
+    };
+    (out, after)
+}
+
+/// The real implementation, as a whole step.
+fn real_step(s: &State, env: &Envelope) -> (Outcome, State) {
+    decided_by(decide, s, env)
+}
+
+/// N1 over every pair of reachable states that are the same for an observer, for every observer.
+fn check_noninterference(step: Step, ask: Ask) -> Result<Stats, Failure<State, Envelope>> {
+    let worlds = reachable(State::default(), &ni_envelopes(), NI_BOUNDS, |s, env| {
+        step(s, env).1
+    })?;
+    let mut total = Stats {
+        states: worlds.len(),
+        transitions: 0,
+    };
+    for observer in OBSERVERS {
+        let stats = noninterference(
+            &worlds,
+            &probes_of(observer),
+            |s| spec::seen_by(s, observer),
+            |s, acts| spec::told(step, ask, s, acts),
+            |left, told_left, right, told_right| {
+                spec::check_noninterference(observer, (left, told_left), (right, told_right))
+                    .map_err(Into::into)
+            },
+        )?;
+        total.transitions = total.transitions.saturating_add(stats.transitions);
+    }
+    Ok(total)
+}
+
+#[test]
+fn what_one_user_is_told_never_depends_on_anothers_data() {
+    let stats = assert_holds(check_noninterference(real_step, query));
+    #[expect(
+        clippy::print_stdout,
+        reason = "shows the size of the explored state space"
+    )]
+    {
+        println!(
+            "OK: {} reachable states, {} pairs of runs compared",
+            stats.states, stats.transitions
+        );
+    }
+}
+
+/// Two runs side by side: N2.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Runs {
+    left: State,
+    right: State,
+    /// What `D…` released was the same in both runs at every step of the observer so far. Then
+    /// every earlier step told the observer the same (or the check failed there), so each step is
+    /// judged on its own. Once it differed, N2 claims nothing more for these runs.
+    comparable: bool,
+}
+
+/// One turn of the two runs.
+#[derive(Clone, Debug)]
+enum Turn {
+    /// The observer acts, in both runs.
+    Observer(spec::Act),
+    /// Someone else acts in both runs.
+    Both(Envelope),
+    /// Someone else acts in the left run only.
+    Left(Envelope),
+    /// Someone else acts in the right run only.
+    Right(Envelope),
+}
+
+const N2_BOUNDS: Bounds = Bounds {
+    max_depth: 5,
+    max_states: 400_000,
+};
+
+/// The N2 world: the first user observes; the second user and the guests act around them.
+/// Two todo IDs and two keys per requester.
+fn turns() -> Vec<Turn> {
+    let ids = [IDS[0], IDS[1]];
+    let keys = [KEYS[0], KEYS[1]];
+    let me = Some(USERS[0]);
+    let mut turns: Vec<Turn> = with_keys(&requests_of(me, &ids), &keys)
+        .into_iter()
+        .map(|env| Turn::Observer(spec::Act::Request(env)))
+        .chain(
+            queries_of(me, &ids)
+                .into_iter()
+                .map(|q| Turn::Observer(spec::Act::Query(q))),
+        )
+        .collect();
+    let others: Vec<Request> = requests_of(Some(USERS[1]), &ids)
+        .into_iter()
+        .chain(requests_of(None, &ids))
+        .collect();
+    for env in with_keys(&others, &keys) {
+        turns.push(Turn::Both(env.clone()));
+        turns.push(Turn::Left(env.clone()));
+        turns.push(Turn::Right(env));
+    }
+    turns
+}
+
+fn take_turn(step: Step, runs: &Runs, turn: &Turn) -> Runs {
+    let (left, right) = match turn {
+        Turn::Observer(spec::Act::Request(env)) | Turn::Both(env) => {
+            (step(&runs.left, env).1, step(&runs.right, env).1)
+        }
+        Turn::Observer(spec::Act::Query(_)) => (runs.left.clone(), runs.right.clone()),
+        Turn::Left(env) => (step(&runs.left, env).1, runs.right.clone()),
+        Turn::Right(env) => (runs.left.clone(), step(&runs.right, env).1),
+    };
+    let comparable = match turn {
+        Turn::Observer(_) => {
+            runs.comparable && spec::released(&runs.left) == spec::released(&runs.right)
+        }
+        Turn::Both(_) | Turn::Left(_) | Turn::Right(_) => runs.comparable,
+    };
+    if comparable {
+        Runs {
+            left,
+            right,
+            comparable,
+        }
+    } else {
+        // Nothing more to claim: every such pair of runs is one state of the search.
+        Runs {
+            left: State::default(),
+            right: State::default(),
+            comparable,
+        }
+    }
+}
+
+fn check_interleavings(step: Step, ask: Ask) -> Result<Stats, Failure<Runs, Turn>> {
+    explore(
+        Runs {
+            left: State::default(),
+            right: State::default(),
+            comparable: true,
+        },
+        &turns(),
+        N2_BOUNDS,
+        |runs, turn| take_turn(step, runs, turn),
+        |runs, turn| match turn {
+            Turn::Observer(act) if runs.comparable => {
+                let acts = core::slice::from_ref(act);
+                let (left, right) = (&runs.left, &runs.right);
+                let told_left = spec::told(step, ask, left, acts);
+                let told_right = spec::told(step, ask, right, acts);
+                // The earlier steps released and told the same in both runs, so this step is
+                // judged on its own: what D… released at it, and what it told.
+                spec::check_interleaving(
+                    (&[spec::released(left)], &told_left),
+                    (&[spec::released(right)], &told_right),
+                )
+                .map_err(|name| {
+                    format!("{name}: told {told_left:?} in one run, {told_right:?} in the other")
+                })
+            }
+            Turn::Observer(_) | Turn::Both(_) | Turn::Left(_) | Turn::Right(_) => Ok(()),
+        },
+    )
+}
+
+#[test]
+fn what_others_do_in_between_never_shows() {
+    let stats = assert_holds(check_interleavings(real_step, query));
+    #[expect(
+        clippy::print_stdout,
+        reason = "shows the size of the explored state space"
+    )]
+    {
+        println!(
+            "OK: {} pairs of runs, {} turns checked",
+            stats.states, stats.transitions
+        );
+    }
+}
+
+// ───────────── Noninterference has teeth ─────────────
+// Each broken implementation below satisfies every I/P/F/U property (asserted where it is not
+// obvious) and leaks something of another user's data; N1 and N2 must catch it.
+
+/// Tells a foreign todo apart from a missing one: a foreign one is "exhausted", not "not found".
+fn broken_tells_foreign_apart(s: &State, env: &Envelope) -> Outcome {
+    match (&env.request, decide(s, env)) {
+        (
+            Request::User(_, UserCmd::Complete { id } | UserCmd::Delete { id }),
+            Err(DecideError::NotFound),
+        ) if s.todo(*id).is_some() => Err(DecideError::IdSpaceExhausted),
+        (_, out) => out,
+    }
+}
+
+/// The refusal depends on another user's data: a foreign todo that is done is refused differently.
+fn broken_refusal_shows_status(s: &State, env: &Envelope) -> Outcome {
+    match (&env.request, decide(s, env)) {
+        (
+            Request::User(_, UserCmd::Complete { id } | UserCmd::Delete { id }),
+            Err(DecideError::NotFound),
+        ) if s.todo(*id).is_some_and(|t| t.done) => Err(DecideError::IdSpaceExhausted),
+        (_, out) => out,
+    }
+}
+
+/// An ID scheme that counts more than D1 releases: every create skips one number per todo that
+/// is done, so the next ID tells how many todos (anyone's) were completed.
+fn broken_apply_ids_count_completions(s: State, e: &Event) -> State {
+    let done = s.todos.values().filter(|t| t.done).count();
+    let mut s = apply(s, e);
+    if let EventKind::Created { .. } = e.kind() {
+        let skipped = u32::try_from(done).unwrap_or(u32::MAX);
+        s.next_id = s.next_id.saturating_add(skipped);
+    }
+    s
+}
+
+/// Idempotency keys shared by everyone: a key another user has used makes a request a "retry".
+fn broken_keys_shared(s: &State, env: &Envelope) -> Outcome {
+    if s.used_keys.iter().any(|(_, key)| *key == env.key) {
+        return Ok(vec![]);
+    }
+    decide(s, env)
+}
+
+#[test]
+fn noninterference_has_teeth() {
+    // These three pass every single-run property: only noninterference sees the leak.
+    let _one_run_holds = assert_holds(check_with(broken_tells_foreign_apart, query));
+    let _so_does_this = assert_holds(check_with(broken_refusal_shows_status, query));
+    let _and_this = assert_holds(check_steps(|s, env| {
+        decided_and_applied_by(broken_apply_ids_count_completions, s, env)
+    }));
+    assert_caught_by(
+        "tells_foreign_apart: a foreign todo is refused unlike a missing one",
+        "N1",
+        check_noninterference(
+            |s, env| decided_by(broken_tells_foreign_apart, s, env),
+            query,
+        ),
+    );
+    assert_caught_by(
+        "refusal_shows_status: the refusal depends on a foreign todo's status",
+        "N1",
+        check_noninterference(
+            |s, env| decided_by(broken_refusal_shows_status, s, env),
+            query,
+        ),
+    );
+    assert_caught_by(
+        "apply_ids_count_completions: the next ID counts completions",
+        "N1",
+        check_noninterference(
+            |s, env| decided_and_applied_by(broken_apply_ids_count_completions, s, env),
+            query,
+        ),
+    );
+    // Shared keys break progress too (F1/F4: a fresh key of mine must work); N1 names the leak.
+    assert_caught_by(
+        "keys_shared: another user's key blocks my request",
+        "N1",
+        check_noninterference(|s, env| decided_by(broken_keys_shared, s, env), query),
+    );
+    assert_caught_by(
+        "query_leaks: shows every todo (P7 catches it in one run)",
+        "N1",
+        check_noninterference(real_step, broken_query_leaks),
+    );
+    assert_caught_by(
+        "tells_foreign_apart, interleaved: another user deletes in between",
+        "N2",
+        check_interleavings(
+            |s, env| decided_by(broken_tells_foreign_apart, s, env),
+            query,
+        ),
+    );
+    assert_caught_by(
+        "apply_ids_count_completions, interleaved: another user completes in between",
+        "N2",
+        check_interleavings(
+            |s, env| decided_and_applied_by(broken_apply_ids_count_completions, s, env),
+            query,
+        ),
+    );
+}
+
+/// D1 is a real flow, not a formality: with it taken out of what an observer may know, the real
+/// implementation is caught. A user's new todo's ID tells how many todos others created.
+#[test]
+fn d1_is_the_only_flow_and_it_is_real() {
+    let worlds = reachable(State::default(), &ni_envelopes(), NI_BOUNDS, |s, env| {
+        real_step(s, env).1
+    });
+    let worlds = match worlds {
+        Ok(worlds) => worlds,
+        Err(failure) => panic!("the N1 world is reachable: {failure:?}"),
+    };
+    let observer = Some(USERS[0]);
+    let without_d1 = |s: &State| spec::Seen {
+        released: spec::Released { todos_created: 0 },
+        ..spec::seen_by(s, observer)
+    };
+    assert_caught_by(
+        "the real implementation, without D1",
+        "N1 without D1",
+        noninterference(
+            &worlds,
+            &probes_of(observer),
+            without_d1,
+            |s, acts| spec::told(real_step, query, s, acts),
+            |_, told_left, _, told_right| {
+                if told_left == told_right {
+                    Ok(())
+                } else {
+                    Err("N1 without D1".into())
+                }
+            },
+        ),
+    );
 }
 
 // ───────────── Concurrency: two requests, interleaved ─────────────
@@ -620,7 +1076,9 @@ fn guest_log() -> Request {
 }
 
 /// Conflicting requests (two creates, complete against delete, a foreign delete) and duplicates
-/// (both clients can send the same envelope: a request and its retry).
+/// (both clients can send the same envelope: a request and its retry). Each request comes with
+/// two of the three keys, so one user can create, complete and delete, and two requests of one
+/// user can share a key.
 fn concurrent_envelopes() -> Vec<Envelope> {
     let requests = [
         create(0),
@@ -630,8 +1088,10 @@ fn concurrent_envelopes() -> Vec<Envelope> {
         delete(1, 0),
         guest_log(),
     ];
-    (0..3)
-        .flat_map(|key| requests.iter().map(move |r| envelope(key, r.clone())))
+    requests
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| [i % 3, i.saturating_add(1) % 3].map(|key| envelope(key, r.clone())))
         .collect()
 }
 
@@ -730,7 +1190,7 @@ const RESTORE_BOUNDS: Bounds = Bounds {
 
 fn all_entries() -> Vec<Entry> {
     let ids = [IDS[0], IDS[1]];
-    let keys = [KEYS[0], KEYS[1], KEYS[2]];
+    let keys = [KEYS[0], KEYS[1]];
     let hi = || -> String { "hi".into() };
     let mut claims = vec![Claim::Guest(GuestCmd::Log { message: hi() })];
     for u in USERS {
@@ -763,15 +1223,19 @@ fn all_entries() -> Vec<Entry> {
             domain.push(Some(EventKind::Deleted { id, by: u }));
         }
     }
+    // A key recorded for every requester: the claim's own, and forged ones for someone else.
+    let actors = [None, Some(USERS[0]), Some(USERS[1])];
     let mut stored: Vec<Vec<EventKind>> = vec![vec![]];
     for key in keys {
-        for d in &domain {
-            stored.push(
-                d.iter()
-                    .cloned()
-                    .chain([EventKind::KeyUsed { key }])
-                    .collect(),
-            );
+        for actor in actors {
+            for d in &domain {
+                stored.push(
+                    d.iter()
+                        .cloned()
+                        .chain([EventKind::KeyUsed { actor, key }])
+                        .collect(),
+                );
+            }
         }
     }
     let mut entries = Vec::new();
@@ -888,7 +1352,10 @@ fn restore_names_the_first_divergent_entry() {
                 id: IDS[0],
                 by: USERS[1],
             },
-            EventKind::KeyUsed { key: KEYS[2] },
+            EventKind::KeyUsed {
+                actor: Some(USERS[1]),
+                key: KEYS[2],
+            },
         ],
     });
     assert_eq!(

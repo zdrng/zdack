@@ -162,7 +162,7 @@ enum StoredEvent {
     Completed { id: u32, by: u32 },
     Deleted { id: u32, by: u32 },
     Logged { actor: Option<u32>, message: String },
-    KeyUsed { key: String },
+    KeyUsed { actor: Option<u32>, key: String },
 }
 
 fn key_text(key: IdempotencyKey) -> String {
@@ -226,7 +226,8 @@ impl From<&EventKind> for StoredEvent {
                 actor: actor.map(UserId::get),
                 message: message.clone(),
             },
-            EventKind::KeyUsed { key } => Self::KeyUsed {
+            EventKind::KeyUsed { actor, key } => Self::KeyUsed {
+                actor: actor.map(UserId::get),
                 key: key_text(*key),
             },
         }
@@ -287,7 +288,8 @@ impl StoredEvent {
                 actor: actor.map(user_id),
                 message,
             },
-            Self::KeyUsed { key } => EventKind::KeyUsed {
+            Self::KeyUsed { actor, key } => EventKind::KeyUsed {
+                actor: actor.map(user_id),
                 key: parse_key(key)?,
             },
         })
@@ -841,7 +843,7 @@ mod tests {
         drop(app);
 
         let forged = format!(
-            r#"{{"key":"{:032x}","claim":{{"by":"user","user":2,"command":{{"cmd":"delete","id":{id}}}}},"events":[{{"event":"deleted","id":{id},"by":2}},{{"event":"key_used","key":"{:032x}"}}]}}"#,
+            r#"{{"key":"{:032x}","claim":{{"by":"user","user":2,"command":{{"cmd":"delete","id":{id}}}}},"events":[{{"event":"deleted","id":{id},"by":2}},{{"event":"key_used","actor":2,"key":"{:032x}"}}]}}"#,
             2_u128, 2_u128
         );
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();

@@ -1,6 +1,6 @@
 ---
 name: spec
-description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U properties, failing (red) checks and a teeth test, before any logic is written.
+description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U/N properties, failing (red) checks and a teeth test, before any logic is written.
 argument-hint: "[feature description]"
 ---
 
@@ -27,6 +27,8 @@ Write them in plain sentences first, grouped and numbered, continuing the existi
 - **P…** safety: who may do what, what must never happen, retries, foreign data
 - **F…** progress: what must actually happen when the rules allow it
 - **U…** frame: what the step may change; everything else stays exactly as it was
+- **N…** noninterference: what one user is told never depends on another user's data (two runs compared)
+- **D…** declassified: each flow to other users that remains allowed, named in plain words
 
 Checklist for every new command/event:
 - at least one P and one F property
@@ -41,6 +43,12 @@ Checklist for every new query (reads go through the core too):
 - an F property: "the owner (or whoever may see it) sees it"
 - what a guest gets (nothing: a `QueryEnvelope` needs `Authenticated`) and what a foreign or missing resource gets (the same `NotFound`)
 - that the answer has the shape of the question (a list for a list, one item or `NotFound` for one)
+
+Checklist when the feature has per-user data (or touches data of more than one user, tenant or role):
+- what each observer may know of it: their own items (which fields), their own keys; everything else is private by default. This becomes `seen_by` in `spec.rs`
+- every way another user's data could reach them: refusals and error variants (foreign must look exactly like missing), IDs and counters (do they count other users' actions?), shared keys, limits or queues, ordering, list lengths
+- for each such flow: remove it by design when that is cheap (per-user keys, the same refusal), otherwise declare it as a `D…` in plain words ("D2 – a member learns how many seats the team has left") and ask the user to decide. Never leave a flow unnamed
+- that N1 and N2 cover the new requests and queries (they do once the inputs are in the model-check world and in the probes)
 
 **Show the sentences to the user verbatim and wait for approval.** If the user is not reachable, continue but label them "UNREVIEWED SPECIFICATION" in the final report.
 
@@ -58,6 +66,7 @@ Checklist for every new query (reads go through the core too):
 - `model_check.rs`: add the new inputs to `all_requests()`/`all_queries()`/`all_events()`; keep the world small (it must finish in seconds).
 - Extend `frame_has_teeth` with at least one implementation that does what the new command asks plus one side change the frame forbids (another item touched, another field of the same item, a counter bumped, a key recorded on a refusal, an extra effect), asserted with `assert_caught_by(name, "U…", …)`. Write side changes into `apply` or a store (via `check_commit`) as well as into `decide`: state changes happen there.
 - Extend `spec_has_teeth` when a new kind of mistake becomes possible (e.g. a broken implementation that skips the new permission check). Every new query gets at least a broken implementation that leaks foreign items (caught by the visibility P) and one that returns nothing (caught by the F).
+- Noninterference: a new kind of per-user data is a new field of `Seen` (and its line in `seen_by`); a declared flow is a new field of `Released` with its `D…` sentence. Add the new requests and queries to the N1 world (`ni_envelopes`, `probes_of`) and the N2 turns. Extend `noninterference_has_teeth` with an implementation that passes every I/P/F/U property (assert it with `assert_holds(check_with(…))`) and leaks through the new feature (a refusal that tells foreign from missing, an ID or count that reveals another user's action), asserted with `assert_caught_by(name, "N1", …)`; and for each new `D…`, a test that the real implementation is caught without it.
 - Boundary tests for values the small world cannot reach; a Kani harness in `proofs.rs` for properties over whole value ranges.
 
 ## 5. Confirm red
@@ -70,6 +79,6 @@ If the main model check is already green, the new F properties do not demand any
 
 ## 6. Report
 
-- the approved properties (identifier + sentence, frames included) and which are guaranteed by types
+- the approved properties (identifier + sentence, frames and declassifications included) and which are guaranteed by types
 - what is red and why (the expected failing property)
 - next step: `/zdack:feature`

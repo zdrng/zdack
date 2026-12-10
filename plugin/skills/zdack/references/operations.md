@@ -165,7 +165,7 @@ impl<'tx, S: Storage> Tx<'tx, S> {
 - **Outside the proof, tested:** whether the database really isolates the transaction. Pick one and test it with concurrent requests against a real database:
   - Pessimistic: `SELECT … FOR UPDATE` on the rows the decision depends on, or `SERIALIZABLE` with retry on serialization failures.
   - Optimistic: `UPDATE … WHERE id = $1 AND version = $2`. If no row matched, reload the facts and decide again.
-- Back these with database constraints: a `UNIQUE` index on the idempotency key (a second commit of the same key fails instead of running twice), and foreign keys.
+- Back these with database constraints: a `UNIQUE` index on the requester and the idempotency key, `(actor, key)` (a second commit of the same key by the same requester fails instead of running twice; another requester's key is another key, so one user can neither block nor detect another's request), and foreign keys.
 - The model checker's concurrency test shows what each of these must prevent: a store that decides on a snapshot and commits onto a changed state is caught by P4, P8 and P3.
 
 Flows with several steps:
@@ -224,3 +224,14 @@ The boundary, honestly:
 - Keep `decide` anyway, as a thin dispatcher over those functions. It gives one serializable input type for logging and replay. It keeps idempotency and authentication in one place, so a new operation cannot forget them. It gives one function for `check_step` and the model checker. And adding a `Command` variant forces handling it.
 - Witnesses are never logged or stored. Log the command; on replay the witness is derived again.
 - The same idea one level up: `Owns<'s>` binds a proof to the snapshot `decide` looked at; `Decision<'tx>` binds what `decide` returned to the transaction that commits it (section 9).
+
+## 13. What a user observes outside the core
+
+The `N…` properties in `spec.rs` (noninterference, pattern 22) prove, within the model checker's bounds, that what the core tells a user (the outcome of their request, the answer to their query) does not depend on other users' data beyond the declared `D…` flows. A user observes more than that. These channels are the shell's and stay **unproven**; keep them as independent of other users' data as the core's answer is:
+
+- **Response content and status.** Render only what the core returned, and nothing else from the store. Foreign and missing get the same status, the same body, the same headers. A `404` with a different message, or a `403` for foreign items, undoes `NotFound`.
+- **Response size.** A response's size follows from the core's answer if the shell renders only that. Padding or compressing a response that mixes in other data (a shared cache, a counter) can leak through its length.
+- **Timing.** A lookup that is fast for a missing row and slow for a foreign one (a second query, a permission join, a cache) tells them apart. With a database, load the same way for both (`needs` fetches the row whoever owns it; `answer` refuses it), and do the same work after a refusal. Constant time is not claimed.
+- **Log lines.** The per-request log line (section 3) holds the envelope and the outcome of every user. It is for operators, never shown to users; access to it is an operational decision. The core never logs, so no log line is part of what the spec says a user is told.
+- **Rate limits, quotas, queues.** A limit shared between users (one global rate limit, one queue) lets one user see another's activity. Shared limits are a flow: declare them as a `D…` in the spec if they are part of the product, or make them per user.
+- **Identifiers in URLs and responses.** IDs are what the core issued. The template numbers todos in one sequence for everyone, which tells a creator how many todos were created before theirs (declared as D1). Removing that flow (IDs per user, or random IDs supplied by the shell like idempotency keys) is a spec change.

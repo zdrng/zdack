@@ -8,6 +8,15 @@
 //! * `P…` safety     – nothing bad happens
 //! * `F…` progress   – the intended thing actually happens
 //! * `U…` frame      – nothing changes that the step does not name ("unchanged")
+//! * `N…` noninterference – what one user is told never depends on what they may not see
+//! * `D…` declassified – the flows to other users that are allowed, each named in plain words
+//!
+//! I/P/F/U judge one run; `N…` judge two runs at once. A rule like "a view contains only the
+//! reader's todos" (P7) holds in every state and still lets other people's data through indirectly
+//! (an error that tells a foreign todo from a missing one, an ID that counts other users'
+//! actions, a key another user can use up). The `N…` properties compare what an observer is told
+//! in two worlds that differ only in what the observer may not see. Every flow that remains is a
+//! `D…` declassification (in [`Released`]), and the `N…` properties allow exactly those.
 //!
 //! Safety alone is not enough: a server that ignores every request satisfies all `P…`.
 //! The "spec has teeth" test in `model_check.rs` proves that the `F…` properties rule
@@ -34,7 +43,7 @@ use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
 use alloc::vec;
 use alloc::vec::Vec;
-use domain::{IdempotencyKey, TodoId};
+use domain::{IdempotencyKey, Title, TodoId, UserId};
 
 /// The result of `decide`.
 pub use crate::logic::Outcome;
@@ -68,11 +77,17 @@ fn domain_events(out: &Outcome) -> impl Iterator<Item = &EventKind> {
         .filter(|e| !matches!(e, EventKind::KeyUsed { .. }))
 }
 
-fn actor_of(req: &Request) -> Option<domain::UserId> {
+fn actor_of(req: &Request) -> Option<UserId> {
     match req {
         Request::Guest(_) => None,
         Request::User(a, _) => Some(a.user()),
     }
+}
+
+/// Whether the requester of `env` has used its key before. Keys are per requester: the same key
+/// from someone else is another key.
+fn key_used(s: &State, env: &Envelope) -> bool {
+    s.is_key_used(actor_of(&env.request), env.key)
 }
 
 // ───────────── Invariants ─────────────
@@ -99,15 +114,15 @@ pub fn guest_only_logs(req: &Request, out: &Outcome) -> bool {
     }
 }
 
-/// P2 – Nobody acts on behalf of someone else: every event names the requester.
+/// P2 – Nobody acts on behalf of someone else: every event names the requester, including the
+/// record of the request's key (a key is recorded as the requester's own).
 #[must_use]
 pub fn acts_only_as_self(req: &Request, out: &Outcome) -> bool {
     let me = actor_of(req);
-    domain_events(out).all(|e| match e {
+    out.iter().flatten().map(Event::kind).all(|e| match e {
         EventKind::Created { owner, .. } => Some(*owner) == me,
         EventKind::Completed { by, .. } | EventKind::Deleted { by, .. } => Some(*by) == me,
-        EventKind::Logged { actor, .. } => *actor == me,
-        EventKind::KeyUsed { .. } => true,
+        EventKind::Logged { actor, .. } | EventKind::KeyUsed { actor, .. } => *actor == me,
     })
 }
 
@@ -170,20 +185,20 @@ pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> bool {
     }
 }
 
-/// P8 – Idempotency: repeating an accepted request (same key) is accepted and decides nothing.
-/// (That it then changes nothing is its frame, U5.)
+/// P8 – Idempotency: repeating an accepted request (same requester, same key) is accepted and
+/// decides nothing. (That it then changes nothing is its frame, U5.)
 #[must_use]
 pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> bool {
-    !before.is_key_used(env.key) || matches!(out, Ok(events) if events.is_empty())
+    !key_used(before, env) || matches!(out, Ok(events) if events.is_empty())
 }
 
-/// P9 – An accepted request uses up its key, so a retry cannot repeat it.
+/// P9 – An accepted request uses up its key, for its requester, so a retry cannot repeat it.
 #[must_use]
 pub fn accepted_uses_key(env: &Envelope, out: &Outcome, after: &State) -> bool {
-    out.is_err() || after.is_key_used(env.key)
+    out.is_err() || key_used(after, env)
 }
 
-// ───────────── Progress (only for fresh keys: retries are covered by P8) ─────────────
+// ───── Progress (only for fresh keys, ones the requester has not used: retries are P8) ─────
 
 /// F1 – A logged-in user can create a todo while IDs are left; afterwards exactly
 /// this one new todo exists, open, owned by them.
@@ -192,7 +207,7 @@ pub fn create_works(before: &State, env: &Envelope, after: &State) -> bool {
     let Request::User(who, UserCmd::Create { title }) = &env.request else {
         return true;
     };
-    if before.is_key_used(env.key) || before.next_id == u32::MAX {
+    if key_used(before, env) || before.next_id == u32::MAX {
         return true;
     }
     let id = TodoId::from_raw(before.next_id);
@@ -209,7 +224,7 @@ pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> bool
         return true;
     };
     match before.todo(*id) {
-        Some(t) if t.owner == who.user() && !before.is_key_used(env.key) => {
+        Some(t) if t.owner == who.user() && !key_used(before, env) => {
             after.todo(*id).is_some_and(|now| now.done)
         }
         Some(_) | None => true,
@@ -223,7 +238,7 @@ pub fn owner_can_delete(before: &State, env: &Envelope, after: &State) -> bool {
         return true;
     };
     match before.todo(*id) {
-        Some(t) if t.owner == who.user() && !before.is_key_used(env.key) => {
+        Some(t) if t.owner == who.user() && !key_used(before, env) => {
             after.todo(*id).is_none() && after.deleted.contains(id)
         }
         Some(_) | None => true,
@@ -244,7 +259,7 @@ pub fn logging_is_recorded(before: &State, env: &Envelope, out: &Outcome) -> boo
             return true;
         }
     };
-    if before.is_key_used(env.key) {
+    if key_used(before, env) {
         return true;
     }
     let expected = EventKind::Logged {
@@ -302,8 +317,8 @@ pub enum Place {
     Done(TodoId),
     /// Whether this ID is on the deleted list.
     Deleted(TodoId),
-    /// Whether this idempotency key is recorded as used.
-    Key(IdempotencyKey),
+    /// Whether this requester's idempotency key is recorded as used (`None` = the guests).
+    Key(Option<UserId>, IdempotencyKey),
     /// The counter of issued todo IDs.
     NextId,
 }
@@ -320,18 +335,18 @@ pub struct Footprint {
 /// The frame of every step, declared per command: which places it may change. It is decided by
 /// the rules, not by what the implementation returned, so a request the rules refuse has an
 /// empty footprint even if an implementation accepts it. Every accepted request also records
-/// its own key (P9); no other key changes. The `match` is exhaustive: a new command does not
-/// compile until its frame is declared here.
+/// its own key, as the requester's (P9); no other key changes. The `match` is exhaustive: a new
+/// command does not compile until its frame is declared here.
 #[must_use]
 pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
     let refused = Footprint {
         rule: "U5 refused_changes_nothing",
         places: vec![],
     };
-    if out.is_err() || before.is_key_used(env.key) {
+    if out.is_err() || key_used(before, env) {
         return refused;
     }
-    let key = Place::Key(env.key);
+    let key = Place::Key(actor_of(&env.request), env.key);
     let owned_by_requester = |id: &TodoId, who: &crate::auth::Authenticated| {
         before.todo(*id).is_some_and(|t| t.owner == who.user())
     };
@@ -380,8 +395,8 @@ fn outside(s: &State, places: &[Place]) -> State {
             Place::Deleted(id) => {
                 rest.deleted.remove(id);
             }
-            Place::Key(key) => {
-                rest.used_keys.remove(key);
+            Place::Key(actor, key) => {
+                rest.used_keys.remove(&(*actor, *key));
             }
             Place::NextId => rest.next_id = 0,
         }
@@ -416,6 +431,143 @@ fn stored_events(entry: &Entry) -> Vec<Event> {
 #[must_use]
 pub fn restore_applies_stored(before: &State, entry: &Entry, after: &State) -> bool {
     apply_all(before.clone(), &stored_events(entry)) == *after
+}
+
+// ───── Noninterference: what one user is told never depends on another's data ─────
+// A property of two runs at once (a hyperproperty): run the same requests of one observer in two
+// worlds that differ only in what the observer may not see; they must be told the same. This
+// catches indirect flows that no single-state rule sees: an error that differs between a foreign
+// and a missing todo, an ID that counts other people's actions, a key another user can block.
+// Every flow that remains is declared as a `D…` declassification, in plain words, and allowed by
+// name; N1 and N2 allow nothing else.
+
+/// Who observes: a user, or the guests (`None`). The guests are one observer: the server cannot
+/// tell them apart, so the key of one guest is the key of every guest.
+pub type Observer = Option<UserId>;
+
+/// D1 – A user who creates a todo learns how many todos were created before it, by anyone: todo
+/// IDs are numbered in one sequence for everyone, and a new todo's ID is its number. (When the
+/// numbers are used up, every create is refused, which tells the same.)
+#[must_use]
+pub fn todos_created(s: &State) -> usize {
+    s.todos.len().saturating_add(s.deleted.len())
+}
+
+/// What an observer may learn of other people's data: exactly the declassifications (`D…`). A
+/// new flow is a new field here with its `D…` sentence, and needs approval like every spec
+/// change.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Released {
+    /// D1 – how many todos were created, by anyone.
+    pub todos_created: usize,
+}
+
+/// What the declassifications release in `s`.
+#[must_use]
+pub fn released(s: &State) -> Released {
+    Released {
+        todos_created: todos_created(s),
+    }
+}
+
+/// Everything of a state an observer may know. Two states with the same `Seen` for an observer
+/// are the same for them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Seen {
+    /// Their own todos as stored: ID, title, done.
+    pub todos: Vec<(TodoId, Title, bool)>,
+    /// The idempotency keys they have used.
+    pub keys: Vec<IdempotencyKey>,
+    /// What the declassifications release.
+    pub released: Released,
+}
+
+/// What `observer` may know of `s`: their own todos and keys, and what `D…` releases.
+#[must_use]
+pub fn seen_by(s: &State, observer: Observer) -> Seen {
+    Seen {
+        todos: s
+            .todos
+            .iter()
+            .filter(|(_, t)| Some(t.owner) == observer)
+            .map(|(id, t)| (*id, t.title.clone(), t.done))
+            .collect(),
+        keys: s
+            .used_keys
+            .iter()
+            .filter(|(actor, _)| *actor == observer)
+            .map(|(_, key)| *key)
+            .collect(),
+        released: released(s),
+    }
+}
+
+/// One thing an observer does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// A request.
+    Request(Envelope),
+    /// A query.
+    Query(QueryEnvelope),
+}
+
+/// What an observer is told: everything the core hands back for them. A shell shows a part of it
+/// (an ID, a status code) and nothing else; what a shell adds (timing, response size, log lines)
+/// is outside this model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// For a request: the events decided, or why it was refused.
+    Outcome(Outcome),
+    /// For a query: the answer.
+    Answer(Answer),
+}
+
+/// The shape of a whole write step of an implementation: what it decided, and the state it
+/// left. So the spec can judge broken `apply`s and stores, not only broken `decide`s.
+pub type Step = fn(&State, &Envelope) -> (Outcome, State);
+
+/// What `acts`, done one after another from `s`, tell whoever does them.
+#[must_use]
+pub fn told(step: Step, ask: Ask, s: &State, acts: &[Act]) -> Vec<Told> {
+    let mut now = s.clone();
+    let mut told = Vec::new();
+    for act in acts {
+        match act {
+            Act::Request(env) => {
+                let (out, after) = step(&now, env);
+                told.push(Told::Outcome(out));
+                now = after;
+            }
+            Act::Query(q) => told.push(Told::Answer(ask(&now, q))),
+        }
+    }
+    told
+}
+
+/// N1 – Others' data never shows: in two states that are the same for an observer (their own
+/// todos and keys, and what `D…` releases), the same requests and queries of theirs tell them the
+/// same. Nothing else (other people's todos, titles, status, deletions, keys) can be learned from
+/// what they are told.
+#[must_use]
+pub fn others_data_never_shows(
+    observer: Observer,
+    left: (&State, &[Told]),
+    right: (&State, &[Told]),
+) -> bool {
+    seen_by(left.0, observer) != seen_by(right.0, observer) || left.1 == right.1
+}
+
+/// N2 – Others' actions never show: in two runs where an observer does the same requests and
+/// queries, with any requests of other users and guests in between, the observer is told the
+/// same, as long as what `D…` released was the same in both runs at every one of their steps.
+/// (Once it differed, the observer has learned something declared, and may act on it.) Each run
+/// is what `D…` released at each of the observer's steps, and what each step told them.
+#[must_use]
+pub fn others_actions_never_show(
+    left: (&[Released], &[Told]),
+    right: (&[Released], &[Told]),
+) -> bool {
+    left.0 != right.0 || left.1 == right.1
 }
 
 // ───────────── Everything together ─────────────
@@ -511,5 +663,38 @@ pub fn check_commit(
     match checks.iter().find(|(ok, _)| !ok) {
         Some((_, name)) => Err(name),
         None => Ok(()),
+    }
+}
+
+/// Judges two runs of the same acts of `observer`, one from each state (N1). The model checker
+/// pairs every two reachable states that are the same for the observer.
+///
+/// # Errors
+/// The identifier and name of the violated property.
+pub fn check_noninterference(
+    observer: Observer,
+    left: (&State, &[Told]),
+    right: (&State, &[Told]),
+) -> Result<(), &'static str> {
+    if others_data_never_shows(observer, left, right) {
+        Ok(())
+    } else {
+        Err("N1 others_data_never_shows")
+    }
+}
+
+/// Judges two runs of an observer that differ in what others did in between (N2): for each run,
+/// what `D…` released at each of the observer's steps, and what those steps told them.
+///
+/// # Errors
+/// The identifier and name of the violated property.
+pub fn check_interleaving(
+    left: (&[Released], &[Told]),
+    right: (&[Released], &[Told]),
+) -> Result<(), &'static str> {
+    if others_actions_never_show(left, right) {
+        Ok(())
+    } else {
+        Err("N2 others_actions_never_show")
     }
 }

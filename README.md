@@ -11,7 +11,7 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 ## What you get
 
 - **A Rust core per side** (`server-core`, `app-core`): pure, total state machines with no I/O, no panics and no runtime dependencies. Every read and every write goes through the core (complete mediation): a shell cannot construct an event, change the state or read it, and queries are core functions with their own spec properties. Decision and commit are atomic by construction: the state lives in a core-owned ledger, `decide` only ever sees `&State`, and a decision can be committed only by the transaction it was made in; the persisted journal comes back only through a restore that decides every entry again.
-- **A specification per core** (`spec.rs`): invariants (I), safety (P), progress (F) and frame (U: every step changes only what it names, nothing else) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations.
+- **A specification per core** (`spec.rs`): invariants (I), safety (P), progress (F), frame (U: every step changes only what it names, nothing else) and noninterference (N: what one user is told never depends on another user's data, compared over two runs; every flow that remains is a named declassification, D) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations.
 - **A shared vocabulary** (`domain`): `Untrusted<T>`, `Secret<T>`, one ID type per entity, `NonEmpty<T>`, `Cents`, `IdempotencyKey`, all with property tests and compile-fail tests.
 - **Thin shells:** an axum HTTP server, and a UniFFI bridge with a Kotlin/Compose Android shell that only renders the `Screen` the core returns and executes the effects it asks for.
 - **Strict tooling:** a lint set that forbids panics, unchecked arithmetic, `as` casts, wildcard matches and `#[allow]`; cargo-deny; Kani harnesses; mutation testing; one `scripts/verify.sh` as the Definition of Done.
@@ -75,7 +75,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Step | Claude Code, Copilot CLI, Gemini CLI, Vibe | OpenCode | Codex |
 |---|---|---|---|
 | Create a project from the template, green from the first minute | `/zdack:new [dir] [shells]` | `/zdack-new` | skill `new` |
-| Specification first: I/P/F/U properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
+| Specification first: I/P/F/U/N properties you approve, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
@@ -162,7 +162,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 |---|---|---|
 | Types | rustc, capabilities, witnesses, typestate, trybuild | invalid states are unrepresentable |
 | Strictness | clippy lint set, `no_std` cores | no panics, no silent overflow, no hidden inputs |
-| Model checking | `testkit::explore` + teeth test | every state of a small world; the spec has teeth |
+| Model checking | `testkit::explore`, `testkit::noninterference` + teeth tests | every state of a small world, and every pair of states one user cannot tell apart; the spec has teeth |
 | Properties | proptest | parsers and arithmetic for random inputs |
 | Symbolic | Kani | all values of a type (bounded loops) |
 | Test quality | cargo-mutants | the spec notices when the code changes |
@@ -175,8 +175,9 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
-- The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter and three authority rules in `server-core` (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), and the request counter in `app-core`, eleven harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
+- The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim and the completed todo in `server-core`, and the request counter in `app-core`, fourteen harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach.
+- Noninterference covers what the core tells a user. Timing, response sizes, headers and log lines are the shell's and unproven.
 
 ## Roadmap
 

@@ -11,7 +11,7 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 | 0 | Types | rustc + patterns from `patterns.md` | invalid states are unrepresentable | low, on every build |
 | 1 | Strictness | clippy lints, `no_std` core, `overflow-checks` | no panics, no silent overflows, no hidden inputs | low |
 | 2 | Tests | proptest, trybuild, boundary tests | properties for many inputs; type guarantees stay in place | medium |
-| 3 | Model checking | `testkit::explore` (`model_check.rs`) + teeth test | **all** states of a small world; the spec rejects broken implementations | medium |
+| 3 | Model checking | `testkit::explore`, `testkit::noninterference` (`model_check.rs`) + teeth tests | **all** states of a small world, and all pairs of them one user cannot tell apart; the spec rejects broken implementations | medium |
 | 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
 | 4b | Test quality | cargo-mutants | the specification actually detects bugs | high (CI) |
 | 5 | Deductive | Verus, Aeneas→Lean, Creusot | unbounded proofs | high, critical cores only |

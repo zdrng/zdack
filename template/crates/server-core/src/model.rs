@@ -26,7 +26,9 @@ pub(crate) struct Todo {
 pub struct State {
     pub(crate) todos: BTreeMap<TodoId, Todo>,
     pub(crate) deleted: BTreeSet<TodoId>,
-    pub(crate) used_keys: BTreeSet<IdempotencyKey>,
+    /// Used idempotency keys, each with whose it is (`None` = the guests). A key belongs to its
+    /// requester: another requester's use of the same key is a different key.
+    pub(crate) used_keys: BTreeSet<(Option<UserId>, IdempotencyKey)>,
     pub(crate) next_id: u32,
 }
 
@@ -46,9 +48,10 @@ impl State {
         self.todos.get(&id)
     }
 
-    /// Whether a request with this key has already been accepted.
+    /// Whether a request of `actor` with this key has already been accepted. Keys are per
+    /// requester, so one requester's keys never decide anything about another's requests.
     #[must_use]
-    pub(crate) fn is_key_used(&self, key: IdempotencyKey) -> bool {
-        self.used_keys.contains(&key)
+    pub(crate) fn is_key_used(&self, actor: Option<UserId>, key: IdempotencyKey) -> bool {
+        self.used_keys.contains(&(actor, key))
     }
 }

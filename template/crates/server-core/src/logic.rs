@@ -67,7 +67,19 @@ pub enum Request {
     User(Authenticated, UserCmd),
 }
 
-/// A request plus its idempotency key. Retrying with the same key is safe.
+impl Request {
+    /// Who asks: the logged-in user, or `None` for a guest.
+    #[must_use]
+    pub fn actor(&self) -> Option<UserId> {
+        match self {
+            Self::Guest(_) => None,
+            Self::User(auth, _) => Some(auth.user()),
+        }
+    }
+}
+
+/// A request plus its idempotency key. Retrying with the same key is safe. The key is the
+/// requester's own: the same key from another requester is another key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Envelope {
     /// Chosen by the client, identical on every retry of the same intent.
@@ -132,8 +144,11 @@ pub enum EventKind {
         /// Content.
         message: String,
     },
-    /// An accepted request's key. Later requests with this key are no-ops.
+    /// An accepted request's key. Later requests of the same requester with this key are
+    /// no-ops; another requester's key is another key.
     KeyUsed {
+        /// Whose key (`None` = the guests).
+        actor: Option<UserId>,
         /// The key.
         key: IdempotencyKey,
     },
@@ -231,11 +246,15 @@ pub(crate) fn completed(todo: &Todo) -> Todo {
 /// [`DecideError::NotFound`] for foreign/unknown todos,
 /// [`DecideError::IdSpaceExhausted`] when no ID is left.
 pub(crate) fn decide(s: &State, envelope: &Envelope) -> Outcome {
-    if s.is_key_used(envelope.key) {
+    let actor = envelope.request.actor();
+    if s.is_key_used(actor, envelope.key) {
         return Ok(vec![]); // a retry of something already done
     }
     let mut events = decide_request(s, &envelope.request)?;
-    events.push(Event::new(EventKind::KeyUsed { key: envelope.key }));
+    events.push(Event::new(EventKind::KeyUsed {
+        actor,
+        key: envelope.key,
+    }));
     Ok(events)
 }
 
@@ -301,8 +320,8 @@ pub(crate) fn apply(mut s: State, e: &Event) -> State {
             s.deleted.insert(*id);
         }
         EventKind::Logged { .. } => {}
-        EventKind::KeyUsed { key } => {
-            s.used_keys.insert(*key);
+        EventKind::KeyUsed { actor, key } => {
+            s.used_keys.insert((*actor, *key));
         }
     }
     s

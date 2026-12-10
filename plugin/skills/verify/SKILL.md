@@ -17,6 +17,7 @@ Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's argume
 | Core purity | `std` use or a new dependency in a core crate | move I/O to the shell, pass data in; or ask the user to approve the dependency in `zdack.toml` | removing `no_std` |
 | Model check | a property is violated | read the shortest trace and the property name; fix the logic | changing `spec.rs` without approval |
 | Spec teeth | a broken implementation passes | the spec is too weak: propose a stronger property to the user | deleting the broken implementation |
+| Noninterference | `N1`/`N2` with two states and two traces | another user's data reaches the observer: remove the flow; if intended, propose a `D…` declassification to the user | widening `Seen` or `Released` without approval |
 | trybuild | a forbidden program now compiles, or the message changed | restore the guarantee; if only the wording changed, review and re-snapshot | `TRYBUILD=overwrite` without reading the diff |
 | Docs | broken intra-doc link, missing docs | fix the docs | – |
 | Bridge | bindings fail to generate | make FFI types plain (`String`, ints, `Vec`, `Option`, enums) | – |

@@ -25,6 +25,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 19. Complete mediation – every read and write goes through the core
 20. Atomic decision – a decision is committed only on the snapshot it was made on
 21. Frame properties – every step changes only what it names
+22. Noninterference – what one user is told never depends on another's data
 
 ---
 
@@ -232,14 +233,15 @@ impl<T> NonEmpty<T> {
 pub struct Envelope { pub key: IdempotencyKey, pub request: Request }
 
 pub fn decide(s: &State, env: &Envelope) -> Result<Vec<Event>, DecideError> {
-    if s.is_key_used(env.key) { return Ok(vec![]); }      // a retry of something already done
+    let actor = env.request.actor();                       // Option<UserId>: None = a guest
+    if s.is_key_used(actor, env.key) { return Ok(vec![]); } // a retry of something already done
     let mut events = decide_request(s, &env.request)?;
-    events.push(Event::KeyUsed { key: env.key });          // a rejected request keeps its key
+    events.push(Event::new(EventKind::KeyUsed { actor, key: env.key })); // a rejected request keeps its key
     Ok(events)
 }
 ```
 
-**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. Spec: "P8 retry is a no-op", "P9 accepted uses the key".
+**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. A key belongs to its requester: the state records `(actor, key)`, a database has `UNIQUE (actor, key)`. With one global key table, a key another user has used turns my request into a silent "retry" (and tells me that they used it): a flow between users that N1 catches (pattern 22). Spec: "P8 retry is a no-op", "P9 accepted uses the key", both for the same requester; P2 includes the key record ("every event names the requester").
 
 ## 14. Typestate builders (`bon`)
 
@@ -515,14 +517,14 @@ What this does not cover: a shell can drop its ledger and start from `Ledger::de
 **Declared once per command, checked by one generic function:**
 
 ```rust
-pub enum Place { Todo(TodoId), Done(TodoId), Deleted(TodoId), Key(IdempotencyKey), NextId }
+pub enum Place { Todo(TodoId), Done(TodoId), Deleted(TodoId), Key(Option<UserId>, IdempotencyKey), NextId }
 pub struct Footprint { pub rule: &'static str, pub places: Vec<Place> }
 
 /// Exhaustive over commands: a new command does not compile without its frame.
 pub fn footprint(before: &State, env: &Envelope, out: &Outcome) -> Footprint {
     let refused = Footprint { rule: "U5 refused_changes_nothing", places: vec![] };
-    if out.is_err() || before.is_key_used(env.key) { return refused; }
-    let key = Place::Key(env.key);
+    if out.is_err() || key_used(before, env) { return refused; }   // this requester's key
+    let key = Place::Key(actor_of(&env.request), env.key);
     match &env.request {
         Request::User(who, UserCmd::Complete { id }) if owned_by(who, id) => Footprint {
             rule: "U2 complete_changes_only_its_status",
@@ -541,7 +543,7 @@ fn outside(s: &State, places: &[Place]) -> State {   // exhaustive over `Place`
     for place in places {
         match place {
             Place::Done(id) => { if let Some(t) = rest.todos.get_mut(id) { t.done = false; } }
-            Place::Key(key) => { rest.used_keys.remove(key); }
+            Place::Key(actor, key) => { rest.used_keys.remove(&(*actor, *key)); }
             // … one line per place
         }
     }
@@ -556,7 +558,7 @@ let frame = footprint(before, env, out);
 Why it is shaped this way:
 - **Forgetting is impossible.** A new command is a compile error in `footprint`. A new state field (or a new field of a todo) is compared by `changes_only` unless a place blanks it, so the first step that changes it makes the model check red, naming the frame. Default: unchanged.
 - **The rules decide the footprint, not the implementation.** It is computed from the state before and the request: a complete of a foreign or missing todo has an empty footprint even if an implementation "accepts" it with nothing but its key. It narrows to nothing when the implementation itself rejected (that was P6, "a rejected request changes nothing"; it is U5 now).
-- **Granularity is what a human means.** "Complete changes only the status of this todo": `Done(id)`, not the whole todo. `Todo(id)` for a todo that appears or disappears, `Deleted(id)` for its tombstone, `Key(key)` for the idempotency record, `NextId` for the counter. The sentences go on `changes_only`, one per `U…`, in plain words.
+- **Granularity is what a human means.** "Complete changes only the status of this todo": `Done(id)`, not the whole todo. `Todo(id)` for a todo that appears or disappears, `Deleted(id)` for its tombstone, `Key(actor, key)` for the requester's idempotency record, `NextId` for the counter. The sentences go on `changes_only`, one per `U…`, in plain words.
 - **Frames constrain, P and F demand.** A frame says only what may change. That the status becomes `true` is F2; that a retry decides nothing is P8; that a retry changes nothing is its frame (U5).
 - **The app core adds effects.** An app footprint also lists the effects the event may return, each at most once: `effects ⊆ footprint.effects` as a multiset. "Pressing add starts at most one create request, with exactly what was typed": `effects: vec![Effect::Http { id: next, call: CreateTodo { title, key } }]`.
 - **Reads have no frame.** `query(&State, …)` and `view(&Model)` cannot change anything: guaranteed by types. **The journal's frame is F6**: an entry for a refused request, a retry or a second copy does not restore.
@@ -566,3 +568,64 @@ Why it is shaped this way:
 **Kani.** Prove the frame rules that are per-value: `completed(&Todo) -> Todo` changes only `done` (`completing_changes_only_the_status`). That a step touches no other entry of a `BTreeMap` is the model checker's; `apply` over a two-entry map ran for minutes under Kani without finishing.
 
 **Rule:** Every command and every app event has a frame property, declared as an arm of `footprint`, with its sentence on `changes_only`, and at least one side change in `frame_has_teeth` caught by it. A red frame property is a side effect: remove it. Widening a footprint is a spec change and needs the user's approval: a wider frame is a weaker spec.
+
+## 22. Noninterference – what one user is told never depends on another's data
+
+**When:** As soon as a core holds data of more than one user (or tenant, or role). Single-state rules ("a view contains only the reader's todos", P7; foreign and missing are both `NotFound`; `Secret<T>`) do not catch indirect flows: a refusal that differs between a foreign and a missing todo, an error that depends on someone else's todo, an ID that counts other users' actions, an idempotency key another user can use up. An unintended flow is a side effect on another user's knowledge, and zdack names every effect. The property is noninterference (Goguen and Meseguer, 1982): run the same requests of user A in two worlds that differ only in what A may not see; A must be told the same. It is a property of two runs at once, a hyperproperty (Clarkson and Schneider, 2010), so it gets its own letter: **N…**. What is allowed to flow is declared, by name: **D…** (declassified).
+
+**Declared once, in `spec.rs`:**
+
+```rust
+pub type Observer = Option<UserId>;                  // None = the guests, one observer
+
+/// D1 – A user who creates a todo learns how many todos were created before it, by anyone …
+pub fn todos_created(s: &State) -> usize { s.todos.len().saturating_add(s.deleted.len()) }
+pub struct Released { pub todos_created: usize }     // every D…, and nothing else
+
+/// Everything of a state an observer may know: two states with the same `Seen` are the same for them.
+pub struct Seen { pub todos: Vec<(TodoId, Title, bool)>, pub keys: Vec<IdempotencyKey>, pub released: Released }
+pub fn seen_by(s: &State, observer: Observer) -> Seen;
+
+pub enum Act { Request(Envelope), Query(QueryEnvelope) }
+pub enum Told { Outcome(Outcome), Answer(Answer) }  // everything the core hands back
+pub fn told(step: Step, ask: Ask, s: &State, acts: &[Act]) -> Vec<Told>;
+
+/// N1 – in two states that are the same for an observer, the same acts tell them the same.
+pub fn others_data_never_shows(o: Observer, left: (&State, &[Told]), right: (&State, &[Told])) -> bool {
+    seen_by(left.0, o) != seen_by(right.0, o) || left.1 == right.1
+}
+/// N2 – others acting in between changes nothing the observer is told, while D… released the same.
+pub fn others_actions_never_show(left: (&[Released], &[Told]), right: (&[Released], &[Told])) -> bool {
+    left.0 != right.0 || left.1 == right.1
+}
+```
+
+**Checked over pairs, in `model_check.rs`:**
+
+```rust
+let worlds = testkit::reachable(State::default(), &envelopes, BOUNDS, |s, env| step(s, env).1)?;
+for observer in OBSERVERS {                          // every user, and the guests
+    testkit::noninterference(
+        &worlds,
+        &probes_of(observer),                         // their requests and queries, and pairs of them
+        |s| spec::seen_by(s, observer),               // groups: states that are the same for them
+        |s, acts| spec::told(step, ask, s, acts),
+        |l, tl, r, tr| spec::check_noninterference(observer, (l, tl), (r, tr)).map_err(Into::into),
+    )?;
+}
+```
+
+`testkit::noninterference` groups the reachable states by what the observer may know and compares every state of a group with its first, for every probe; a violation (`Failure::Leak`) shows both states and their shortest traces. N2 runs two worlds side by side through `testkit::explore`: the observer acts in both, everyone else in both, in one, or in the other; at each observer step the two runs must tell the same, until what `D…` released differs (from then on the observer has learned something declared and may act on it).
+
+Why it is shaped this way:
+- **Private by default.** `Seen` lists what an observer may know; everything else is private. A new kind of data (a shared list, an attachment) is invisible to others until `seen_by` says otherwise, so forgetting it makes N1 stricter, not weaker.
+- **Declassification is explicit and exact.** A flow that remains is a field of `Released` with a `D…` sentence the user approved. It is defined from the data in plain terms ("how many todos were created"), not from the implementation (`next_id`): an ID scheme that also counts completions has the same `todos_created` in two worlds and different IDs, and N1 catches it. A test removes each `D…` once and shows that the real implementation is then caught: the declaration is needed, and it is the only one.
+- **Remove a flow when it is cheap, declare it otherwise.** The template found two flows. Idempotency keys were one global table, so another user's key made a request a silent "retry" (and told the requester that the key was used): removed by design, keys are per requester (pattern 13). Todo IDs come from one counter for everyone, so a new ID tells how many todos were created before it: declared as D1, because per-user or random IDs change the ID type, the journal, both shells and the bridge. Report every flow found; the user decides on the declared ones.
+- **Observations are the core's outcome.** `Told` is everything the core returns (events, refusals, views); a shell shows a part of it. Timing, response size, headers and log lines are outside the model (`operations.md`, section 13).
+- **Reads are pinned by P7, P10 and F5.** With today's views a query has exactly one correct answer, so a leaking query is caught by P7 first; N1 catches it too, and keeps doing so when a view gains fields.
+
+**Teeth.** `noninterference_has_teeth` runs broken implementations that pass every I/P/F/U property (asserted with `assert_holds(check_with(…))`) and leak, each caught by N1 (or N2) with `assert_caught_by`: a foreign todo refused with another error than a missing one, a refusal that depends on whether another user's todo is done, an `apply` whose IDs skip one per completed todo, idempotency keys shared by everyone, and a query that shows every todo.
+
+**Kani.** Prove the per-value rule: what the ownership rule (`owns`) and the read filter (`visible`, `answer`) say about a todo the actor does not own does not depend on that todo (every owner, ID and done flag); it is the answer for a missing one (`a_foreign_todo_tells_nothing`). Whole states, lists and titles are the model checker's.
+
+**Rule:** Every core with data of more than one user has `seen_by`, `told`, N1 and N2, checked for every observer, and `noninterference_has_teeth`. Every flow that remains is a `D…` in `Released`, in plain words, approved by the user, with a test that it is real. Never widen `Seen` or `Released` to make a check green without the user's approval: that declares a leak.

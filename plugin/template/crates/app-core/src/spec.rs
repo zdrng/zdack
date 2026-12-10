@@ -12,6 +12,10 @@
 //!
 //! `view` takes `&Model` and returns a `ViewModel`: that rendering changes nothing is
 //! guaranteed by types, so it needs no frame property.
+//!
+//! No `N…` (noninterference) properties: the app core holds the data of one user, the one on
+//! this device, so there is no other user whose data could show. The server core's N1 and N2
+//! cover what the server tells this user.
 
 use crate::model::{ApiCall, ApiResult, Draft, Effect, Event, Model, Pending, Remote, RequestId};
 use crate::view::view;

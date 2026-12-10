@@ -183,6 +183,50 @@ fn a_view_never_contains_a_foreign_todo() {
     }
 }
 
+// ───────────── Noninterference: a foreign todo tells nothing ─────────────
+
+/// N1 at the value level, for EVERY actor, todo ID and two foreign todos (EVERY owner other than
+/// the actor, EVERY ID and done flag): what the ownership rule and the read path answer about a
+/// todo the actor does not own does not depend on that todo at all; both answer exactly as for
+/// a missing todo. So another user's todo, its owner and its status never show in a refusal or a
+/// view. (One fixed title: neither rule reads the title of a todo it refuses, and strings make
+/// Kani slow. The model checker's N1 covers titles, lists and whole states.)
+#[kani::proof]
+#[kani::unwind(2)]
+fn a_foreign_todo_tells_nothing() {
+    let actor = UserId::from_raw(kani::any());
+    let id = TodoId::from_raw(kani::any());
+    let foreign = || Todo {
+        owner: UserId::from_raw(kani::any()),
+        title: title(),
+        done: kani::any(),
+    };
+    let (a, b) = (foreign(), foreign());
+    kani::assume(a.owner != actor && b.owner != actor);
+
+    let refusal = |found: Option<&Todo>| owns(actor, id, found).err();
+    assert!(refusal(None) == Some(DecideError::NotFound));
+    assert!(refusal(Some(&a)) == refusal(None) && refusal(Some(&b)) == refusal(None));
+
+    let row = |t: &Todo| Row {
+        id: TodoId::from_raw(kani::any()),
+        owner: t.owner,
+        title: t.title.clone(),
+        done: t.done,
+    };
+    let (ra, rb) = (row(&a), row(&b));
+    assert!(visible(actor, core::slice::from_ref(&ra)).is_empty());
+    assert!(visible(actor, core::slice::from_ref(&rb)).is_empty());
+    let q = QueryEnvelope {
+        reader: Authenticated::assume(actor),
+        query: Query::Todo { id },
+    };
+    let missing = |ans: Result<View, QueryError>| matches!(ans, Err(QueryError::NotFound));
+    assert!(missing(answer(&q, &[])));
+    assert!(missing(answer(&q, core::slice::from_ref(&ra))));
+    assert!(missing(answer(&q, core::slice::from_ref(&rb))));
+}
+
 // ───────────── Journal: an entry claims exactly the request that was decided ─────────────
 
 /// Restore trusts a journal entry's claim of who asked, and decides that claim again: for EVERY

@@ -23,6 +23,7 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 - Use the existing patterns: witnesses for data-dependent permissions, `Untrusted` → parse, idempotency for mutations.
 - Loop: `cargo test --release -p <core>` until green. Read the counterexample: `testkit` prints the **shortest** input sequence and the violated property.
 - A red `U…` (frame) property means the step changes something its footprint does not name: a side effect. Remove it. If the change is intended, the frame is too narrow, which is a spec change: stop and ask the user, naming the place and the command.
+- A red `N…` (noninterference) property means another user's data reaches the observer: the counterexample shows two states that are the same for them, both traces, and what each told them. Remove the flow (the same refusal for foreign and missing, per-user keys, nothing computed from others' data). If the flow is intended, it is a declassification, which is a spec change: stop and ask the user, with a `D…` sentence in plain words. Never widen `Seen` or `Released` to get green.
 
 ## 2. Shell
 

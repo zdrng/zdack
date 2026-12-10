@@ -45,11 +45,12 @@ Then look for, with file:line examples:
 - **Replayable logs:** one structured line per request with the git sha, the parsed input and the outcome. No logging inside the core.
 - **Atomic requests:** loading facts, deciding and writing happen in one transaction, or with optimistic versioning. Idempotency keys are protected by a unique constraint. In a zdack project this is a type: `decide` gets `&State`/`&Facts`, never `&mut`; the shell holds a core-owned `Ledger` (or `Tx` over its database) and commits a `Decision<'tx>` only through the transaction that made it. Look for shells that own the state themselves (`Mutex<State>` plus an `execute` that calls `decide` and `apply`), that lock twice per request, or that apply events outside the core; for a model-checked interleaving of two requests with a non-atomic store in the teeth test; and for a concurrency test against the real store.
 - **No unnamed side effects (frame):** for each command, can it change anything the spec does not mention (another record, another field of the same record, a counter, the idempotency table on a refused request, an extra call or message)? In a zdack project: `spec.rs` has a `footprint` with an exhaustive `match` over every command (and, in an app core, every event, with the effects it may return), checked by `changes_only` in `check_step`/`check_commit`, and `frame_has_teeth` catches a side change per frame property with `assert_caught_by`. Older projects without frames: list the commands whose side effects are unconstrained.
+- **No unnamed flows between users (noninterference):** can one user learn anything about another's data from what the system tells them? Look for errors that tell "not yours" from "does not exist" (`403` vs `404`, different messages or timing), IDs or counters shared by all users (sequential IDs reveal how many others created), idempotency keys, rate limits or queues shared between users, list endpoints whose length or order depends on others' data. In a zdack project: `spec.rs` has `seen_by`, `told`, N1 and N2, every remaining flow is a named `D…` in `Released`, the model check runs `testkit::noninterference` for every observer, and `noninterference_has_teeth` catches leaking implementations by name. Older projects: list every flow found and whether to remove or declare it.
 - **Audit trail:** events are stored append-only, in the same transaction as the state they change, and persisted before they are applied. Stored events come back only through a core restore that decides every entry again (`Ledger::restore`), never by building a state in the shell.
 
 ## 3. Score
 
-Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · complete mediation (reads and writes) · atomic commit · idempotency · spec + model checking · lints/CI · supply chain.
+Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · complete mediation (reads and writes) · atomic commit · idempotency · noninterference · spec + model checking · lints/CI · supply chain.
 
 ## 4. Plan
 
@@ -59,7 +60,7 @@ Default skeleton, adapt to the findings:
 0. **Safety net** – `zdack.toml` (with `[zdack] version` set to the installed zdack version, from the template's `zdack.toml`), `scripts/verify.sh`, `cargo-deny`, CI running it.
 1. **Lints** – adopt the zdack lint set as warnings, fix by category (most dangerous first: panics, arithmetic, casts), then switch to deny. No mass `#[expect]`.
 2. **Vocabulary** – a `domain` crate with `Untrusted`, `Secret`, typed IDs, units, the first newtypes; push parsing to the boundary.
-3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F/U, model check, teeth test.
+3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F/U (and N/D when it holds data of several users), model check, teeth test.
 4. **Thin the shell** – route that area's handlers through the core, reads included (`query`, or `needs`/`answer` over the database); delete the old logic and the direct queries.
 5. **Next areas** – repeat 3–4 by risk.
 6. **Proof depth** – Kani harnesses and `cargo mutants` in CI; app core and bridge if there is a UI.
