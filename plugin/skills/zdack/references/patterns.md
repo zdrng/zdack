@@ -23,6 +23,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 17. Negative proofs with `trybuild`
 18. Finding spec gaps with mutation testing
 19. Complete mediation – every read and write goes through the core
+20. Atomic decision – a decision is committed only on the snapshot it was made on
 
 ---
 
@@ -173,7 +174,7 @@ fn delete(proof: &Owns<'_>) -> Vec<Event> { vec![Event::Deleted { id: proof.id, 
 
 Check → modify state → use the old proof is a borrow error (`E0502`). Time-of-check/time-of-use bugs cannot be written.
 
-**Rule:** Events are created from proofs, never from raw IDs. Keep the rule itself (`owns`) apart from the lookup (`check_owner`): the rule takes one todo and is small enough for a Kani lemma over every user and todo ID (`only_the_owner_can_mutate_a_todo` in the template); the lookup in the `BTreeMap` is the model checker's. Reads use the same pattern with a `Sees` witness (pattern 19).
+**Rule:** Events are created from proofs, never from raw IDs. Keep the rule itself (`owns`) apart from the lookup (`check_owner`): the rule takes one todo and is small enough for a Kani lemma over every user and todo ID (`only_the_owner_can_mutate_a_todo` in the template); the lookup in the `BTreeMap` is the model checker's. Reads use the same pattern with a `Sees` witness (pattern 19). A witness binds a proof to a snapshot inside `decide`; pattern 20 binds the whole decision to the transaction that commits it.
 
 ## 9. Typestate
 
@@ -252,15 +253,27 @@ pub struct Config { pub host: String, pub port: u16, #[builder(default = 5_000)]
 ## 15. Server core: `decide`/`apply` + spec + teeth
 
 ```rust
-pub fn decide(s: &State, env: &Envelope) -> Result<Vec<Event>, DecideError>;   // pure, total
-pub fn apply(s: State, e: &Event) -> State;                                    // pure, total
-pub fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError>;         // pure, total, reads
+pub(crate) fn decide(s: &State, env: &Envelope) -> Outcome;                    // pure, total, read-only
+pub(crate) fn apply(s: State, e: &Event) -> State;                             // pure, total, by value
+pub(crate) fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError>; // pure, total, reads
+
+pub struct Ledger { /* private */ }                // the only way a shell reaches the three above
+impl Ledger {
+    pub fn transact<R>(&mut self, work: impl for<'tx> FnOnce(Tx<'tx>) -> R) -> R;   // writes (pattern 20)
+    pub fn query(&self, q: &QueryEnvelope) -> Result<View, QueryError>;            // reads
+    pub fn restore(journal: impl IntoIterator<Item = Entry>) -> Result<Ledger, RestoreError>;
+}
 
 pub type Decide = fn(&State, &Envelope) -> Outcome;
 pub fn check_step(decide: Decide, before: &State, env: &Envelope) -> Result<(), &'static str>;
+pub fn check_commit(before: &State, env: &Envelope, out: &Outcome, after: &State) -> Result<(), &'static str>;
 pub type Ask = fn(&State, &QueryEnvelope) -> Answer;
 pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'static str>;
+pub type Replay = fn(State, &Entry) -> Result<State, Divergence>;
+pub fn check_replay(replay: Replay, before: &State, entry: &Entry) -> Result<(), &'static str>;
 ```
+
+`check_step` is `decide` on `before`, committed onto `before`, judged by `check_commit`; `check_commit` judges any commit against the state it lands on, which is how atomicity is checked (pattern 20). `decide`, `apply` and `query` are crate-private: the spec and the model checker call them directly, shells go through the `Ledger`.
 
 `model_check.rs` explores every reachable state of a small world (users × IDs × keys × depth) with `testkit::explore`, runs `check_step` on every transition and `check_query` on every query in every state. `spec_has_teeth` runs the same exploration on broken implementations and asserts that each is caught:
 
@@ -276,6 +289,8 @@ fn spec_has_teeth() {
     assert_caught("query_empty", check_with(decide, broken_query_empty));
 }
 ```
+
+Two more explorations check the commit path and the journal (pattern 20): two clients' requests interleaved against the real ledger and against a non-atomic store, and every real or forged journal entry against restore. `testkit::assert_caught_by(name, "P4", …)` asserts that a broken implementation is caught by the intended property, not by accident.
 
 Add explicit boundary tests for values the small world never reaches (`u32::MAX`, maximum lengths) and Kani harnesses for whole value ranges. Kani proves value-level lemmas (the counter arithmetic, extracted into its own function), not whole steps over the state: see "Kani in practice" in `tooling.md`.
 
@@ -311,7 +326,7 @@ fn illegal_code_does_not_compile() { trybuild::TestCases::new().compile_fail("te
 
 `TRYBUILD=overwrite cargo test --test compile_fail` writes the `.stderr` snapshots; review and commit them.
 
-Complete mediation has its own cases (pattern 19): `forge_event` (every `Event` variant), `forge_state` (mutate), `read_state` (fields and getters), `forge_view`.
+Complete mediation has its own cases (pattern 19): `forge_event` (no `Event` from any `EventKind`), `forge_state` (mutate), `read_state` (fields and getters), `forge_view`, `call_apply`, `mutate_ledger`, `forge_ledger`. The commit boundary has its own (pattern 20): `forge_decision`, `decision_escapes`, `stale_decision`, `foreign_decision`, `commit_twice`. Lifetime cases fail in the borrow checker, not with an error code: their `.stderr` must show the brand (`Decision<'tx>` is invariant), not an unrelated error.
 
 **Rule:** `trybuild`, not ```` ```compile_fail ```` doctests: doctests accept any error (codes are not checked on stable).
 
@@ -323,7 +338,7 @@ Complete mediation has its own cases (pattern 19): `forge_event` (every `Event` 
 
 **When:** Always. Every access to every object is checked for authority, every time, and there is no path around the check (Saltzer and Schroeder, 1975). In zdack the check lives in the core, because only the core is proven. That includes reads: a list endpoint that runs `SELECT … WHERE owner = $1` in the handler has its permission check in unproven code.
 
-**Writes: no bypass.** The shell holds a `State` but cannot touch it, and cannot make an event:
+**Writes: no bypass.** The shell holds a `Ledger` (pattern 20) but cannot touch its `State`, cannot make an event and cannot apply one:
 
 ```rust
 pub struct State {                                  // no pub field, no pub getter
@@ -337,14 +352,20 @@ impl core::fmt::Debug for State {                   // a debug string is a read 
     }
 }
 
-pub enum Event {
-    #[non_exhaustive]                               // shells match with `..`, never construct
-    Deleted { id: TodoId, by: UserId },
-    // … every variant, including new ones
+pub struct Event(EventKind);                        // sealed: private field, no public constructor
+impl Event {
+    pub(crate) const fn new(kind: EventKind) -> Self { Self(kind) }
+    pub const fn kind(&self) -> &EventKind { &self.0 }   // shells read events, never make them
 }
+pub enum EventKind {                                // plain data, exhaustive matches in shells
+    Deleted { id: TodoId, by: UserId },
+    // … every variant, including new ones: nothing to remember per variant
+}
+
+pub(crate) fn apply(s: State, e: &Event) -> State;   // crate-private: only `Tx::commit` applies
 ```
 
-`#[non_exhaustive]` goes on each **variant**, not on the enum: on the enum it would force a `_` arm in every shell `match`, which the lints forbid. The only events that exist are the ones `decide` made from a capability or a witness, and `State` changes only by applying them.
+The seal is structural: a shell can write down any `EventKind` (it does, to read its journal back), but nothing outside the core turns one into an `Event`, and only an `Event` changes state. A new variant is sealed the moment it exists. (Before 0.3.0 the template put `#[non_exhaustive]` on every variant by hand; nothing enforced that a new one got it.) The only events that exist are the ones `decide` made from a capability or a witness, and `State` changes only when a ledger transaction commits them.
 
 **Reads: a pure query path, separate from `decide`.** Same capability, its own witness, no events:
 
@@ -368,8 +389,8 @@ fn sees(reader: UserId, row: &Row) -> Option<Sees<'_>> {
 
 pub fn needs(q: &QueryEnvelope) -> Load;                                   // what to load
 pub fn answer(q: &QueryEnvelope, rows: &[Row]) -> Result<View, QueryError>; // checks every row
-pub fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError> {    // in memory
-    answer(q, &load(s, needs(q)))
+pub(crate) fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError> {  // in memory,
+    answer(q, &load(s, needs(q)))                                                 // as `Ledger::query`
 }
 ```
 
@@ -391,9 +412,9 @@ pub fn owner_sees_own(s: &State, q: &QueryEnvelope, ans: &Answer) -> bool;
 Teeth: a query that leaks (skips `sees`) is caught by P7, one that returns nothing by F5, one that answers a foreign todo differently from a missing one by P10. A positive test runs the whole model check with a loader that fetches every row: it must stay green.
 
 **Proofs.**
-- trybuild: `forge_event` (no variant can be constructed outside the core), `forge_state` (no field can be assigned), `read_state` (no field, no getter), `forge_view`, plus `forge_authenticated`.
+- trybuild: `forge_event` (no `Event` outside the core, from any `EventKind`), `call_apply`, `forge_state` and `mutate_ledger` (no field can be assigned), `forge_ledger`, `read_state` (no field, no getter), `forge_view`, plus `forge_authenticated`.
 - Kani, as value-level lemmas over one todo or two rows (not over the `BTreeMap` state, see `tooling.md`): `only_the_owner_can_mutate_a_todo` over `owns`, `a_guest_can_only_log` over `decide_guest`, `a_view_never_contains_a_foreign_todo` over `visible` and `answer`.
-- An integration test (it links the crate as a shell does) shows that `format!("{state:?}")` is `State { .. }`.
+- An integration test (it links the crate as a shell does) shows that `format!("{ledger:?}")` is `Ledger { state: State { .. } }`.
 
 **The authentication point.** One step of authority is in the shell and unproven: turning a credential on the wire into an `Actor`. Keep it in one small function that every read and write handler calls, and test it (registered token, unknown token, no header, other scheme, malformed header):
 
@@ -410,6 +431,76 @@ fn authenticate(sessions: &Sessions, headers: &HeaderMap) -> Actor {
 }
 ```
 
-**Rule:** No handler reads or changes state, storage or the event log except through a core function. Each new `Event` variant is `#[non_exhaustive]`; each new view type is `#[non_exhaustive]` and built from a witness; each new query has its visibility P and F property and a broken implementation in the teeth test. With a database, the shell runs what `needs` asks for and passes every row to `answer` (see `operations.md`, section 11).
+**Rule:** No handler reads or changes state, storage or the event log except through a core function. Events are sealed by their type (`pub struct Event(EventKind)`), not per variant; each new view type is `#[non_exhaustive]` and built from a witness; each new query has its visibility P and F property and a broken implementation in the teeth test. With a database, the shell runs what `needs` asks for and passes every row to `answer` (see `operations.md`, section 11). The state itself lives in a core-owned `Ledger` and changes only through its commit boundary (pattern 20).
 
-What this does not cover: the shell still owns storage. It can drop a `State` and start again from `State::default()`, apply the same decided events twice or to another state, or read its own event log. Binding decided events to the state they were decided on is part of the commit design, not of this pattern.
+## 20. Atomic decision – a decision is committed only on the snapshot it was made on
+
+**When:** Always, for every write. Two requests that run at the same time must behave as if they ran one after the other. A shell that locks the state, decides, unlocks, and locks again to write commits a decision onto a state that changed in between: two creates get the same ID (lost update), a request and its retry are both carried out (a key used twice), a complete lands on a todo deleted in between. Holding the lock over decide and apply avoids this only by convention; here the types make the other shape impossible.
+
+**Three decisions, all in the core:**
+- **The decision logic is read-only.** `decide` gets `&State` (or `&Facts`), never `&mut`.
+- **State changes only by value, through events.** `apply(State, &Event) -> State` is crate-private.
+- **Exclusivity lives only at the commit boundary.** A transaction is the only holder of `&mut`; it lends `decide` only `&`. A decision is branded with its transaction, only that transaction commits it, and committing consumes both.
+
+```rust
+/// Invariant lifetime brand: `Decision<'a>` is `Decision<'b>` only when `'a` is `'b`.
+type Brand<'tx> = PhantomData<fn(&'tx ()) -> &'tx ()>;
+
+pub struct Ledger { state: State }                    // private, no Clone, redacted Debug
+pub struct Tx<'tx> { ledger: &'tx mut Ledger, brand: Brand<'tx> }
+#[must_use]
+pub struct Decision<'tx> { envelope: Envelope, outcome: Outcome, brand: Brand<'tx> }
+
+impl Ledger {
+    /// Exclusive (`&mut self`), and generic over the brand: every transaction gets its own.
+    pub fn transact<R>(&mut self, work: impl for<'tx> FnOnce(Tx<'tx>) -> R) -> R {
+        work(Tx { ledger: self, brand: PhantomData })
+    }
+}
+
+impl<'tx> Tx<'tx> {
+    pub fn decide(&self, envelope: &Envelope) -> Decision<'tx> {     // `&self`: read-only
+        Decision { envelope: envelope.clone(), outcome: decide(&self.ledger.state, envelope), brand: PhantomData }
+    }
+    /// Persist the entry first; apply only if that succeeded (write-ahead). Consumes both.
+    pub fn commit<E>(self, decision: Decision<'tx>, persist: impl FnOnce(&Entry) -> Result<(), E>)
+        -> Result<Outcome, E>;
+}
+```
+
+```rust
+impl Store {                          // shell: `Mutex<Store { ledger, journal }>`
+    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
+        let journal = &mut self.journal;
+        self.ledger.transact(|tx| {
+            let decision = tx.decide(envelope);              // `decide` sees `&State`, read-only
+            tx.commit(decision, |entry| journal.append(entry)) // persist first, then apply; consumes both
+        })
+    }
+}
+// the Mutex is how the shell gets the `&mut Ledger` that `transact` needs
+let outcome = app.store.lock()?.execute(&envelope);
+```
+
+Why each part is needed:
+- `&mut self` on `transact`: a shell that shares the ledger between requests must lock it (or give it one owner task); shared mutation does not compile without `unsafe`, which the lints forbid.
+- `for<'tx>`: the closure must work for every brand, so its result type cannot name one. A decision cannot be returned (`decision_escapes`) or smuggled out through a captured variable to be committed later (`stale_decision`).
+- The invariant brand: with a plain lifetime, two open transactions on two ledgers unify their lifetimes and a decision of one commits in the other; `foreign_decision` compiles with `PhantomData<&'tx ()>` and fails with the invariant brand. The witness `Owns<'s>` (pattern 8) uses a plain borrow, which is enough there because it borrows the one state.
+- `commit(self, …)`: one commit per transaction (`commit_twice`).
+- Private fields: no `Decision`, no `Ledger` from outside (`forge_decision`, `forge_ledger`, `mutate_ledger`); no `apply` from outside (`call_apply`).
+
+**The journal and restore.** Every accepted request becomes one `Entry { key, claim, events }`: the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, without the proof of login) and the events as plain `EventKind`s. `commit` hands it to the shell's `persist` before it applies anything. At startup `Ledger::restore(entries)` decides every entry's claim again, on the state restored so far, and accepts it only if the core decides exactly the stored events (`Divergence::{Rejected, Retry, OtherEvents}` otherwise). So a restored ledger is a state the core can reach, whatever the storage holds, and a shell cannot load events of its own making. What restore cannot know is whether a claim is authentic: whoever can write the journal can claim any user. That trust boundary is the storage's (`operations.md`, section 5).
+
+**Spec and model checking.**
+- `check_commit(before, env, out, after)` judges a commit against the state it lands on, with every P and F property of a step.
+- Concurrency model: two clients, each request in two steps (it arrives, it is committed), every interleaving explored. The real ledger store decides inside `transact`, so its decision is always on the state the commit lands on; it passes. A deliberately non-atomic store (decide on arrival, commit later onto the then-current state) is caught in `a_non_atomic_store_is_caught`: by P4 (lost update), P8 (a key used twice) and P3 (a complete after a delete), each asserted with `assert_caught_by`.
+- After every step the journal must restore to the state: **F6** `journal_restores`. A restore that refuses everything is caught by F6.
+- Restore model: every real or forged entry of a small world, in every state restore can reach, judged by `check_replay`: **P11** `restore_applies_stored` (it applies exactly what the entry stores) plus every property of `check_commit` for the claimed request. A restore that trusts the storage is caught; one that re-decides but applies its own events instead of the stored ones is caught by P11.
+- Kani: `a_journal_claim_names_exactly_the_decided_request` (for every user and todo ID, the journaled claim names the requester and the command, and restore rebuilds that request).
+- Shell, **tested**: N threads send duplicate and conflicting requests to the real store; afterwards one create per key, unique IDs, one winning delete, nothing after it, every foreign request refused, and the journal file restores to a ledger that answers the same. A forged journal line stops the start.
+
+**With a database** the shape is the same: facts are loaded only through a transaction, events written only through the same transaction, and `commit(self)` consumes it (`operations.md`, section 9). That the decision is bound to its transaction is guaranteed by types; that the database isolates the transaction (isolation level, `SELECT … FOR UPDATE`, optimistic versions, a `UNIQUE` key on the idempotency key) is outside the proof and stays **tested**.
+
+**Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal format in the shell (the exhaustive matches show where), and the journal is persisted before the commit applies.
+
+What this does not cover: a shell can drop its ledger and start from `Ledger::default()` (a reset), or skip persisting; the core cannot tell that memory or a disk went away. A reset that keeps writing to the old journal is caught at the next start as soon as the second history disagrees with the first (an ID issued again: `OtherEvents`; a key used again: `Retry`); durability itself is the storage's and tested.

@@ -31,13 +31,11 @@ The shell writes exactly one line per request that reached the core. Do not writ
 - Secrets: `Secret<T>` and `Untrusted<T>` have redacting `Debug` impls, so `?envelope` is safe to log. Pseudonymize personal data, or keep it in a separate store with short retention.
 
 ```rust
-#[tracing::instrument(skip_all, fields(git_sha = GIT_SHA, key = %envelope.key))]
-async fn handle(app: &App, envelope: Envelope) -> Response {
-    // load facts, decide, write: see section 8
-    match decide(&facts, &envelope) {
-        Ok(events) => tracing::info!(input = ?envelope, events = ?events, "decided"),
-        Err(error) => tracing::warn!(input = ?envelope, error = ?error, "rejected"),
-    }
+fn run(app: &App, envelope: Envelope) -> Response {
+    let mut store = app.store.lock()?;
+    let outcome = store.execute(&envelope);                // one transaction, see section 9
+    // while the lock is held, so the log order is the commit order
+    tracing::info!(git_sha = GIT_SHA, input = ?envelope, outcome = ?outcome, "request");
     // …
 }
 ```
@@ -59,20 +57,29 @@ const GIT_SHA: &str = match option_env!("GIT_SHA") {
 
 ## 5. Events are the audit log
 
-- Events are facts in the past tense (`Added`, `Completed`, `Deleted`, `KeyUsed`). Store them append-only, in the same transaction as the tables they update.
+- Events are facts in the past tense (`Added`, `Completed`, `Deleted`, `KeyUsed`). They are stored append-only, in the same transaction as the tables they update.
+- The unit of the log is the **journal entry** the core makes for each accepted request: `Entry { key, claim, events }` — the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, the user without the proof of login), and the events as plain `EventKind` data. `Tx::commit` hands it to the shell's `persist` **before** it applies the events (write-ahead): if writing fails, nothing changed and the client may retry with the same key. Rejected requests and retries change nothing and are not journaled.
 - The event table answers "who did what, when" completely and in typed form, without extra audit code.
 - Current-state tables (`todos`) are projections of the events and can be rebuilt from them.
+
+**Restoring.** A shell cannot make an `Event` (pattern 19), so it cannot load events into a state itself. It reads its entries back (parsing every value through the domain's parsers, as with any outside input) and calls `Ledger::restore(entries)`. Restore decides every entry's claim again, on the state restored so far, and accepts it only if the core decides exactly the stored events; otherwise it names the first entry that diverges (`Rejected`, `Retry` or `OtherEvents`) and the shell refuses to start. Restore is not a second set of rules next to `decide`: it **is** `decide`, so a restored ledger is always a state the core can reach, and a new event or command needs no extra restore code in the core.
+
+**The trust boundary, honestly.**
+- **Guaranteed by types:** a shell cannot turn stored data into an `Event` or a `State` except through `restore`.
+- **Exhaustively checked (bounded):** restore accepts only entries that are steps the spec allows for the request they claim, and applies exactly what they store (P11, every real and forged entry of the small world); the journal of every commit restores to the state (F6, in every interleaving of two clients).
+- **Not proven, the storage's job:** that a claim is authentic. Whoever can write the journal can claim that alice deleted her todo, and restore will accept it if alice could have. Protect the journal like the database it is: append-only access, no shell code path that writes entries other than `persist`, and, if the threat model needs it, a MAC or signature per entry checked before `restore`.
+- **Tested:** the journal format (the shell's DTOs), that the write is durable (`sync_data`, a database commit) and that a torn last line stops the start.
 
 ## 6. Replay
 
 A production log is enough to reproduce what happened:
 
 1. Check that the log's `git_sha` matches the binary. If it does not, `git checkout <sha>` first.
-2. Rebuild the state: apply the stored events with `apply_all`, or feed every logged input through `decide` in order (rejected inputs produce no events).
+2. Rebuild the state: `Ledger::restore` on the stored journal, or feed every logged input through `decide` in order (rejected inputs produce no events).
 3. For every line, run `spec::check_step(&state, &envelope)` and compare the result with the logged `outcome`.
 4. Stop at the first difference and report the line, the logged outcome and the replayed outcome.
 
-For long histories, keep periodic snapshots of the state (tagged with the sha) and replay from the newest one. Provide replay as a shell command (`server-shell replay <log>`), not in the core.
+For long histories, keep periodic snapshots of the state (tagged with the sha) and replay from the newest one. A snapshot is a shortcut past `restore`'s checks: load one only from storage you trust as much as the journal, through a core function, never by building a `State` in the shell. Provide replay as a shell command (`server-shell replay <log>`), not in the core.
 
 ## 7. From incident to test
 
@@ -104,20 +111,62 @@ pub struct Facts {
     pub open_todos_of_actor: u32,   // only if a rule needs it
 }
 
-pub fn decide(facts: &Facts, env: &Envelope) -> Result<Vec<Event>, DecideError>
+pub(crate) fn decide(facts: &Facts, env: &Envelope) -> Outcome   // shells reach it via Tx::decide
 ```
 
-- Optionally the core also decides what to load for a command: `fn facts_needed(cmd: &Command) -> FactsQuery`. The shell runs that query, then calls `decide`. Reads work the same way and always do (section 11).
+- Optionally the core also decides what to load for a command: `fn facts_needed(cmd: &Command) -> FactsQuery`. The shell runs that query inside the transaction, then calls `tx.decide`. Reads work the same way and always do (section 11).
 - The model checker can still explore the full `State`: derive `Facts` from `State` in the spec crate, and check that both paths agree.
 - The shell never reads the facts for a decision of its own. It loads them, hands them over, and writes what `decide` returned; `Event` cannot be constructed outside the core (pattern 19 in `patterns.md`).
+- Facts are loaded only through a transaction, and the decision made on them is bound to it (section 9, pattern 20).
 
 ## 9. Transactions
 
-Every request runs **load facts → decide → write events and projections** as one atomic unit, even when `decide` is called only once. Otherwise the facts can go stale between the read and the write.
+Every request runs **load facts → decide → write events and projections** as one atomic unit, even when `decide` is called only once. Otherwise the facts can go stale between the read and the write: two creates get the same ID (a lost update), a request and its retry both run (a key used twice), a complete lands on a todo deleted in between.
 
-- Pessimistic: `SELECT … FOR UPDATE` on the rows the decision depends on.
-- Optimistic: `UPDATE … WHERE id = $1 AND version = $2`. If no row matched, reload the facts and decide again.
-- Back these with database constraints: a `UNIQUE` index on the idempotency key, and foreign keys.
+In the core this is a type, not a convention (pattern 20 in `patterns.md`). In memory:
+
+```rust
+impl Store {                          // shell: `Mutex<Store { ledger, journal }>`
+    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
+        let journal = &mut self.journal;
+        self.ledger.transact(|tx| {
+            let decision = tx.decide(envelope);              // `decide` sees `&State`, read-only
+            tx.commit(decision, |entry| journal.append(entry)) // persist first, then apply; consumes both
+        })
+    }
+}
+// the Mutex is how the shell gets the `&mut Ledger` that `transact` needs
+let outcome = app.store.lock()?.execute(&envelope);
+```
+
+- `Ledger::transact` needs `&mut Ledger`: shared between requests, the ledger must sit behind a lock or one owner task.
+- `Decision<'tx>` is branded with its transaction (an invariant lifetime, a fresh one per `transact`): it cannot leave the closure, cannot be committed later, and cannot be committed by another transaction (trybuild cases). `commit(self, …)` consumes the transaction.
+- `decide` never gets `&mut`; state changes only by `apply(State, &Event) -> State`, called only by `commit`.
+
+With a database the shape is the same; the core owns the transaction type and the shell implements storage under it:
+
+```rust
+// core
+pub trait Storage {                                  // implemented by the shell over a DB transaction
+    type Error;
+    fn load(&mut self, what: &FactsQuery) -> Result<FactRows, Self::Error>;   // rows are claims (section 11)
+    fn append(&mut self, entry: &Entry) -> Result<(), Self::Error>;          // events + projections + outbox
+    fn commit(self) -> Result<(), Self::Error>;
+}
+pub fn transact<S: Storage, R>(storage: S, work: impl for<'tx> FnOnce(Tx<'tx, S>) -> R) -> R;
+impl<'tx, S: Storage> Tx<'tx, S> {
+    pub fn facts(&mut self, env: &Envelope) -> Result<Facts<'tx>, S::Error>; // only through `tx`
+    pub fn decide(&self, facts: &Facts<'tx>, env: &Envelope) -> Decision<'tx>;
+    pub fn commit(self, d: Decision<'tx>) -> Result<Outcome, S::Error>;    // append, then commit
+}
+```
+
+- Facts exist only as `Facts<'tx>` from the transaction, a decision only as `Decision<'tx>` on them, and only that transaction writes it: **guaranteed by types**, as in memory. (With an async driver the trait methods are `async fn`; the brand works the same.)
+- **Outside the proof, tested:** whether the database really isolates the transaction. Pick one and test it with concurrent requests against a real database:
+  - Pessimistic: `SELECT … FOR UPDATE` on the rows the decision depends on, or `SERIALIZABLE` with retry on serialization failures.
+  - Optimistic: `UPDATE … WHERE id = $1 AND version = $2`. If no row matched, reload the facts and decide again.
+- Back these with database constraints: a `UNIQUE` index on the idempotency key (a second commit of the same key fails instead of running twice), and foreign keys.
+- The model checker's concurrency test shows what each of these must prevent: a store that decides on a snapshot and commits onto a changed state is caught by P4, P8 and P3.
 
 Flows with several steps:
 
@@ -137,7 +186,7 @@ No transaction spans a payment provider, an email service or another API.
 
 Every read goes through the core, like every write: the core is the part that is proven, so the check "may this reader see this?" lives there and nowhere else (complete mediation, pattern 19 in `patterns.md`). A read changes nothing and produces no events, but it needs authority just as a write does: the same capability (`Authenticated`), the same rule as data in the core (a `Sees` witness next to `Owns`), and the same answer for foreign and missing resources (`NotFound`).
 
-In memory, the shell calls `query(&state, &QueryEnvelope { reader, query })` and renders the `View`. It cannot read `State` itself: its fields and getters are private and its `Debug` is redacted.
+In memory, the shell calls `ledger.query(&QueryEnvelope { reader, query })` and renders the `View`. It cannot read the `Ledger` or its `State` itself: their fields and getters are private and their `Debug` is redacted.
 
 With a database, the core says what to load, the shell runs it, and the core checks every returned row again before it reaches the view:
 
@@ -161,7 +210,7 @@ let view = answer(&q, &rows);                      // the permission check
 
 - The `WHERE` clause is a load hint for efficiency, not the permission check. The check is `answer`: a row the reader may not see never reaches the view, whatever the SQL returned.
 - `Load::Todo(id)` deliberately fetches the row whoever owns it; `answer` turns a foreign row into the same `NotFound` as a missing one.
-- The template's in-memory `query` is exactly `answer(q, &load(state, needs(q)))`, so the model checker covers this path, and a test runs the whole model check with a loader that returns every row, to show that over-fetching cannot leak.
+- The template's in-memory `query` (behind `Ledger::query`) is exactly `answer(q, &load(state, needs(q)))`, so the model checker covers this path, and a test runs the whole model check with a loader that returns every row, to show that over-fetching cannot leak.
 
 The boundary, honestly:
 - **Over-fetching** (rows of other users, rows that were not asked for) is caught by the core: exhaustively checked (bounded) in the model checker, and the row check is symbolically proven by a Kani lemma.
@@ -174,3 +223,4 @@ The boundary, honestly:
 - Per-operation functions that take a witness are good style: `fn complete(state: &State, todo: Owned<'_>, now: Timestamp)`. `Owned<'s>` has private fields, only `owned(state, actor, id)` creates one, and the lifetime ties it to one version of the state, so a stale proof cannot be used.
 - Keep `decide` anyway, as a thin dispatcher over those functions. It gives one serializable input type for logging and replay. It keeps idempotency and authentication in one place, so a new operation cannot forget them. It gives one function for `check_step` and the model checker. And adding a `Command` variant forces handling it.
 - Witnesses are never logged or stored. Log the command; on replay the witness is derived again.
+- The same idea one level up: `Owns<'s>` binds a proof to the snapshot `decide` looked at; `Decision<'tx>` binds what `decide` returned to the transaction that commits it (section 9).

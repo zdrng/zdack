@@ -36,19 +36,19 @@ Then look for, with file:line examples:
 - primitive obsession: `String`/`u32`/`i64` for emails, money, IDs, titles in signatures
 - `bool` flags and clusters of `Option` fields that encode a state
 - authorization as `if user.is_admin` checks instead of capability values; ownership checks far from the action
-- **Complete mediation:** every read and every write goes through the core. Look for handlers that query the database or read state, caches or the event log themselves (`SELECT … WHERE owner = $1` in a handler is a permission check in unproven code), state types with public fields or getters, events a shell can construct, and more than one place where a credential becomes a user. In a zdack project: `State` fields private, every `Event` variant `#[non_exhaustive]`, reads through `query` (or `needs`/`answer` with a database), one authentication function in the shell.
+- **Complete mediation:** every read and every write goes through the core. Look for handlers that query the database or read state, caches or the event log themselves (`SELECT … WHERE owner = $1` in a handler is a permission check in unproven code), state types with public fields or getters, events a shell can construct, and more than one place where a credential becomes a user. In a zdack project: `State` fields private, `Event` sealed by its type (`pub struct Event(EventKind)`; older projects: every variant `#[non_exhaustive]`, which nothing enforces for new variants), reads through `Ledger::query` (or `needs`/`answer` with a database), one authentication function in the shell.
 - raw request data reaching business logic; secrets in `Debug`/logs
 - money or quantities as floats; unchecked arithmetic
 - missing idempotency on mutating endpoints
 - hash-map iteration in state, hidden time/randomness/env reads in logic
 - `unsafe`
 - **Replayable logs:** one structured line per request with the git sha, the parsed input and the outcome. No logging inside the core.
-- **Atomic requests:** loading facts, deciding and writing happen in one transaction, or with optimistic versioning. Idempotency keys are protected by a unique constraint.
-- **Audit trail:** events are stored append-only, in the same transaction as the state they change.
+- **Atomic requests:** loading facts, deciding and writing happen in one transaction, or with optimistic versioning. Idempotency keys are protected by a unique constraint. In a zdack project this is a type: `decide` gets `&State`/`&Facts`, never `&mut`; the shell holds a core-owned `Ledger` (or `Tx` over its database) and commits a `Decision<'tx>` only through the transaction that made it. Look for shells that own the state themselves (`Mutex<State>` plus an `execute` that calls `decide` and `apply`), that lock twice per request, or that apply events outside the core; for a model-checked interleaving of two requests with a non-atomic store in the teeth test; and for a concurrency test against the real store.
+- **Audit trail:** events are stored append-only, in the same transaction as the state they change, and persisted before they are applied. Stored events come back only through a core restore that decides every entry again (`Ledger::restore`), never by building a state in the shell.
 
 ## 3. Score
 
-Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · complete mediation (reads and writes) · idempotency · spec + model checking · lints/CI · supply chain.
+Per principle, 0 (absent) to 3 (enforced by compiler or checker): pure core · parsed inputs · typed IDs/units · state as enums · capabilities/witnesses · complete mediation (reads and writes) · atomic commit · idempotency · spec + model checking · lints/CI · supply chain.
 
 ## 4. Plan
 

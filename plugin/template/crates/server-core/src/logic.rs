@@ -6,10 +6,13 @@
 //! Both are pure and total, so properties are proven by induction:
 //! holds initially + preserved by every step ⇒ always holds.
 //!
+//! Both are crate-private. `decide` is read-only (it gets `&State`, never `&mut`), and `apply`
+//! takes the state by value; the only caller that applies events to the live state is
+//! `Tx::commit` in `ledger.rs`, the commit boundary.
+//!
 //! Complete mediation for writes: an [`Event`] can only be made here, from a capability
-//! (`Authenticated`) or a witness (`Owns`). Every variant is `#[non_exhaustive]`, so outside
-//! this crate an event can be inspected but not constructed, and `State` changes only by
-//! applying events `decide` returned.
+//! (`Authenticated`) or a witness (`Owns`). `Event` is a struct with a private field, so outside
+//! this crate an event can be read (`kind`) but not made, whatever [`EventKind`] variants exist.
 
 use crate::auth::Authenticated;
 use crate::model::{State, Todo};
@@ -20,7 +23,7 @@ use core::marker::PhantomData;
 use domain::{IdempotencyKey, Title, TodoId, UserId};
 
 /// Everything a guest CAN express. There is no other variant.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GuestCmd {
     /// Leave a log message.
     Log {
@@ -30,7 +33,7 @@ pub enum GuestCmd {
 }
 
 /// Commands of logged-in users.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UserCmd {
     /// Create a todo.
     Create {
@@ -75,12 +78,31 @@ pub struct Envelope {
 
 /// What happened. The single source of truth.
 ///
-/// Every variant is `#[non_exhaustive]`: shells match on events (with `..`) but cannot build
-/// one. A new variant gets the attribute too, or a shell could forge it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
+/// Sealed by its private field: outside this crate an event can be read ([`Event::kind`]) but not
+/// made, and the core makes one only in `decide`, from a capability or a witness. The seal is
+/// structural: it covers every variant of [`EventKind`], including the ones added later, with no
+/// attribute to remember per variant.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Event(EventKind);
+
+impl Event {
+    /// Seals what `decide` (or the spec's test doubles) decided. Crate-private on purpose.
+    pub(crate) const fn new(kind: EventKind) -> Self {
+        Self(kind)
+    }
+
+    /// What happened, as plain data.
+    #[must_use]
+    pub const fn kind(&self) -> &EventKind {
+        &self.0
+    }
+}
+
+/// What an event says, as plain data. Anyone can write one down (a shell parsing its journal
+/// does), but only the core turns one into an [`Event`], and only an `Event` changes state.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventKind {
     /// A todo was created.
-    #[non_exhaustive]
     Created {
         /// New ID.
         id: TodoId,
@@ -90,7 +112,6 @@ pub enum Event {
         title: Title,
     },
     /// A todo was completed.
-    #[non_exhaustive]
     Completed {
         /// Target.
         id: TodoId,
@@ -98,7 +119,6 @@ pub enum Event {
         by: UserId,
     },
     /// A todo was deleted.
-    #[non_exhaustive]
     Deleted {
         /// Target.
         id: TodoId,
@@ -106,7 +126,6 @@ pub enum Event {
         by: UserId,
     },
     /// Log entry.
-    #[non_exhaustive]
     Logged {
         /// Who (`None` = guest).
         actor: Option<UserId>,
@@ -114,15 +133,17 @@ pub enum Event {
         message: String,
     },
     /// An accepted request's key. Later requests with this key are no-ops.
-    #[non_exhaustive]
     KeyUsed {
         /// The key.
         key: IdempotencyKey,
     },
 }
 
+/// The result of `decide`: the events to commit, or why the request was rejected.
+pub type Outcome = Result<Vec<Event>, DecideError>;
+
 /// Why a request was rejected. A rejected request does not use up its key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DecideError {
     /// Does not exist OR belongs to someone else (deliberately indistinguishable).
     NotFound,
@@ -168,19 +189,19 @@ pub(crate) fn complete(proof: &Owns<'_>) -> Vec<Event> {
     if proof.todo.done {
         vec![] // already done: accepted, nothing changes
     } else {
-        vec![Event::Completed {
+        vec![Event::new(EventKind::Completed {
             id: proof.id,
             by: proof.by,
-        }]
+        })]
     }
 }
 
 /// Deleting requires a proof of ownership.
 pub(crate) fn delete(proof: &Owns<'_>) -> Vec<Event> {
-    vec![Event::Deleted {
+    vec![Event::new(EventKind::Deleted {
         id: proof.id,
         by: proof.by,
-    }]
+    })]
 }
 
 /// The ID the next create receives, or `None` when every ID is taken.
@@ -194,17 +215,18 @@ pub(crate) fn advance(next_id: u32, id: TodoId) -> u32 {
     next_id.max(id.get().saturating_add(1))
 }
 
-/// Decides which events an envelope produces. Pure and total.
+/// Decides which events an envelope produces. Pure, total and read-only: it sees `&State`.
+/// Shells reach it only through `Tx::decide`, on the snapshot of their transaction.
 ///
 /// # Errors
 /// [`DecideError::NotFound`] for foreign/unknown todos,
 /// [`DecideError::IdSpaceExhausted`] when no ID is left.
-pub fn decide(s: &State, envelope: &Envelope) -> Result<Vec<Event>, DecideError> {
+pub(crate) fn decide(s: &State, envelope: &Envelope) -> Outcome {
     if s.is_key_used(envelope.key) {
         return Ok(vec![]); // a retry of something already done
     }
     let mut events = decide_request(s, &envelope.request)?;
-    events.push(Event::KeyUsed { key: envelope.key });
+    events.push(Event::new(EventKind::KeyUsed { key: envelope.key }));
     Ok(events)
 }
 
@@ -218,10 +240,10 @@ fn decide_request(s: &State, request: &Request) -> Result<Vec<Event>, DecideErro
 /// What a guest's command produces. It needs no state: a guest can only log (P1).
 pub(crate) fn decide_guest(cmd: &GuestCmd) -> Vec<Event> {
     match cmd {
-        GuestCmd::Log { message } => vec![Event::Logged {
+        GuestCmd::Log { message } => vec![Event::new(EventKind::Logged {
             actor: None,
             message: message.clone(),
-        }],
+        })],
     }
 }
 
@@ -229,26 +251,27 @@ fn decide_user(s: &State, user: UserId, cmd: &UserCmd) -> Result<Vec<Event>, Dec
     match cmd {
         UserCmd::Create { title } => {
             let id = issue_id(s.next_id).ok_or(DecideError::IdSpaceExhausted)?;
-            Ok(vec![Event::Created {
+            Ok(vec![Event::new(EventKind::Created {
                 id,
                 owner: user,
                 title: title.clone(),
-            }])
+            })])
         }
         UserCmd::Complete { id } => check_owner(s, user, *id).map(|p| complete(&p)),
         UserCmd::Delete { id } => check_owner(s, user, *id).map(|p| delete(&p)),
-        UserCmd::Log { message } => Ok(vec![Event::Logged {
+        UserCmd::Log { message } => Ok(vec![Event::new(EventKind::Logged {
             actor: Some(user),
             message: message.clone(),
-        }]),
+        })]),
     }
 }
 
-/// Applies an event. Total: every input yields a state, nothing can panic.
+/// Applies an event, by value. Total: every input yields a state, nothing can panic.
+/// Crate-private: outside the core, state changes only through `Tx::commit`.
 #[must_use]
-pub fn apply(mut s: State, e: &Event) -> State {
-    match e {
-        Event::Created { id, owner, title } => {
+pub(crate) fn apply(mut s: State, e: &Event) -> State {
+    match e.kind() {
+        EventKind::Created { id, owner, title } => {
             s.todos.insert(
                 *id,
                 Todo {
@@ -259,25 +282,25 @@ pub fn apply(mut s: State, e: &Event) -> State {
             );
             s.next_id = advance(s.next_id, *id);
         }
-        Event::Completed { id, .. } => {
+        EventKind::Completed { id, .. } => {
             if let Some(t) = s.todos.get_mut(id) {
                 t.done = true;
             }
         }
-        Event::Deleted { id, .. } => {
+        EventKind::Deleted { id, .. } => {
             s.todos.remove(id);
             s.deleted.insert(*id);
         }
-        Event::Logged { .. } => {}
-        Event::KeyUsed { key } => {
+        EventKind::Logged { .. } => {}
+        EventKind::KeyUsed { key } => {
             s.used_keys.insert(*key);
         }
     }
     s
 }
 
-/// Applies a sequence of events.
+/// Applies a sequence of events, by value.
 #[must_use]
-pub fn apply_all(s: State, events: &[Event]) -> State {
+pub(crate) fn apply_all(s: State, events: &[Event]) -> State {
     events.iter().fold(s, apply)
 }

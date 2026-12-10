@@ -25,7 +25,8 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 
 ## 2. Shell
 
-- **Server:** add the route/handler in `server-shell`: wrap input in `Untrusted`, parse, get the actor from the shell's single authentication function, build the `Envelope` (idempotency key from the header), call `decide`/`apply`, map errors to status codes. Reads build a `QueryEnvelope` and call `query` (with a database: run what `needs` asks for, pass the rows to `answer`); a handler never reads state or storage itself. No `if` about business rules.
+- **Server:** add the route/handler in `server-shell`: wrap input in `Untrusted`, parse, get the actor from the shell's single authentication function, build the `Envelope` (idempotency key from the header), and run it through the shell's one commit point: `ledger.transact(|tx| { let d = tx.decide(&envelope); tx.commit(d, persist) })` under the store's lock (with a database: load the facts through the same transaction). Map errors to status codes. Reads build a `QueryEnvelope` and call `ledger.query` (with a database: run what `needs` asks for, pass the rows to `answer`); a handler never reads state or storage itself. No `if` about business rules.
+- **Journal:** a new event or command variant needs its stored form in the shell's journal format, both directions (the exhaustive matches show where). Never apply events or build state in the shell; restore goes through `Ledger::restore`.
 - **Bridge:** mirror new events/effects/screen fields in `bindings` (the exhaustive matches show where), then regenerate Kotlin (see `references/bridge.md`).
 - **Kotlin:** handle new sealed-class cases in `when` without `else`; render new `Screen` fields; execute new effects in `EffectRunner`. See `references/shell-kotlin.md`.
 

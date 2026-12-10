@@ -170,6 +170,37 @@ pub fn assert_caught<S: Debug, I: Debug>(name: &str, result: Result<Stats, Failu
     }
 }
 
+/// Asserts that exploration FAILED with a violation of `property`: the violation's message
+/// starts with it (e.g. `"P4"`). A teeth test that names the property shows that the broken
+/// implementation is caught for the intended reason, not by accident.
+///
+/// # Panics
+/// If the broken implementation passed, or was caught by another property.
+#[expect(
+    clippy::panic,
+    reason = "test helper: a panic is how a test reports failure"
+)]
+pub fn assert_caught_by<S: Debug, I: Debug>(
+    name: &str,
+    property: &str,
+    result: Result<Stats, Failure<S, I>>,
+) {
+    match result {
+        Err(Failure::Violation(v)) if v.message.starts_with(property) => {}
+        Err(Failure::Violation(v)) => panic!(
+            "`{name}` was caught by {} instead of {property}\n  shortest trace: {:#?}",
+            v.message, v.trace
+        ),
+        Ok(stats) => panic!(
+            "SPECIFICATION TOO WEAK: the broken implementation `{name}` passed every check ({} states). Add a property that rules it out.",
+            stats.states
+        ),
+        Err(Failure::TooManyStates(n)) => {
+            panic!("state space too large ({n} states) while checking `{name}`")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

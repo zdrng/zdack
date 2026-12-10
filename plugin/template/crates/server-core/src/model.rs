@@ -1,8 +1,8 @@
 //! The server's state. It only ever arises from `State::default()` plus applied events.
 //!
 //! Complete mediation: outside this crate `State` is opaque. Its fields are private, it has
-//! no public getters, and its `Debug` prints nothing of its content. A shell holds a `State`
-//! and hands it to the core: writes go through `decide`/`apply`, reads through `query`.
+//! no public getters, and its `Debug` prints nothing of its content. The live state sits inside
+//! a `Ledger`: writes go through `Ledger::transact`, reads through `Ledger::query`.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use domain::{IdempotencyKey, Title, TodoId, UserId};
@@ -19,8 +19,8 @@ pub(crate) struct Todo {
 }
 
 /// The entire server state. Fields are crate-private: the shell cannot build an
-/// inconsistent state, cannot change it except by applying events the core decided, and
-/// cannot read it except through `query`.
+/// inconsistent state, cannot change it except by committing a decision, and cannot read it
+/// except through `query`.
 #[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(test, derive(Debug))]
 pub struct State {

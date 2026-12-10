@@ -3,16 +3,25 @@
 //! The world: 2 users + a guest, 3 todo IDs, 6 idempotency keys, up to 6 steps deep.
 //! Every reachable state is visited and every possible request and every possible query is
 //! checked in it. Within these bounds this is exhaustive, not random.
+//!
+//! Two more worlds: two clients whose requests interleave (arrive, then commit) against a store
+//! (3 keys × 6 conflicting requests, either client may send any of them, 8 steps deep), and
+//! every real or forged journal entry of a small world (1911 of them) against restore.
 
 use crate::auth::{Actor, Authenticated, Sessions};
-use crate::logic::{DecideError, Envelope, Event, GuestCmd, Request, UserCmd, apply_all, decide};
+use crate::ledger::{Claim, Divergence, Entry, Ledger, replay};
+use crate::logic::{
+    DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all, decide,
+};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
-use crate::spec::{self, Answer, Ask, Decide, Outcome};
+use crate::spec::{self, Answer, Ask, Decide, Outcome, Replay};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use domain::{IdempotencyKey, Secret, Title, TodoId, Untrusted, UserId};
-use testkit::{Bounds, Failure, Stats, assert_caught, assert_holds, explore};
+use testkit::{Bounds, Failure, Stats, assert_caught, assert_caught_by, assert_holds, explore};
 
 const USERS: [UserId; 2] = [UserId::from_raw(1), UserId::from_raw(2)];
 const IDS: [TodoId; 3] = [
@@ -147,20 +156,23 @@ fn broken_permissive(s: &State, env: &Envelope) -> Outcome {
     let by = me.unwrap_or(UserId::from_raw(0));
     let event = match &env.request {
         Request::Guest(GuestCmd::Log { message }) | Request::User(_, UserCmd::Log { message }) => {
-            Event::Logged {
+            EventKind::Logged {
                 actor: me,
                 message: message.clone(),
             }
         }
-        Request::User(_, UserCmd::Create { title }) => Event::Created {
+        Request::User(_, UserCmd::Create { title }) => EventKind::Created {
             id: TodoId::from_raw(s.next_id),
             owner: by,
             title: title.clone(),
         },
-        Request::User(_, UserCmd::Complete { id }) => Event::Completed { id: *id, by },
-        Request::User(_, UserCmd::Delete { id }) => Event::Deleted { id: *id, by },
+        Request::User(_, UserCmd::Complete { id }) => EventKind::Completed { id: *id, by },
+        Request::User(_, UserCmd::Delete { id }) => EventKind::Deleted { id: *id, by },
     };
-    Ok(vec![event, Event::KeyUsed { key: env.key }])
+    Ok(vec![
+        Event::new(event),
+        Event::new(EventKind::KeyUsed { key: env.key }),
+    ])
 }
 
 /// Correct, except that it forgets idempotency.
@@ -248,6 +260,507 @@ fn overfetching_shell(s: &State, q: &QueryEnvelope) -> Answer {
 #[test]
 fn over_fetching_is_caught_by_the_core() {
     let _stats = assert_holds(check_with(decide, overfetching_shell));
+}
+
+// ───────────── Concurrency: two requests, interleaved ─────────────
+// A request takes two steps at a store: it arrives (a store may decide on it already), and it is
+// committed. Two clients send requests at the same time, and every interleaving of their steps is
+// explored. Each commit is judged by `spec::check_commit` against the state it lands on, and
+// after every step the journal must restore to the state (F6).
+
+const CLIENTS: usize = 2;
+
+const CONCURRENT_BOUNDS: Bounds = Bounds {
+    max_depth: 8,
+    max_states: 400_000,
+};
+
+/// A client's request at the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Flight {
+    /// Nothing in flight.
+    #[default]
+    Idle,
+    /// Arrived (envelope by index), not committed yet.
+    Sent(usize),
+    /// Decided on the snapshot of its arrival, not committed yet (only a non-atomic store).
+    Decided(usize, Outcome),
+}
+
+/// The store's ledger, its journal, and what each client has in flight.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct World {
+    ledger: Ledger,
+    journal: Vec<Entry>,
+    flights: [Flight; CLIENTS],
+}
+
+/// One step of one client.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    /// The client's request arrives at the store.
+    Send { client: usize, envelope: usize },
+    /// The store commits the client's request.
+    Commit { client: usize },
+}
+
+/// What one commit did, for the spec to judge.
+struct Committed {
+    before: State,
+    envelope: Envelope,
+    outcome: Outcome,
+    after: State,
+}
+
+/// A store as the model sees it: one step of one client on a world.
+type Store = fn(&World, Op, &[Envelope]) -> (World, Option<Committed>);
+
+/// The real ledger. `decide` and `commit` happen in one `transact`, whose `Decision` cannot
+/// leave it (trybuild cases): no commit of another request can come in between, so a request is
+/// decided on the state its commit lands on. Arrival only queues the envelope.
+fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Committed>) {
+    let mut next = w.clone();
+    match op {
+        Op::Send { client, envelope } => {
+            if next.flights[client] == Flight::Idle {
+                next.flights[client] = Flight::Sent(envelope);
+            }
+            (next, None)
+        }
+        Op::Commit { client } => {
+            let Flight::Sent(index) = next.flights[client] else {
+                return (next, None);
+            };
+            let envelope = envelopes[index].clone();
+            let before = next.ledger.state.clone();
+            let journal = &mut next.journal;
+            let committed = next.ledger.transact(|tx| {
+                let decision = tx.decide(&envelope);
+                tx.commit(decision, |entry| {
+                    journal.push(entry.clone());
+                    Ok::<(), Infallible>(())
+                })
+            });
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(never) => match never {},
+            };
+            next.flights[client] = Flight::Idle;
+            let after = next.ledger.state.clone();
+            let done = Committed {
+                before,
+                envelope,
+                outcome,
+                after,
+            };
+            (next, Some(done))
+        }
+    }
+}
+
+/// Broken: decides when a request arrives, on the snapshot of that moment, and commits that
+/// decision later onto whatever the state is by then. A shell that locks to decide, unlocks, and
+/// locks again to write. The ledger's types rule this out; the spec must catch it anyway.
+fn non_atomic_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Committed>) {
+    let mut next = w.clone();
+    match op {
+        Op::Send { client, envelope } => {
+            if next.flights[client] == Flight::Idle {
+                let outcome = decide(&next.ledger.state, &envelopes[envelope]);
+                next.flights[client] = Flight::Decided(envelope, outcome);
+            }
+            (next, None)
+        }
+        Op::Commit { client } => {
+            let Flight::Decided(index, outcome) = core::mem::take(&mut next.flights[client]) else {
+                return (w.clone(), None);
+            };
+            let envelope = envelopes[index].clone();
+            let before = next.ledger.state.clone();
+            if let Ok(events) = &outcome {
+                if !events.is_empty() {
+                    next.journal.push(Entry::of(&envelope, events));
+                    next.ledger.state = apply_all(before.clone(), events);
+                }
+            }
+            let after = next.ledger.state.clone();
+            let done = Committed {
+                before,
+                envelope,
+                outcome,
+                after,
+            };
+            (next, Some(done))
+        }
+    }
+}
+
+/// Every client can send every envelope, so duplicates (a request and its retry) race too.
+fn any_client_any_envelope(envelopes: &[Envelope]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for client in 0..CLIENTS {
+        for envelope in 0..envelopes.len() {
+            ops.push(Op::Send { client, envelope });
+        }
+        ops.push(Op::Commit { client });
+    }
+    ops
+}
+
+/// Client `i` sends only envelope `i`: two different requests race, no duplicates.
+fn one_envelope_each() -> Vec<Op> {
+    (0..CLIENTS)
+        .flat_map(|client| {
+            [
+                Op::Send {
+                    client,
+                    envelope: client,
+                },
+                Op::Commit { client },
+            ]
+        })
+        .collect()
+}
+
+fn check_store(
+    store: Store,
+    replay: Replay,
+    initial: World,
+    envelopes: &[Envelope],
+    ops: &[Op],
+) -> Result<Stats, Failure<World, Op>> {
+    explore(
+        initial,
+        ops,
+        CONCURRENT_BOUNDS,
+        |w, op| store(w, *op, envelopes).0,
+        |w, op| {
+            let (next, committed) = store(w, *op, envelopes);
+            if let Some(c) = committed {
+                spec::check_commit(&c.before, &c.envelope, &c.outcome, &c.after)?;
+            }
+            if spec::journal_restores(replay, &next.journal, &next.ledger.state) {
+                Ok(())
+            } else {
+                Err("F6 journal_restores".into())
+            }
+        },
+    )
+}
+
+fn envelope(key: usize, request: Request) -> Envelope {
+    Envelope {
+        key: KEYS[key],
+        request,
+    }
+}
+
+fn create(user: usize) -> Request {
+    Request::User(
+        Authenticated::assume(USERS[user]),
+        UserCmd::Create { title: title() },
+    )
+}
+
+fn complete(user: usize, id: usize) -> Request {
+    Request::User(
+        Authenticated::assume(USERS[user]),
+        UserCmd::Complete { id: IDS[id] },
+    )
+}
+
+fn delete(user: usize, id: usize) -> Request {
+    Request::User(
+        Authenticated::assume(USERS[user]),
+        UserCmd::Delete { id: IDS[id] },
+    )
+}
+
+fn guest_log() -> Request {
+    Request::Guest(GuestCmd::Log {
+        message: "hi".into(),
+    })
+}
+
+/// Conflicting requests (two creates, complete against delete, a foreign delete) and duplicates
+/// (both clients can send the same envelope: a request and its retry).
+fn concurrent_envelopes() -> Vec<Envelope> {
+    let requests = [
+        create(0),
+        create(1),
+        complete(0, 0),
+        delete(0, 0),
+        delete(1, 0),
+        guest_log(),
+    ];
+    (0..3)
+        .flat_map(|key| requests.iter().map(move |r| envelope(key, r.clone())))
+        .collect()
+}
+
+/// The world after committing `envelopes` one after another through the real ledger.
+fn world_after(envelopes: &[Envelope]) -> World {
+    (0..envelopes.len()).fold(World::default(), |w, index| {
+        let sent = ledger_store(
+            &w,
+            Op::Send {
+                client: 0,
+                envelope: index,
+            },
+            envelopes,
+        )
+        .0;
+        ledger_store(&sent, Op::Commit { client: 0 }, envelopes).0
+    })
+}
+
+#[test]
+fn concurrent_requests_through_the_ledger_satisfy_the_spec() {
+    let envelopes = concurrent_envelopes();
+    let stats = assert_holds(check_store(
+        ledger_store,
+        replay,
+        World::default(),
+        &envelopes,
+        &any_client_any_envelope(&envelopes),
+    ));
+    #[expect(
+        clippy::print_stdout,
+        reason = "shows the size of the explored state space"
+    )]
+    {
+        println!(
+            "OK: {} interleaved worlds, {} steps checked",
+            stats.states, stats.transitions
+        );
+    }
+}
+
+#[test]
+fn a_non_atomic_store_is_caught() {
+    // Lost update: two creates decided on the same snapshot get the same ID, and the second
+    // commit overwrites the first todo.
+    assert_caught_by(
+        "non_atomic: lost update",
+        "P4",
+        check_store(
+            non_atomic_store,
+            replay,
+            World::default(),
+            &[envelope(0, create(0)), envelope(1, create(1))],
+            &one_envelope_each(),
+        ),
+    );
+    // Double use of an idempotency key: a request and its retry, both decided before either
+    // committed, are both carried out.
+    assert_caught_by(
+        "non_atomic: key used twice",
+        "P8",
+        check_store(
+            non_atomic_store,
+            replay,
+            World::default(),
+            &[envelope(0, guest_log())],
+            &any_client_any_envelope(&[envelope(0, guest_log())]),
+        ),
+    );
+    // Check, then act on a changed state: a complete decided while the todo existed, committed
+    // after a delete.
+    let with_todo = [envelope(0, create(0))];
+    assert_caught_by(
+        "non_atomic: complete after delete",
+        "P3",
+        check_store(
+            non_atomic_store,
+            replay,
+            world_after(&with_todo),
+            &[envelope(1, complete(0, 0)), envelope(2, delete(0, 0))],
+            &one_envelope_each(),
+        ),
+    );
+}
+
+// ───────────── Restore: real and forged journal entries ─────────────
+// Every entry a storage could hold in the small world: every claim, with the events it should
+// have and with events it should not (another owner, another ID, another key, no key, nothing).
+// Each one is offered to restore in every state restore can reach; whatever restore accepts is
+// judged by `spec::check_replay` (P11 and every property of a commit).
+
+const RESTORE_BOUNDS: Bounds = Bounds {
+    max_depth: 6,
+    max_states: 200_000,
+};
+
+fn all_entries() -> Vec<Entry> {
+    let ids = [IDS[0], IDS[1]];
+    let keys = [KEYS[0], KEYS[1], KEYS[2]];
+    let hi = || -> String { "hi".into() };
+    let mut claims = vec![Claim::Guest(GuestCmd::Log { message: hi() })];
+    for u in USERS {
+        claims.push(Claim::User(u, UserCmd::Create { title: title() }));
+        claims.push(Claim::User(u, UserCmd::Log { message: hi() }));
+        for id in ids {
+            claims.push(Claim::User(u, UserCmd::Complete { id }));
+            claims.push(Claim::User(u, UserCmd::Delete { id }));
+        }
+    }
+    let mut domain = vec![
+        None,
+        Some(EventKind::Logged {
+            actor: None,
+            message: hi(),
+        }),
+    ];
+    for u in USERS {
+        domain.push(Some(EventKind::Logged {
+            actor: Some(u),
+            message: hi(),
+        }));
+        for id in ids {
+            domain.push(Some(EventKind::Created {
+                id,
+                owner: u,
+                title: title(),
+            }));
+            domain.push(Some(EventKind::Completed { id, by: u }));
+            domain.push(Some(EventKind::Deleted { id, by: u }));
+        }
+    }
+    let mut stored: Vec<Vec<EventKind>> = vec![vec![]];
+    for key in keys {
+        for d in &domain {
+            stored.push(
+                d.iter()
+                    .cloned()
+                    .chain([EventKind::KeyUsed { key }])
+                    .collect(),
+            );
+        }
+    }
+    let mut entries = Vec::new();
+    for key in keys {
+        for claim in &claims {
+            for events in &stored {
+                entries.push(Entry {
+                    key,
+                    claim: claim.clone(),
+                    events: events.clone(),
+                });
+            }
+        }
+    }
+    entries
+}
+
+fn check_restore(replay: Replay) -> Result<Stats, Failure<State, Entry>> {
+    explore(
+        State::default(),
+        &all_entries(),
+        RESTORE_BOUNDS,
+        |s, e| replay(s.clone(), e).unwrap_or_else(|_| s.clone()),
+        |s, e| spec::check_replay(replay, s, e).map_err(Into::into),
+    )
+}
+
+/// Broken: trusts the storage and applies whatever an entry stores.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "must match the `Replay` signature"
+)]
+fn broken_replay_trusts_storage(s: State, entry: &Entry) -> Result<State, Divergence> {
+    let events: Vec<Event> = entry.events.iter().cloned().map(Event::new).collect();
+    Ok(apply_all(s, &events))
+}
+
+/// Broken: decides the claim again but applies its own decision, whatever the entry stores. The
+/// restored state is valid, but it is not what the journal says happened.
+fn broken_replay_ignores_stored(s: State, entry: &Entry) -> Result<State, Divergence> {
+    match decide(&s, &entry.envelope()) {
+        Ok(events) if !events.is_empty() => Ok(apply_all(s, &events)),
+        Ok(_) => Err(Divergence::Retry),
+        Err(e) => Err(Divergence::Rejected(e)),
+    }
+}
+
+/// Broken: refuses every journal. Never restores anything wrong, never restores anything.
+fn broken_replay_rejects_all(_: State, _: &Entry) -> Result<State, Divergence> {
+    Err(Divergence::OtherEvents)
+}
+
+#[test]
+fn restore_accepts_only_what_the_core_decides() {
+    let stats = assert_holds(check_restore(replay));
+    #[expect(
+        clippy::print_stdout,
+        reason = "shows the size of the explored state space"
+    )]
+    {
+        println!(
+            "OK: {} restored states, {} stored entries offered",
+            stats.states, stats.transitions
+        );
+    }
+}
+
+#[test]
+fn restore_has_teeth() {
+    assert_caught(
+        "replay_trusts_storage",
+        check_restore(broken_replay_trusts_storage),
+    );
+    assert_caught_by(
+        "replay_ignores_stored",
+        "P11",
+        check_restore(broken_replay_ignores_stored),
+    );
+    assert_caught_by(
+        "replay_rejects_all",
+        "F6",
+        check_store(
+            ledger_store,
+            broken_replay_rejects_all,
+            World::default(),
+            &concurrent_envelopes(),
+            &any_client_any_envelope(&concurrent_envelopes()),
+        ),
+    );
+}
+
+#[test]
+fn restore_names_the_first_divergent_entry() {
+    let journal = world_after(&[envelope(0, create(0)), envelope(1, guest_log())]).journal;
+    assert!(
+        Ledger::restore(journal.clone()).is_ok(),
+        "the real journal restores"
+    );
+    let mut forged = journal.clone();
+    forged.push(journal[0].clone()); // the same entry again: a retry is never journaled
+    assert_eq!(
+        Ledger::restore(forged).map(|_| ()),
+        Err(crate::ledger::RestoreError {
+            entry: 2,
+            divergence: Divergence::Retry,
+        })
+    );
+    let mut foreign = journal;
+    foreign.push(Entry {
+        key: KEYS[2],
+        claim: Claim::User(USERS[1], UserCmd::Delete { id: IDS[0] }),
+        events: vec![
+            EventKind::Deleted {
+                id: IDS[0],
+                by: USERS[1],
+            },
+            EventKind::KeyUsed { key: KEYS[2] },
+        ],
+    });
+    assert_eq!(
+        Ledger::restore(foreign).map(|_| ()),
+        Err(crate::ledger::RestoreError {
+            entry: 2,
+            divergence: Divergence::Rejected(DecideError::NotFound),
+        })
+    );
 }
 
 // ───────────── Boundaries the small world never reaches ─────────────

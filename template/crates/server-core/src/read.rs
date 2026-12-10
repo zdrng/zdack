@@ -5,7 +5,7 @@
 //!   query(state, query) -> View    the same over the in-memory state: answer(needs, load)
 //!
 //! A read produces no events and cannot change anything: it takes `&State` and returns a
-//! `View`. Its authority comes from the same capability as a write ([`Authenticated`]), and
+//! `View` (shells call it as `Ledger::query`, with `&Ledger`). Its authority comes from the same capability as a write ([`Authenticated`]), and
 //! every row passes the one visibility rule (`sees`) before it reaches a view, however it
 //! was loaded. A shell that over-fetches cannot leak: the extra rows are dropped here.
 
@@ -44,7 +44,7 @@ pub enum QueryError {
 }
 
 /// What a query needs from storage, as data. A database shell turns it into one `SELECT`;
-/// the in-memory state answers it in [`query`]. Loading more than this is harmless (the core
+/// the in-memory ledger answers it in [`crate::Ledger::query`]. Loading more than this is harmless (the core
 /// drops what the reader may not see); loading less is not caught.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
@@ -173,10 +173,10 @@ fn load(s: &State, load: Load) -> Vec<Row> {
 }
 
 /// Answers a query over the in-memory state: [`answer`] on what [`needs`] loads. Pure and
-/// total. The only read path into a [`State`].
+/// total. The only read path into a [`State`]; shells reach it as `Ledger::query`.
 ///
 /// # Errors
 /// [`QueryError::NotFound`] when the asked-for todo is missing or foreign.
-pub fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError> {
+pub(crate) fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError> {
     answer(q, &load(s, needs(q)))
 }

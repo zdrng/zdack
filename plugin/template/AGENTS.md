@@ -5,6 +5,7 @@ zdack project (this repository contains a zdack.toml). Load the `zdack` skill fo
 - Business logic lives only in the core crates listed in zdack.toml: no_std, pure, total, no panics.
 - Shells (HTTP, DB, UI, bindings) parse input, call the core, render output, execute effects. No decisions.
 - Complete mediation: every read and every write goes through the core. Shells never read or change state themselves.
+- Decide and commit are atomic by construction: decide gets only &State/&Facts; state changes only by applying events inside the core; a decision is committed only by the transaction it was made in.
 - Raw input enters as Untrusted<T> and becomes a domain type only by parsing. Secrets are Secret<T>.
 - Invalid states must be unrepresentable: newtypes, enums with data, capabilities, witnesses, typestate.
 - spec.rs is the contract. Every change to it needs the user's explicit approval: show the change in plain words first.

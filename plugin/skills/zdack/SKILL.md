@@ -32,7 +32,7 @@ scripts/verify.sh        Definition of Done
 
 - **The core is always Rust.** Core crates are `#![cfg_attr(not(test), no_std)]`, have no runtime dependencies except other core crates, and contain all business logic.
 - **Shells are free to choose** (axum, Compose, React, Leptos …) and stay dumb: parse input, call the core, render output, execute effects.
-- **Server core:** `decide(&State, &Envelope) -> Result<Vec<Event>, Error>` and `apply(State, &Event) -> State` for writes, `query(&State, &QueryEnvelope) -> Result<View, QueryError>` for reads.
+- **Server core:** `decide(&State, &Envelope) -> Result<Vec<Event>, Error>` (read-only) and `apply(State, &Event) -> State` (by value) for writes, `query(&State, &QueryEnvelope) -> Result<View, QueryError>` for reads. All three are crate-private: shells hold a core-owned `Ledger` and write through `ledger.transact(|tx| { let d = tx.decide(&env); tx.commit(d, persist) })`, read through `ledger.query`, and start with `Ledger::restore(journal)`.
 - **App core (Elm-style):** `update(Model, &Event) -> (Model, Vec<Effect>)` and `view(&Model) -> ViewModel`. Effects (HTTP calls) are **data**; the shell executes them and sends the result back as an event.
 - **The bridge** exposes exactly three things to a UI: events in, a plain `Screen` record out, effects to execute. Rules are never duplicated in Kotlin or TypeScript: the shell asks the core.
 
@@ -49,7 +49,8 @@ The reference implementation is the template that ships with zdack: `template/` 
 ## Hard rules
 
 **Always**
-- **Every read and every write goes through the core** (complete mediation). Writes through `decide`/`apply`, reads through `query`; both take their authority from the same capabilities and witnesses. `State` has private fields, no public getters and a redacted `Debug`; every `Event` variant is `#[non_exhaustive]`, so a shell cannot forge one; views are built only by the core. With a database the core says what to load (`needs`) and checks every returned row again (`answer`). See pattern 19 in `references/patterns.md`.
+- **Every read and every write goes through the core** (complete mediation). Writes through `decide`/`apply`, reads through `query`; both take their authority from the same capabilities and witnesses. `State` has private fields, no public getters and a redacted `Debug`; `Event` is sealed by its type (`pub struct Event(EventKind)`, private field), so a shell cannot forge one, whatever variants are added; views are built only by the core. With a database the core says what to load (`needs`) and checks every returned row again (`answer`). See pattern 19 in `references/patterns.md`.
+- **Decision and commit are atomic by construction** (pattern 20). `decide` is read-only (`&State` or `&Facts`, never `&mut`); state changes only by applying events by value, inside the core; exclusivity lives only at the commit boundary: a transaction (`Tx<'tx>`) is the only holder of `&mut`, its `Decision<'tx>` carries an invariant brand, and only the same transaction commits it, consuming both. The journal entry is persisted before the events are applied, and a stored journal comes back only through `Ledger::restore`, which decides every entry again. With a database, facts are loaded and events written only through the same transaction; whether the database isolates it is tested, not proven.
 - Domain values are newtypes with a private field, created only by parsing `Untrusted<T>` (or `nutype` for standard cases).
 - One ID type per entity (`UserId`, `TodoId`), never a bare integer in a signature.
 - Secrets are `Secret<T>`: no `Display`, redacted `Debug`, explicit `expose()`.
@@ -69,6 +70,7 @@ The reference implementation is the template that ships with zdack: `template/` 
 - Working around a compiler error by making a field `pub`, a constructor public, or cloning to escape a witness borrow. Such an error usually means the code attempts what the design forbids. Re-examine the design.
 - Business rules in a shell. If Kotlin or TypeScript needs to know whether something is valid, the core says so in the `Screen`.
 - A handler that reads state, storage or the event log itself (`SELECT … WHERE owner = $1` in a handler, filtering events in the shell) instead of asking the core. A `WHERE` clause is a load hint, never the permission check.
+- Deciding on one snapshot and committing on another: locking to decide, unlocking, and locking again to write; handing `decide` a `&mut`; applying events outside the core's commit; loading stored events into a state except through `Ledger::restore`.
 
 ## The specification
 
@@ -78,9 +80,9 @@ The reference implementation is the template that ships with zdack: `template/` 
 - **P…** safety – nothing bad happens
 - **F…** progress – the intended thing actually happens
 
-`check_step(implementation, before, input) -> Result<(), &'static str>` judges one step and names the first violated property. `check_query(implementation, state, query)` does the same for one read. Because both take the implementation as a parameter, the spec can judge deliberately broken implementations.
+`check_step(implementation, before, input) -> Result<(), &'static str>` judges one step and names the first violated property. `check_commit(before, input, outcome, after)` judges a commit against the state it lands on (atomicity), `check_query(implementation, state, query)` one read, `check_replay(restore, state, entry)` one restored journal entry. Because both take the implementation as a parameter, the spec can judge deliberately broken implementations.
 
-**Progress is mandatory.** A core that does nothing satisfies every safety property. Every command or event gets at least one P and one F property, every query a visibility P ("a view contains only what the reader may see") and an F ("the owner sees their own"), checked by `check_query`; and `spec_has_teeth` in `model_check.rs` must show that broken implementations (no-op, permissive, forgets idempotency, a query that leaks foreign items, a query that returns nothing …) are caught.
+**Progress is mandatory.** A core that does nothing satisfies every safety property. Every command or event gets at least one P and one F property, every query a visibility P ("a view contains only what the reader may see") and an F ("the owner sees their own"), checked by `check_query`; and `spec_has_teeth` in `model_check.rs` must show that broken implementations (no-op, permissive, forgets idempotency, a query that leaks foreign items, a query that returns nothing …) are caught. The concurrency model must show that a non-atomic store (decide on a snapshot, commit later onto a changed state) is caught while the real ledger passes, and the restore model that a restore trusting the storage is caught.
 
 ## Workflow
 
@@ -111,7 +113,8 @@ Read `references/operations.md` before writing a shell that talks to a database,
 - The shell writes one structured line per request: `git_sha`, the parsed `Envelope`, the outcome. The sha is baked in at build time by CI (`option_env!("GIT_SHA")`).
 - Events are the audit log. Store them append-only, in the same transaction as the projections.
 - A production log is replayable. An incident becomes a core test: red means fix the code, green-but-wrong means a missing property for `/zdack:spec`.
-- With a database, `decide` takes a `Facts` slice, not the whole world. Each request is one transaction: load facts, decide, write. Steps that must be atomic together are one command. External systems use a core state machine plus an outbox.
+- Events are persisted as journal entries (key, claimed request, events) before they are applied, and restored with `Ledger::restore`, which re-decides each entry. The journal is trusted for who asked; restore guarantees that what it rebuilds is a state the core can reach.
+- With a database, `decide` takes a `Facts` slice, not the whole world. Each request is one transaction: load facts, decide, write, all through the same `Tx`. Isolation (`FOR UPDATE`, optimistic versions, `UNIQUE` on the idempotency key) is tested. Steps that must be atomic together are one command. External systems use a core state machine plus an outbox.
 - Reads go through the core too. With a database the core says what to load (`needs(&Query) -> Load`), the shell runs it, and the core checks every returned row (`answer`). Over-fetching is caught; missing rows are not (tested).
 
 ## Honesty about limits
@@ -122,4 +125,4 @@ Use these terms exactly, in every final report:
 - **symbolically proven** – a Kani harness ran successfully (say so only if it ran)
 - **tested** – property or unit tests
 
-Always unproven: shells (including the one function where a credential becomes an `Actor`, and the queries a database shell runs for `needs`), HTTP/DB/UI libraries, the bridge's FFI layer, the compiler, the OS, and anything in a skipped verify step (e.g. "Kani not installed").
+Always unproven: shells (including the one function where a credential becomes an `Actor`, the queries a database shell runs for `needs`, the journal format and its durability, and the database's isolation of a transaction), the authenticity of what the journal claims, HTTP/DB/UI libraries, the bridge's FFI layer, the compiler, the OS, and anything in a skipped verify step (e.g. "Kani not installed").

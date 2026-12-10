@@ -1,0 +1,28 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/foreign_decision.rs:15:32
+   |
+13 |     a.transact(|tx_a| {
+   |                 ---- `tx_a` declared here, outside of the closure body
+14 |         b.transact(|tx_b| {
+   |                     ---- `tx_b` is a reference that is only valid in the closure body
+15 |             let decided_on_a = tx_a.decide(&envelope);
+   |                                ^^^^^^^^^^^^^^^^^^^^^^ `tx_b` escapes the closure body here
+   |
+   = note: requirement occurs because of the type `Tx<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `Tx<'tx>` is invariant over the parameter `'tx`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/foreign_decision.rs:16:21
+   |
+13 |     a.transact(|tx_a| {
+   |                 ----
+   |                 |
+   |                 `tx_a` is a reference that is only valid in the closure body
+   |                 has type `Tx<'1>`
+...
+16 |             let _ = tx_b.commit(decided_on_a, |_| Ok::<(), ()>(()));
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                     |
+   |                     `tx_a` escapes the closure body here
+   |                     argument requires that `'1` must outlive `'static`

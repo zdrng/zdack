@@ -45,7 +45,7 @@ Checklist for every new query (reads go through the core too):
 ## 3. Types first
 
 - New domain values → newtypes in `domain` with `FromUntrusted` parsers (+ property tests in `props.rs`).
-- New commands/events → enum variants, each event variant `#[non_exhaustive]` (shells must not construct events). New queries → `Query` variants and `#[non_exhaustive]` view types built from a witness. New capabilities/witnesses where permissions depend on data.
+- New commands/events → enum variants (`UserCmd`, `EventKind`). Events stay sealed by the `Event` struct's private field, so a new `EventKind` variant needs no attribute; shells must not construct events. New queries → `Query` variants and `#[non_exhaustive]` view types built from a witness. New capabilities/witnesses where permissions depend on data.
 - Make as many properties as possible **true by type**, and add a `tests/ui/*.rs` trybuild case for each (`TRYBUILD=overwrite cargo test -p <crate> --test compile_fail`, review the `.stderr`).
 
 ## 4. Encode the properties

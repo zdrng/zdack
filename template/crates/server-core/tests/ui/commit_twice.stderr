@@ -1,0 +1,16 @@
+error[E0382]: use of moved value: `tx`
+  --> tests/ui/commit_twice.rs:16:17
+   |
+12 |     ledger.transact(|tx| {
+   |                      -- move occurs because `tx` has type `Tx<'_>`, which does not implement the `Copy` trait
+...
+15 |         let _ = tx.commit(first, |_| Ok::<(), ()>(()));
+   |                    ----------------------------------- `tx` moved due to this method call
+16 |         let _ = tx.commit(second, |_| Ok::<(), ()>(()));
+   |                 ^^ value used here after move
+   |
+note: `server_core::Tx::<'tx>::commit` takes ownership of the receiver `self`, which moves `tx`
+  --> src/ledger.rs
+   |
+   |         self,
+   |         ^^^^

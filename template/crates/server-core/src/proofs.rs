@@ -12,8 +12,10 @@
 //! tests run the whole spec at `u32::MAX - 1` and `u32::MAX`.
 
 use crate::auth::Authenticated;
+use crate::ledger::{Claim, Entry};
 use crate::logic::{
-    DecideError, Event, GuestCmd, advance, complete, decide_guest, delete, issue_id, owns,
+    DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete, decide_guest,
+    delete, issue_id, owns,
 };
 use crate::model::Todo;
 use crate::read::{Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, visible};
@@ -97,11 +99,14 @@ fn only_the_owner_can_mutate_a_todo() {
                 delete(&proof)
             };
             for e in &events {
-                match e {
-                    Event::Completed { id: target, by } | Event::Deleted { id: target, by } => {
+                match e.kind() {
+                    EventKind::Completed { id: target, by }
+                    | EventKind::Deleted { id: target, by } => {
                         assert!(*target == id && *by == todo.owner);
                     }
-                    Event::Created { .. } | Event::Logged { .. } | Event::KeyUsed { .. } => {
+                    EventKind::Created { .. }
+                    | EventKind::Logged { .. }
+                    | EventKind::KeyUsed { .. } => {
                         kani::panic("complete/delete make only Completed/Deleted events");
                     }
                 }
@@ -124,12 +129,14 @@ fn a_guest_can_only_log() {
     });
     assert!(events.len() == 1);
     for e in &events {
-        match e {
-            Event::Logged { actor, .. } => assert!(actor.is_none()),
-            Event::Created { .. }
-            | Event::Completed { .. }
-            | Event::Deleted { .. }
-            | Event::KeyUsed { .. } => kani::panic("a guest triggered something other than a log"),
+        match e.kind() {
+            EventKind::Logged { actor, .. } => assert!(actor.is_none()),
+            EventKind::Created { .. }
+            | EventKind::Completed { .. }
+            | EventKind::Deleted { .. }
+            | EventKind::KeyUsed { .. } => {
+                kani::panic("a guest triggered something other than a log");
+            }
         }
     }
 }
@@ -172,6 +179,45 @@ fn a_view_never_contains_a_foreign_todo() {
         Ok(View::Todos(_)) => kani::panic("one todo was asked for"),
         Err(QueryError::NotFound) => {
             assert!(!rows.iter().any(|r| r.id == id && r.owner == reader));
+        }
+    }
+}
+
+// ───────────── Journal: an entry claims exactly the request that was decided ─────────────
+
+/// Restore trusts a journal entry's claim of who asked, and decides that claim again: for EVERY
+/// user and todo ID, the claim a commit journals names exactly the requester and the command,
+/// and the request restore rebuilds from it is that request again. (Which events restore then
+/// accepts is the model checker's: `restore_accepts_only_what_the_core_decides`.)
+#[kani::proof]
+#[kani::unwind(2)]
+fn a_journal_claim_names_exactly_the_decided_request() {
+    let user = UserId::from_raw(kani::any());
+    let id = TodoId::from_raw(kani::any());
+    let completes: bool = kani::any();
+    let cmd = if completes {
+        UserCmd::Complete { id }
+    } else {
+        UserCmd::Delete { id }
+    };
+    let claim = Claim::of(&Request::User(Authenticated::assume(user), cmd));
+    match &claim {
+        Claim::User(who, UserCmd::Complete { id: target }) => {
+            assert!(*who == user && *target == id && completes);
+        }
+        Claim::User(who, UserCmd::Delete { id: target }) => {
+            assert!(*who == user && *target == id && !completes);
+        }
+        Claim::User(_, UserCmd::Create { .. } | UserCmd::Log { .. }) | Claim::Guest(_) => {
+            kani::panic("the claim names another command");
+        }
+    }
+    match claim.request() {
+        Request::User(who, UserCmd::Complete { id: target } | UserCmd::Delete { id: target }) => {
+            assert!(who.user() == user && target == id);
+        }
+        Request::User(_, UserCmd::Create { .. } | UserCmd::Log { .. }) | Request::Guest(_) => {
+            kani::panic("restore rebuilt another request");
         }
     }
 }
