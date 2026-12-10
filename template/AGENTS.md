@@ -9,6 +9,7 @@ zdack project (this repository contains a zdack.toml). Load the `zdack` skill fo
 - No side effect the spec does not name: every command and event declares its frame (footprint in spec.rs); everything outside it stays unchanged.
 - No flow the spec does not name: what one user is told never depends on another user's data (noninterference, N… in spec.rs); every flow that remains is a named declassification (D…) the user approved.
 - No behaviour the spec does not decide: no property may be vacuous (each one applies in the model check), every input kind × outcome kind is reached or ruled out by a named X…, and the catalogue's questions about what the spec allows go to the user, never answered by the agent.
+- No code the spec does not pin down: every mutant of a core crate is caught by a test or the spec, rejected by its types, or a reviewed equivalence with its reason (verify.sh --full). A surviving mutant becomes a property the user approves (/zdack:gaps), never a test that only kills it.
 - Raw input enters as Untrusted<T> and becomes a domain type only by parsing. Secrets are Secret<T>.
 - Invalid states must be unrepresentable: newtypes, enums with data, capabilities, witnesses, typestate.
 - spec.rs is the contract. Every change to it needs the user's explicit approval: show the change in plain words first.

@@ -346,7 +346,52 @@ Complete mediation has its own cases (pattern 19): `forge_event` (no `Event` fro
 
 ## 18. Finding spec gaps with mutation testing
 
-`cargo mutants --package <core>` changes the code (e.g. `==` → `!=`, deletes `!`, returns defaults) and reruns the tests. A surviving mutant outside `spec.rs` means the spec or the tests cannot tell the difference: add a property or a boundary test. In the template this found 12 gaps in the app core (completion progress, spinner behaviour, data loss on failed refresh) before they were closed.
+**When:** Before every merge (`scripts/verify.sh --full`) and after every feature (`/zdack:gaps`). A mutant is a small change cargo-mutants makes to a core crate: a condition flipped (`>` → `>=`), an operator swapped, a match guard replaced by `true` or `false`, a match arm or a struct field deleted, a function body replaced by a default value (`0`, `None`, `vec![]`, `Ok(Default::default())`). If every test and the whole spec still pass, the mutant **survives**: the original and the mutant are both "correct", so what the code does at that point is decided by nobody. That is room for an effect the spec does not name, and zdack's goal is that nothing the core does is left unnamed.
+
+**The rule.** Every mutant of a core crate is one of:
+- **caught** – a test or a property fails;
+- **rejected by the compiler** – its types rule it out (`Default::default()` for a type without `Default`);
+- **a reviewed equivalence** – it cannot change anything a caller observes, and the user approved a sentence saying why.
+
+`scripts/verify.sh --full` fails on anything else, naming each mutant (`MISSED crates/server-core/src/logic.rs:290:51: replace > with >= in decide_user`).
+
+**A surviving mutant is a spec gap, not a test gap.** Close it with the rule that tells the code from the mutant, in the spec's own terms:
+
+| What the mutant reveals | Closed by |
+|---|---|
+| no property speaks about it ("nothing says what happens to the counter when a create is refused") | a new I/P/F property, with its premise |
+| a property speaks about it but allows both versions | a sharper property ("this todo is done", not "some todo is done") |
+| a footprint names a place the step does not need | a narrower frame (U) |
+| an outcome nobody required | a coverage statement: reached by the world, or an `X…` |
+| a property exists, but the world never reaches the situation (a long message, a counter at its end) | a wider world, another start, or a boundary test that runs `check_step` there; Kani for value ranges |
+| one user learns something about another | an `N…` probe, or a `D…` the user decides |
+
+Never a test that only kills the mutant (`assert_eq!(fee(101), 1)` because a mutant changed `fee(101)`): it pins one value, states nothing a human reads in the spec, and the next mutant beside it survives. The spec flow applies (`/zdack:spec`): the user approves the sentence.
+
+Worked example (the template, done once on purpose): a temporary arm in `decide_user`, `UserCmd::Log { message } if message.len() > 4096 => Ok(vec![])`, drops long log messages. Every check stays green, because the world logs only short messages; mutation testing reports `replace match guard message.len() > 4096 with false` (and `>` → `==`, `>` → `>=`) as missed. In plain words: nothing checks what happens to a long log message. F4 already says that logging always leaves exactly one entry, so the property is there and the world is too small: a boundary test that runs `check_step` on a 5,000-character message is red at once (`Err("F4 logging_is_recorded")`), and the arm goes (had it been intended, F4 would change, with the user's approval).
+
+**Equivalent mutants** are rare and named one by one, never by a glob: an `exclude_re` entry in `.cargo/mutants.toml` (protected: the hook asks), one per line, a TOML literal string anchored with `^…$` (line and column as `\d+:\d+`, so a moved line does not stale it), under its own reason:
+
+```toml
+exclude_re = [
+  # Equivalent: `len` is never 0 here (NonEmpty), so `>` and `>=` against 0 are the same test.
+  '^crates/domain/src/non_empty\.rs:\d+:\d+: replace > with >= in NonEmpty<T>::split$',
+]
+```
+
+"The tests do not notice" and "the spec does not care" are not reasons: then the spec is silent, and the user decides. `verify.sh` fails on an entry without its `# Equivalent:` comment and on one that removes no mutant (stale: the code changed, so the reason needs review again). cargo-mutants 27 does not apply `exclude_re` to struct-field deletions, so those are always caught, never excluded.
+
+**What `verify.sh --full` checks** (step "Mutation testing of the core crates"; `scripts/verify.sh --mutants [--in-diff FILE]` runs the step alone):
+1. **Teeth:** a throwaway crate whose test pins down one side of a branch, run with the project's settings, must report `replace fee -> u32 with 0` as missed.
+2. **Nothing left out without a reason:** no `examine_re`/`examine_globs`, no `#[mutants::skip]` in a core crate, and every core file left out by `exclude_globs` is `spec.rs` or a `#[cfg(test)]`/`#[cfg(kani)]` module (the spec is reviewed by a human; tests and proofs are the checkers).
+3. **Equivalences** justified and live, with the number of mutants each one removes.
+4. **Every mutant tested, in the build that matters.** cargo-mutants writes replacements such as `vec![]`, `Box::new(…)` and `::std::iter::empty()`. In a `no_std` crate those names do not resolve, so the mutant would count as rejected by the compiler without ever being tested. The step tests a copy of the project whose core crates link `std`: that changes which names resolve, not what the code does (core purity and "Core imports nothing" check the real build). An unviable mutant whose only errors are unresolved names is reported as `UNTESTED`.
+5. **A verdict for every mutant.** `.cargo/mutants.toml` runs the tests in release mode (as `verify.sh` does; the model checks take seconds there and close to a minute in debug), with lints capped (lints are clippy's job, so a mutant only a lint rejects is still tested), and with cargo-nextest stopping at the first failing test (`--max-fail=1:immediate`). A caught mutant therefore never waits for the slowest check, and a `TIMEOUT` means that no test failed in time: no verdict, red.
+6. **One line per crate** (`✓ server-core: 71 mutants, 36 caught, 35 rejected by the compiler, 0 missed, 0 without a verdict`), then each `MISSED`, `TIMEOUT` and `UNTESTED` mutant; outcomes and each mutant's patch are in `target/mutants/<crate>/mutants.out/`.
+
+In the template every mutant of the three core crates is caught or rejected by its types, with no equivalence. Building the gate closed five holes in the old step: four mutants that had counted as rejected by the compiler were never tested (`visible` and `load` returning `vec![]` in `read.rs`, `NonEmpty::into_vec` returning `vec![]`, `NonEmpty::iter` returning an empty iterator; all four are caught by existing properties: F5 and the catalogue's coverage, `props::non_empty_roundtrip`), and `is_key_used` replaced by `false` was a timeout (the noninterference check kept running after other checks had failed); with nextest's fail-fast it is caught in under a second. Earlier, the same tool found 12 gaps in the app core (completion progress, spinner behaviour, data loss on failed refresh) before they were closed.
+
+**Limits.** Mutation testing shows that the tests and the spec notice the changes cargo-mutants makes, not every possible change: behaviour added beside the intended one (an extra write) is the frame properties' job. Mutants that only a type rules out leave that behaviour unexamined by this step (it is guaranteed by types, which is stronger). An equivalence is a reviewed claim, not a proof. Spec files are not mutated: a weakened spec cannot be detected by tests, which is why a human reads it.
 
 ## 19. Complete mediation – every read and write goes through the core
 

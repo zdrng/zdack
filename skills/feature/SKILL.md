@@ -36,7 +36,7 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 ## 3. Prove more, where it pays
 
 - Kani harness for properties over large ranges (counters, amounts, IDs), as value-level lemmas over small pure functions (see "Kani in practice" in `references/tooling.md`).
-- `cargo mutants --package <core>`: a surviving mutant outside `spec.rs` means a missing property or boundary test – propose it to the user (spec change → approval).
+- Mutation testing of the changed code: `git diff <base> > target/changes.diff && scripts/verify.sh --mutants --in-diff target/changes.diff`. A surviving mutant is behaviour the new spec does not pin down: run `/zdack:gaps` and propose the property that kills it (spec change → approval), never a test that only kills the mutant.
 
 ## 4. Ask what the new code allows
 

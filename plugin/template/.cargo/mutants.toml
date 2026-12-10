@@ -1,5 +1,28 @@
+# Mutation testing of the core crates (scripts/verify.sh --full; patterns.md, section 18).
+# Every mutant must be caught by a test or the spec, be rejected by the compiler, or be listed
+# below as equivalent, with its reason. A mutant that survives is behaviour nothing pins down.
+
 # The specification and the checkers are not mutated:
 # no test can detect a weakened specification – that is why a human reviews it.
 # (incident.rs: test helpers and incident tests from the request log; catalogue.rs: the
-# spec catalogue a human reads, test-only.)
+# spec catalogue a human reads, test-only.) verify.sh checks that every core file left out is the
+# spec or test-only code.
 exclude_globs = ["**/spec.rs", "**/proofs.rs", "**/model_check.rs", "**/props.rs", "**/incident.rs", "**/catalogue.rs","crates/testkit/**", "crates/core-probe/**","crates/bindings/**", "crates/bindgen/**", "crates/server-shell/**"]
+
+# The build the checks run in everywhere else (verify.sh runs the tests in release mode): the
+# model checks that kill most mutants take seconds there and close to a minute in debug.
+profile = "release"
+# Lints are clippy's job (verify.sh, "Lints"). A mutant that only a lint rejects is still tested.
+cap_lints = true
+# Each mutant's tests stop at the first failing test, so a caught mutant never waits for the
+# slowest check, and a timeout means that no test failed in time: no verdict, not a catch.
+test_tool = "nextest"
+additional_cargo_test_args = ["--max-fail=1:immediate"]
+
+# Equivalent mutants: changes that cannot alter anything a caller observes. Each one is reviewed
+# by the user, one per line under its own "# Equivalent: <why, in plain words>" comment, as a
+# TOML literal string anchored with ^…$ that names one mutant, with \d+:\d+ for line and column.
+# verify.sh fails on an entry without its reason and on one that matches no mutant (stale).
+# Not a place for mutants that merely survive: those are missing properties (/zdack:gaps).
+exclude_re = [
+]

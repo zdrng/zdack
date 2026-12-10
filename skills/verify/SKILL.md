@@ -8,6 +8,8 @@ argument-hint: "[--quick | --full]"
 
 Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's arguments if any (no argument = all fast levels; `--full` = plus Kani and mutation testing, before merge or release).
 
+The mutation step (`--full`, or alone with `--mutants`) runs cargo-mutants on every core crate and must end with every mutant caught by a test or the spec, rejected by the compiler, or listed as a reviewed equivalence. A red mutation step is a gap in the spec, not in the tests: fix it with `/zdack:gaps`. It runs on a copy of the project whose core crates link `std`, so that replacements such as `vec![]` compile; outcomes are in `target/mutants/<crate>/mutants.out/` (`missed.txt`, `diff/`).
+
 ## Reading failures
 
 | Step | Typical cause | Correct fix | Forbidden fix |
@@ -31,7 +33,12 @@ Run `scripts/verify.sh $ARGUMENTS` from the project root, with the user's argume
 | Kani | harness fails or unwinding too small | fix the logic, or raise `#[kani::unwind]` deliberately | deleting the harness |
 | Kani | CBMC runs out of time or memory | prove a smaller value-level lemma (see `tooling.md`, "Kani in practice") | deleting the harness, claiming it as proven |
 | Kani | installed but cannot run (e.g. `gcc` missing for `goto-cc`) | fix the toolchain (`nix develop` provides it); report Kani as not run | treating it as skipped or proven |
-| Mutants | a mutant survives outside `spec.rs` | add a property (with approval) or a boundary test | excluding the file |
+| Mutants | `MISSED <file:line:col>: replace … with …`: a change to a core crate that every test and the whole spec still pass; the code does something nothing pins down | `/zdack:gaps`: say in plain words which behaviour is not pinned down, and propose the rule that tells the code from the mutant (a property, a sharper property, a narrower frame, a coverage statement, a wider world or a boundary test that runs the spec; spec change, approval) | a test that only kills the mutant without stating a rule, an `exclude_globs` entry, `examine_re`, `#[mutants::skip]`, an equivalence for a mutant that does change behaviour |
+| Mutants | `TIMEOUT`: no test failed before the time limit (the tests stop at the first failure, so nothing caught it) | read the patch: a loop that no longer ends, or a slow mutant the tests cannot tell apart; treat it like a missed one (`/zdack:gaps`) | raising `timeout_multiplier` without a measured reason and the user's approval |
+| Mutants | `UNTESTED`: the replacement did not resolve even in the copy with `std` linked | a tool problem: report it with the mutant's log | counting it as rejected by the compiler |
+| Mutants | an equivalence in `.cargo/mutants.toml` without its `# Equivalent:` comment, or one that names no mutant (stale) | add the reason in plain words for the user to review; a stale one: the code changed, so remove it, or review the reason again for the mutant it was meant for (approval) | widening the regex until it matches something |
+| Mutants | a core file left out that is not the spec or test-only code | remove it from `exclude_globs` and kill its mutants | – |
+| Mutants | the teeth (a planted unpinned branch) are not reported, or cargo-mutants' exit code and outcome lists disagree | a tool problem (cargo-mutants or cargo-nextest version, the config); fix the tool; the step cannot be trusted until then | skipping the step |
 
 Rules: fix causes, not symptoms. If the only fix is a spec or rule change, stop and ask the user, explaining the trade-off.
 
@@ -41,4 +48,5 @@ Open questions in the catalogue (`cargo test --release -p <core> catalogue -- --
 
 - green or red, per step
 - what each relevant property is: **guaranteed by types / exhaustively checked (bounded) / symbolically proven / tested**
+- with `--full`: mutants per core crate (caught, rejected by the compiler, missed, timeouts, reviewed equivalences); every surviving one is a gap for `/zdack:gaps`, never "tested"
 - skipped steps and why (e.g. "Kani not installed – install with `cargo install --locked kani-verifier && cargo kani setup`")

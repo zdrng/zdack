@@ -19,7 +19,7 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 
 ## Install
 
-Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable). Optional: `cargo install --locked cargo-deny cargo-mutants kani-verifier && cargo kani setup`.
+Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
 **Claude Code**
 
@@ -78,6 +78,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Specification first: I/P/F/U/N properties you approve, the catalogue's questions answered, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
+| Find behaviour the spec does not pin down: mutation testing of the core, every surviving mutant becomes a property you approve or a justified equivalence | `/zdack:gaps [crate \| --in-diff base]` | `/zdack-gaps` | skill `gaps` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
 | Bring a zdack project up to the installed zdack version, one migration note at a time; every change ends green | `/zdack:upgrade [version]` | `/zdack-upgrade` | skill `upgrade` |
 
@@ -152,7 +153,7 @@ python3 tests/e2e/run.py                     # the real agent CLIs against a scr
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
-With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` standard library, `lld`, wasm-tools, cargo-deny, cargo-mutants, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` standard library, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
@@ -167,7 +168,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 | Spec validation | `testkit::survey`, each core's catalogue | no property is vacuous (each one applied at least once), every input kind × outcome kind is reached or ruled out by a named `X…`, and what the spec allows but may not be intended is shown to you as yes/no questions |
 | Properties | proptest | parsers and arithmetic for random inputs |
 | Symbolic | Kani | all values of a type (bounded loops) |
-| Test quality | cargo-mutants | the spec notices when the code changes |
+| Test quality | cargo-mutants, `/zdack:gaps` | every mutant cargo-mutants makes in a core crate is caught by a test or the spec, rejected by the compiler, or a reviewed equivalence |
 | Supply chain | cargo-deny | advisories, licenses, sources |
 
 ## Honest limits
@@ -180,11 +181,12 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim and the completed todo in `server-core`, and the request counter in `app-core`, fourteen harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
 - "The core imports nothing" is a fact about one WebAssembly build of the core, covering the code its probe's exports reach (every entry point the shells use, kept in step by hand; the core crates themselves are checked against `zdack.toml`). It shows that this code has no way to call the outside; it says nothing about the native build the shells link, about the shells, or about what the core computes.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach. Vacuity and coverage are bounded the same way, and the catalogue's lenses find only the kinds of surprise they look for.
+- Mutation testing shows that the tests and the spec notice the changes cargo-mutants makes (operators, conditions, return values, match arms, struct fields), not every possible change: code added beside the intended one is found by the frame properties, not by mutants. An equivalence in `.cargo/mutants.toml` is a reviewed claim, not a proof.
 - Noninterference covers what the core tells a user. Timing, response sizes, headers and log lines are the shell's and unproven.
 
 ## Roadmap
 
-`/zdack:gaps` (mutation testing → missing properties), `/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), a TypeScript/React and a Leptos web profile via WebAssembly, a `cargo zdack` CLI, and a with/without benchmark.
+`/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), a TypeScript/React and a Leptos web profile via WebAssembly, a `cargo zdack` CLI, and a with/without benchmark.
 
 ## License
 

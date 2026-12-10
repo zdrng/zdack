@@ -41,6 +41,9 @@
                 # supplies the C toolchain it needs (`gccForKani`).
                 cargo-deny
                 cargo-mutants
+                # Runs each mutant's tests and stops at the first failure (.cargo/mutants.toml),
+                # so a caught mutant never waits for the slowest check to finish.
+                cargo-nextest
                 git # cargo-deny fetches the RustSec advisory database with it
                 # verify.sh "Core imports nothing": nixpkgs' rustc already ships the standard
                 # library for wasm32v1-none and links WebAssembly with `lld`; wasm-tools lists the

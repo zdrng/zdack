@@ -5,6 +5,8 @@
 #   scripts/verify.sh           all fast levels (after every change)
 #   scripts/verify.sh --quick   formatting, lints, core purity, tests (used by the Stop hook)
 #   scripts/verify.sh --full    + Kani (mandatory) + mutation testing (CI / before merge)
+#   scripts/verify.sh --mutants [cargo-mutants arguments, e.g. --in-diff FILE]
+#                               only the mutation-testing step (/zdack:gaps); the gate is --full
 #
 # Core crates and their allowed dependencies come from zdack.toml.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -12,7 +14,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MODE="${1:-normal}"
-case "$MODE" in normal|--quick|--full) ;; *) echo "usage: $0 [--quick|--full]"; exit 2 ;; esac
+case "$MODE" in
+  normal|--quick|--full) [[ $# -le 1 ]] || { echo "usage: $0 [--quick|--full|--mutants [cargo-mutants arguments]]"; exit 2; } ;;
+  --mutants) ;;
+  *) echo "usage: $0 [--quick|--full|--mutants [cargo-mutants arguments]]"; exit 2 ;;
+esac
 
 toml_array() { sed -n "s/^$1 *= *\[\(.*\)\].*/\1/p" zdack.toml | tr -d '" ' | tr ',' ' '; }
 CORE_CRATES="$(toml_array crates)"
@@ -21,6 +27,188 @@ ALLOWED_DEPS="$(toml_array allowed-deps) $CORE_CRATES"
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$1"; }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$1"; exit 1; }
 need() { cargo "$1" --version >/dev/null 2>&1 || fail "cargo-$1 missing: $2"; }
+
+# ── Mutation testing (--full and --mutants) ──
+# A mutant is a small change cargo-mutants makes to a core crate: a condition flipped, an operator
+# swapped, a body replaced by a default value, a match arm deleted. One that every test and the
+# whole spec still pass (MISSED) is behaviour nothing pins down: a missing property. Every mutant
+# must be caught, be rejected by the compiler, or be a reviewed equivalence: an `exclude_re` entry
+# in .cargo/mutants.toml under its "# Equivalent: <why>" comment. Never a silent pass: the step's
+# teeth run first, an unjustified or stale equivalence is an error, only the spec and test-only
+# code may be left out, and a timeout is no verdict.
+MUTANTS_CONFIG=.cargo/mutants.toml
+
+# Every exclude_re entry of $1, one per line as "<verdict><TAB><regex>": OK for a TOML literal
+# string ('…') under its "# Equivalent: …" comment, UNJUSTIFIED without one, FORMAT for any other
+# line in the list (one entry per line, each a literal string, so the regex is what is written).
+equivalences() {
+  awk -v q="'" '
+    !inside && /^[[:space:]]*exclude_re[[:space:]]*=/ {
+      if ($0 ~ /=[[:space:]]*\[[[:space:]]*\][[:space:]]*(#.*)?$/) next
+      if ($0 !~ /=[[:space:]]*\[[[:space:]]*(#.*)?$/) { print "FORMAT\t" $0; next }
+      inside = 1; why = 0; next
+    }
+    inside && /^[[:space:]]*\][[:space:]]*(#.*)?$/ { inside = 0; next }
+    inside && /^[[:space:]]*#[[:space:]]*Equivalent:[[:space:]]*[^[:space:]]/ { why = 1; next }
+    inside && /^[[:space:]]*(#.*)?$/ { next }
+    inside {
+      if ($0 !~ ("^[[:space:]]*" q "[^" q "]+" q ",?[[:space:]]*$")) { print "FORMAT\t" $0; next }
+      re = $0; sub("^[[:space:]]*" q, "", re); sub(q ",?[[:space:]]*$", "", re)
+      print (why ? "OK" : "UNJUSTIFIED") "\t" re; why = 0
+    }' "$1"
+}
+
+# How many mutants of the core crates exclude_re entry $1 removes, with every other setting of
+# the config (`$2`: the config without its exclude_re): the listing without it minus the listing
+# with it, exactly as cargo-mutants applies it (cargo-mutants 27 applies --re/--exclude-re to no
+# struct-field deletion, so an entry for one removes nothing). Nothing for an invalid regex.
+mutants_named() {
+  local pkgs=() c all rest
+  for c in $CORE_CRATES; do pkgs+=(--package "$c"); done
+  all=$(cargo mutants --list --config "$2" "${pkgs[@]}") || return 0
+  rest=$(cargo mutants --list --config "$2" "${pkgs[@]}" --exclude-re "$1" 2>/dev/null) || return 0
+  echo $(( $(grep -c . <<<"$all" || true) - $(grep -c . <<<"$rest" || true) ))
+}
+
+# Lines of cargo-mutants' outcome list $1 (caught, missed, timeout, unviable) in output dir $2.
+outcomes() { awk 'END { print NR }' "$2/$1.txt" 2>/dev/null || echo 0; }
+
+# The mutants in output dir $1 that the compiler rejected only for want of a name (`vec!`, `Box`,
+# `std`): they were never tested. Every other unviable mutant was rejected by its types.
+unresolved() {
+  local log name errs
+  for log in "$1"/log/*.log; do
+    [[ -f "$log" ]] || continue
+    name=$(sed -n '2s/^\*\*\* //p' "$log")
+    grep -qxF "$name" "$1/unviable.txt" 2>/dev/null || continue
+    errs=$(grep -E '^error(\[E[0-9]+\])?: ' "$log" | grep -vE '^error: (could not compile|test failed|aborting)' || true)
+    [[ -n "$errs" ]] || continue
+    grep -qvE 'E0412|E0425|E0432|E0433|cannot find (macro|type|value|crate|function|trait)' <<<"$errs" || echo "$name"
+  done
+}
+
+mutation_testing() {
+  step "Mutation testing of the core crates"
+  need mutants "cargo install --locked cargo-mutants"
+  need nextest "cargo install --locked cargo-nextest (.cargo/mutants.toml runs each mutant's tests with it)"
+  [[ -f "$MUTANTS_CONFIG" ]] || fail "$MUTANTS_CONFIG not found: it says what mutation testing leaves out (copy it from the zdack template)"
+  local out=target/mutants jobs="${CARGO_MUTANTS_JOBS:-4}" c f name status started survivors=0 total
+  rm -rf "$out" && mkdir -p "$out"
+
+  # Teeth: a throwaway crate whose test pins down only one side of a branch must yield a missed
+  # mutant, run with this project's settings.
+  local teeth; teeth=$(mktemp -d)
+  mkdir -p "$teeth/crate/src"
+  cat >"$teeth/crate/Cargo.toml" <<'EOF'
+[package]
+name = "unpinned"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+EOF
+  cat >"$teeth/crate/src/lib.rs" <<'EOF'
+//! A fee: free up to 100, 1 above. The test pins down only the free side.
+pub fn fee(amount: u32) -> u32 { if amount > 100 { 1 } else { 0 } }
+#[test]
+fn small_amounts_are_free() { assert_eq!(fee(5), 0); }
+EOF
+  if cargo mutants --dir "$teeth/crate" --config "$PWD/$MUTANTS_CONFIG" -o "$teeth" >"$teeth/log" 2>&1; then status=0; else status=$?; fi
+  [[ $status -eq 2 ]] && grep -q 'replace fee -> u32 with 0$' "$teeth/mutants.out/missed.txt" \
+    && grep -q 'replace fee -> u32 with 1$' "$teeth/mutants.out/caught.txt" \
+    || fail "the step did not report a planted unpinned branch (exit $status, expected 2 with 'replace fee -> u32 with 0' missed); it cannot be trusted. Log: $teeth/log"
+  rm -rf "$teeth"
+  echo "  ✓ teeth: an unpinned branch in a planted crate is reported as a missed mutant"
+
+  # Nothing is left out without a reason: no restriction to some files or mutants, no
+  # #[mutants::skip], and every core file left out is the spec or test-only code.
+  ! grep -qE '^[[:space:]]*(examine_re|examine_globs)[[:space:]]*=' "$MUTANTS_CONFIG" \
+    || fail "$MUTANTS_CONFIG restricts mutation testing (examine_re/examine_globs): the gate tests every mutant; restrict a run by hand (scripts/verify.sh --mutants --re …) instead"
+  for c in $CORE_CRATES; do
+    if grep -rnE 'mutants::skip' "crates/$c/src"; then
+      fail "$c: #[mutants::skip] hides mutants without a reason; a change that cannot alter behaviour is an equivalence in $MUTANTS_CONFIG, with its reason"
+    fi
+    local examined; examined=$(cargo mutants --list-files --package "$c")
+    while IFS= read -r f; do
+      grep -qxF "$f" <<<"$examined" && continue
+      name=$(basename "$f" .rs)
+      [[ "$name" == spec ]] && continue
+      grep -rhB1 -E "^[[:space:]]*(pub(\([a-z]+\))? )?mod ${name};" "crates/$c/src" | grep -qE '^[[:space:]]*#\[cfg\((test|kani)\)\]' \
+        || fail "$f is left out of mutation testing ($MUTANTS_CONFIG), but it is neither the spec nor test-only code (a #[cfg(test)] or #[cfg(kani)] module): its mutants would never be tested"
+    done < <(find "crates/$c/src" -name '*.rs' | sort)
+  done
+
+  # Equivalences: each one justified, and each one still naming a mutant (else stale).
+  local base; base=$(mktemp)
+  awk '!skip && /^[[:space:]]*exclude_re[[:space:]]*=/ { skip = ($0 !~ /\][[:space:]]*(#.*)?$/); next }
+       skip { if ($0 ~ /^[[:space:]]*\][[:space:]]*(#.*)?$/) skip = 0; next }
+       { print }' "$MUTANTS_CONFIG" >"$base"
+  [[ "$(mutants_named '^crates/no-such-file\.rs:' "$base")" == 0 && "$(mutants_named '.' "$base")" -gt 0 ]] \
+    || fail "the equivalence check cannot tell a stale entry from a live one (listing the mutants failed?); it cannot be trusted"
+  local verdict re n equivalent=0
+  while IFS=$'\t' read -r verdict re; do
+    case "$verdict" in
+      FORMAT) fail "$MUTANTS_CONFIG: exclude_re must list one entry per line, each a TOML literal string ('^…\$') under its '# Equivalent: <why>' comment, not: $re" ;;
+      UNJUSTIFIED) fail "$MUTANTS_CONFIG: the equivalence $re has no '# Equivalent: <why>' comment above it: say in plain words why the change cannot alter anything a caller observes (the user reviews it)" ;;
+    esac
+    n=$(mutants_named "$re" "$base")
+    [[ $n -gt 0 ]] || fail "$MUTANTS_CONFIG: the equivalence $re removes no mutant (stale: the code changed; or the regex is invalid; or it names a struct-field deletion, which cargo-mutants does not let exclude_re remove, so that one must be caught). Remove it, or review the reason again for the mutant it was meant for"
+    echo "  ✓ equivalent ($n): $re"
+    equivalent=$((equivalent + n))
+  done < <(equivalences "$MUTANTS_CONFIG")
+  rm -f "$base"
+
+  # cargo-mutants writes replacements such as `vec![]`, `Box::new(…)` and `::std::iter::empty()`.
+  # In a no_std crate those names do not resolve, and such a mutant would count as rejected by the
+  # compiler without ever being tested. So the mutants are tested on a copy of the project whose
+  # core crates link std: that changes which names resolve, nothing the code does. (Core purity
+  # and "Core imports nothing" check the real build.)
+  local copy; copy=$(mktemp -d)
+  tar -cf - --exclude=./target --exclude=./.git --exclude='./mutants.out*' \
+      --exclude=node_modules --exclude=.gradle --exclude=build . | tar -xf - -C "$copy"
+  for c in $CORE_CRATES; do
+    f="$copy/crates/$c/src/lib.rs"
+    sed -E 's|^#!\[(cfg_attr\(not\(test\), *)?no_std\)?\]$|// (std linked for mutation testing)|' "$f" >"$f.std" && mv "$f.std" "$f"
+    ! grep -qE '^[[:space:]]*#!\[.*no_std' "$f" || fail "$c: could not link std into the copy for mutation testing ($f still has a no_std attribute)"
+  done
+
+  for c in $CORE_CRATES; do
+    started=$(date +%s)
+    if cargo mutants --dir "$copy" --package "$c" --jobs "$jobs" -o "$out/$c" "$@" >"$out/$c.log" 2>&1; then status=0; else status=$?; fi
+    local dir="$out/$c/mutants.out" caught missed timeouts unviable untested
+    case $status in
+      0|2|3) ;;
+      4) tail -n 20 "$out/$c.log"; fail "$c: the tests fail without any mutation in the mutation build (cargo-mutants' baseline), so no mutant can be judged. Log: $out/$c.log" ;;
+      *) tail -n 20 "$out/$c.log"; fail "$c: cargo-mutants did not run (exit $status): a tool problem, not a result. Log: $out/$c.log" ;;
+    esac
+    caught=$(outcomes caught "$dir"); missed=$(outcomes missed "$dir")
+    timeouts=$(outcomes timeout "$dir"); unviable=$(outcomes unviable "$dir")
+    total=$((caught + missed + timeouts + unviable))
+    if [[ $total -eq 0 ]]; then
+      [[ $# -gt 0 && $status -eq 0 ]] || fail "$c: cargo-mutants reports no mutants: nothing in it was tested. Log: $out/$c.log"
+      echo "  – $c: no mutants in the selection"; continue
+    fi
+    untested=$(unresolved "$dir")
+    if { [[ $status -eq 0 ]] && [[ $((missed + timeouts)) -gt 0 ]]; } || { [[ $status -ne 0 ]] && [[ $((missed + timeouts)) -eq 0 ]]; }; then
+      fail "$c: cargo-mutants' exit code ($status) and its outcome lists disagree; the result cannot be trusted. Log: $out/$c.log"
+    fi
+    if [[ $((missed + timeouts)) -gt 0 || -n "$untested" ]]; then printf '  ✗'; else printf '  ✓'; fi
+    echo " $c: $total mutants, $caught caught, $unviable rejected by the compiler, $missed missed, $timeouts without a verdict (timeout) ($(( $(date +%s) - started ))s)"
+    sed 's/^/      MISSED   /' "$dir/missed.txt"
+    sed 's/^/      TIMEOUT  /' "$dir/timeout.txt"
+    [[ -z "$untested" ]] || sed 's/^/      UNTESTED /' <<<"$untested"
+    survivors=$((survivors + missed + timeouts + $(grep -c . <<<"$untested" || true)))
+  done
+  rm -rf "$copy"
+  [[ $equivalent -eq 0 ]] || echo "  ($equivalent mutants not tested: reviewed equivalences in $MUTANTS_CONFIG)"
+  [[ $survivors -eq 0 ]] || fail "$survivors mutant(s) above survived: each is behaviour no property or test pins down (diffs: $out/<crate>/mutants.out/diff). MISSED: state the rule that tells the code from the mutant (a property, a frame, a coverage statement; spec change, approval) – /zdack:gaps. TIMEOUT: no test failed in time, which is no verdict. UNTESTED: the replacement did not resolve even with std linked. A change that cannot alter behaviour is an equivalence with its reason (approval); never a test that only kills the mutant, never a glob or #[mutants::skip]"
+  [[ $# -eq 0 ]] || echo "  (a selection: $*; the gate is scripts/verify.sh --full, over every mutant)"
+}
+
+if [[ "$MODE" == "--mutants" ]]; then
+  mutation_testing "${@:2}"
+  printf '\n\033[32m✓ Mutation testing green.\033[0m\n'
+  exit 0
+fi
 
 step "Formatting"
 cargo fmt --all --check
@@ -206,10 +394,6 @@ else
   done
 fi
 
-if [[ "$MODE" == "--full" ]]; then
-  step "Mutation testing of the core crates"
-  need mutants "cargo install --locked cargo-mutants"
-  for c in $CORE_CRATES; do cargo mutants --package "$c" --no-shuffle; done
-fi
+[[ "$MODE" == "--full" ]] && mutation_testing
 
 printf '\n\033[32m✓ All green.\033[0m\n'

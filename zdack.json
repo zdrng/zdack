@@ -11,6 +11,7 @@
     "spec": "Specification first: approved I/P/F/U properties, questions answered, types, red checks, teeth test",
     "feature": "Turn the red checks green: core, then shell, then bridge",
     "verify": "Run the Definition of Done and fix causes, never symptoms",
+    "gaps": "Mutation testing of the core: every surviving mutant becomes a property you approve, or a justified equivalence",
     "new": "Create a new zdack project from the template",
     "review": "Score an existing project and write a phased migration plan",
     "upgrade": "Bring a zdack project up to the installed zdack version, one migration at a time"

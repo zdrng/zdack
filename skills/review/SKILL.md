@@ -63,7 +63,7 @@ Default skeleton, adapt to the findings:
 3. **First core** – extract the riskiest business area (usually permissions or money) into a `-core` crate: state machine, `spec.rs` with I/P/F/U (and N/D when it holds data of several users), model check, teeth test.
 4. **Thin the shell** – route that area's handlers through the core, reads included (`query`, or `needs`/`answer` over the database); delete the old logic and the direct queries.
 5. **Next areas** – repeat 3–4 by risk.
-6. **Proof depth** – Kani harnesses and `cargo mutants` in CI; app core and bridge if there is a UI.
+6. **Proof depth** – Kani harnesses, and the mutation gate in CI (`verify.sh --full`: no surviving mutant in a core crate, every equivalence with a reviewed reason; survivors are spec gaps for `/zdack:gaps`); app core and bridge if there is a UI.
 
 ## 5. Deliver
 

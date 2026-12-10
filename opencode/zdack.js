@@ -5,7 +5,7 @@
 //
 // What it does, in a repository that contains a zdack.toml:
 //   system prompt   the zdack rules plus where the skills and the template are
-//   /zdack-<step>   one command per skill in zdack.json (spec, feature, verify, new, review, upgrade)
+//   /zdack-<step>   one command per skill in zdack.json (spec, feature, verify, gaps, new, review, upgrade)
 //   before a tool   spec.rs and the rule files change only after the user replied `zdack approve`
 //   after a tool    clippy on the touched crate; failures are appended to the tool output
 //   session idle    scripts/verify.sh --quick; while red the agent is told to continue (max 3 times)

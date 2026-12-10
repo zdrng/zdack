@@ -15,7 +15,7 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 | 3 | Model checking | `testkit::explore`, `testkit::noninterference` (`model_check.rs`) + teeth tests | **all** states of a small world, and all pairs of them one user cannot tell apart; the spec rejects broken implementations | medium |
 | 3b | Spec validation | `testkit::survey` (vacuity, outcome coverage) + the catalogue (`catalogue.rs`) | every property applied at least once, every input kind × outcome kind reached or ruled out by an `X…`; what the spec allows that may not be intended is put to the human as questions | low, seconds |
 | 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
-| 4b | Test quality | cargo-mutants | the specification actually detects bugs | high (CI) |
+| 4b | Spec completeness | cargo-mutants + cargo-nextest (`verify.sh --full`, `/zdack:gaps`) | every mutant of a core crate is caught by a test or the spec, rejected by its types, or a reviewed equivalence: no behaviour the mutants reach is left unnamed | medium, minutes (before merge) |
 | 5 | Deductive | Verus, Aeneas→Lean, Creusot | unbounded proofs | high, critical cores only |
 
 ## A. Types & construction
@@ -76,11 +76,24 @@ Everything coming from outside is translated **once**, at the boundary, into str
 |---|---|
 | **proptest** (1.x) | Properties over random inputs with shrinking (minimal counterexample). |
 | **trybuild** (1.x) | Negative proofs: forbidden code does not compile, with an exactly compared error message. |
-| **cargo-mutants** (27.x) | Deliberately injects bugs and checks whether tests/specification catch them. Exposes missing progress properties. `.cargo/mutants.toml`: exclude `spec.rs` and `proofs.rs`. |
+| **cargo-mutants** (27.x) | Deliberately injects small changes into the core and checks whether a test or the spec notices. A survivor is behaviour nothing pins down: a missing property (`/zdack:gaps`). `.cargo/mutants.toml`: the spec and test-only files left out, release profile, lints capped, nextest, reviewed equivalences. See "Mutation testing in practice" below. |
+| **cargo-nextest** (0.9) | Test runner; cargo-mutants uses it so that each mutant's tests stop at the first failure (`--max-fail=1:immediate`). |
 | **bolero** (optional) | One harness for fuzzing, property tests and Kani at once. |
 | **cargo-fuzz** (optional) | Coverage-guided fuzzing of parsers (`FromUntrusted` impls). |
 | **loom** (shell) | Exhaustively permutes thread interleavings for code with locks/atomics. |
 | **shuttle** (shell) | Randomized concurrency testing with reproducible schedules; scales further than loom. |
+
+### Mutation testing in practice
+
+The rule and the way to close a gap are in `patterns.md`, section 18; the command is `/zdack:gaps`.
+
+- **`scripts/verify.sh --full`** (step "Mutation testing of the core crates") runs `cargo mutants --package <core>` for every crate in `zdack.toml` and fails on every `MISSED`, `TIMEOUT` or `UNTESTED` mutant, naming each one (`file:line:col: replace … with …`). `scripts/verify.sh --mutants` runs the step alone; extra arguments go to cargo-mutants (`--in-diff FILE` for the code a diff touches, `--re REGEX` for one mutant), and such a run says it is a selection.
+- **Exit codes.** cargo-mutants exits 0 when every mutant was caught or unviable, 2 when one was missed, 3 when one timed out, 4 when the tests fail without a mutation. The step reads the outcome lists (`missed.txt`, `timeout.txt`, `caught.txt`, `unviable.txt` in `target/mutants/<crate>/mutants.out/`) and fails when they and the exit code disagree.
+- **Settings** (`.cargo/mutants.toml`): `profile = "release"` (the model checks that kill most mutants take seconds in release and close to a minute in debug); `cap_lints = true` (a mutant that only a denied lint rejects is still tested; clippy is a separate step); `test_tool = "nextest"` with `--max-fail=1:immediate` (the first failing test ends the run, so a caught mutant never waits for the slowest check, and a timeout means that no test failed in time). Jobs: `CARGO_MUTANTS_JOBS` (default 4 in `verify.sh`).
+- **`no_std` and unviable mutants.** cargo-mutants writes `vec![]`, `Box::new(…)` and `::std::iter::empty()` as replacements. In a `no_std` crate's normal build (which integration tests link) these names do not resolve, and the mutant counts as unviable without being tested. `verify.sh` therefore runs cargo-mutants on a copy of the project whose core crates link `std`; line numbers stay the same. In the template this turned four untested mutants into caught ones.
+- **Equivalences** are `exclude_re` entries, one per line, under `# Equivalent: <why>`. cargo-mutants matches `exclude_re`/`--re` against the name with line and column (`crates/x.rs:12:5: replace …`), so write them as `\d+:\d+`. cargo-mutants 27.1 applies neither `--re` nor `exclude_re` to struct-field deletions (`delete field done from struct Todo expression`): those cannot be excluded and must be caught.
+- **Cost** (the template on an aarch64 Mac, 4 jobs): `domain` 46 mutants in about 1 minute, `server-core` 71 in about 1.5 minutes, `app-core` 37 in under a minute; the whole step about 3.5 minutes. In debug mode with one job, `server-core` alone was on course for close to an hour (49 seconds of tests per mutant). While working, `--in-diff` tests only the mutants in changed code.
+- **Limits.** cargo-mutants makes a fixed set of changes (function bodies, binary and unary operators, match arms and guards, struct fields). Code added beside the intended behaviour is the frame properties' job; a value the types forbid is not mutated into existence.
 
 ## E. Formal verification
 
@@ -126,7 +139,7 @@ Everything coming from outside is translated **once**, at the boundary, into str
 ## Installation (one-time)
 
 ```bash
-cargo install --locked cargo-deny cargo-mutants wasm-tools
+cargo install --locked cargo-deny cargo-mutants cargo-nextest wasm-tools
 rustup target add wasm32v1-none                              # the core as WebAssembly (the Nix shell's rustc has it)
 cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC; not in nixpkgs
 cargo install --locked sqlx-cli --no-default-features --features postgres   # if using sqlx

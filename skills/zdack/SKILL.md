@@ -106,11 +106,12 @@ New behaviour always goes **spec first**:
 
 1. `/zdack:spec` – describe the feature, formulate I/P/F/U properties (and N/D with per-user data) and the outcome matrix (X), run the catalogue and put its questions to the user, get approval, add inputs as types with a no-op arm, extend the model-check world and the teeth test. Result: everything compiles, the new F properties are **red**.
 2. `/zdack:feature` – implement until green: core logic, then shell, then bridge.
-3. `/zdack:verify` – the Definition of Done; `--full` before merge.
+3. `/zdack:verify` – the Definition of Done; `--full` before merge, which includes mutation testing of the core crates.
+4. `/zdack:gaps` – when `--full` reports a surviving mutant, or after a feature: every mutant that survives in a core crate is behaviour nothing pins down. For each one, it says in plain words what is not pinned down and proposes the property (I/P/F/U/N, a frame or a coverage statement) that kills it, through the `/zdack:spec` flow; only a mutant that cannot change anything a caller observes becomes a reviewed equivalence in `.cargo/mutants.toml`. Never a test that only kills the mutant.
 
 Other commands: `/zdack:new` (create a project), `/zdack:review` (assess an existing project and plan its migration), `/zdack:upgrade` (bring a zdack project up to the installed zdack version: `[zdack] version` in `zdack.toml` names the version it is aligned with, and the migration notes of every newer version are applied one change at a time, each ending green).
 
-The steps are the skills `spec`, `feature`, `verify`, `new`, `review` and `upgrade` that ship with zdack. How the user starts them depends on the agent: `/zdack:spec` in Claude Code, Copilot CLI, Gemini CLI and Mistral Vibe, `/zdack-spec` in OpenCode, the `spec` skill of the zdack plugin in Codex. When a step says "run `/zdack:verify`", use whatever starts that skill here, or follow its `SKILL.md` directly.
+The steps are the skills `spec`, `feature`, `verify`, `gaps`, `new`, `review` and `upgrade` that ship with zdack. How the user starts them depends on the agent: `/zdack:spec` and `/zdack:gaps` in Claude Code, Copilot CLI, Gemini CLI and Mistral Vibe, `/zdack-spec` and `/zdack-gaps` in OpenCode, the `spec` and `gaps` skills of the zdack plugin in Codex. When a step says "run `/zdack:verify`", use whatever starts that skill here, or follow its `SKILL.md` directly.
 
 ## The zdack hooks (when zdack is installed as a plugin or extension)
 
