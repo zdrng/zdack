@@ -1,6 +1,7 @@
 //! `view(&Model) -> ViewModel`: everything a shell needs to draw, nothing it could misuse.
 
 use crate::model::{ApiFailure, Model, Pending, Remote};
+use crate::update::issue_request;
 use alloc::string::String;
 use alloc::vec::Vec;
 use domain::{Title, TitleError, TodoId, Untrusted};
@@ -8,14 +9,14 @@ use domain::{Title, TitleError, TodoId, Untrusted};
 /// One row in the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemView {
-    /// For `CompletePressed`.
+    /// For `CompletePressed` and `ReopenPressed`.
     pub id: TodoId,
     /// Display text.
     pub title: String,
-    /// Checked?
+    /// Checked? Ticking an open todo completes it, unticking a done one reopens it.
     pub done: bool,
-    /// A completion request is in flight (show a spinner, disable the checkbox).
-    pub completing: bool,
+    /// A completion or reopen of this todo is in flight (show a spinner, disable the checkbox).
+    pub changing: bool,
 }
 
 /// The whole screen as plain data.
@@ -46,7 +47,7 @@ pub fn view(m: &Model) -> ViewModel {
                 id: t.id,
                 title: t.title.as_str().into(),
                 done: t.done,
-                completing: m.is_pending(Pending::Complete(t.id)),
+                changing: m.is_changing(t.id),
             })
             .collect(),
         Remote::NotAsked | Remote::Loading | Remote::Failed(_) => Vec::new(),
@@ -60,7 +61,9 @@ pub fn view(m: &Model) -> ViewModel {
         } else {
             None
         },
-        can_submit: parsed.is_ok() && !m.is_pending(Pending::Create) && m.next_request < u64::MAX,
+        can_submit: parsed.is_ok()
+            && !m.is_pending(Pending::Create)
+            && issue_request(m.next_request).is_some(),
         banner: m.banner,
     }
 }

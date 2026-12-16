@@ -1,0 +1,5 @@
+error[E0616]: field `state` of struct `Ledger` is private
+ --> tests/ui/mutate_ledger.rs:7:12
+  |
+7 |     ledger.state = State::default();
+  |            ^^^^^ private field

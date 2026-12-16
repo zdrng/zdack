@@ -4,8 +4,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use domain::{Secret, UserId};
 
-/// Proof that a user is logged in. Private field, no public constructor:
-/// only [`Sessions::authenticate`] can create one.
+/// Proof that a user is logged in. Private field, no public constructor: outside the core only
+/// [`Sessions::authenticate`] creates one (inside, `Ledger::restore` re-creates the one a
+/// journal entry claims).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authenticated {
     user: UserId,
@@ -18,9 +19,16 @@ impl Authenticated {
         self.user
     }
 
-    /// For proofs and tests only: "assume user X is logged in …"
+    /// For tests and proofs only: "assume user X is logged in …"
     #[cfg(any(test, kani))]
     pub(crate) fn assume(user: UserId) -> Self {
+        Self { user }
+    }
+
+    /// The other source, crate-private: restoring a journal entry re-decides the request it
+    /// claims, on behalf of the user it names. The journal is trusted for who asked (that is the
+    /// storage's job); `Ledger::restore` checks that what is stored is what the core decides.
+    pub(crate) const fn claimed(user: UserId) -> Self {
         Self { user }
     }
 }
@@ -35,7 +43,9 @@ pub enum Actor {
 }
 
 /// Session token → user. Tokens are `Secret`s: they never show up in logs.
-/// (Login itself, password hashing and constant-time comparison belong in the shell.)
+/// (Login itself, password hashing and constant-time comparison belong in the shell. The
+/// shell turns a credential on the wire into an [`Actor`] in exactly one function, its
+/// authentication point, which is unproven and tested.)
 #[derive(Debug, Default)]
 pub struct Sessions {
     tokens: BTreeMap<Secret<String>, UserId>,

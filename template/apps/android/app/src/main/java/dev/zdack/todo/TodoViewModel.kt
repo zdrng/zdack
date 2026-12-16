@@ -34,6 +34,8 @@ class TodoViewModel(private val runner: EffectRunner) : ViewModel() {
 
     fun onComplete(id: UInt) = send(UiEvent.CompletePressed(id, UUID.randomUUID().toString()))
 
+    fun onReopen(id: UInt) = send(UiEvent.ReopenPressed(id, UUID.randomUUID().toString()))
+
     fun onRefresh() = send(UiEvent.RefreshPressed)
 
     private fun send(event: UiEvent) {

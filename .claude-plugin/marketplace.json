@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "zdack",
       "source": "./plugin",
       "description": "Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "category": "development",
       "keywords": [
         "rust",

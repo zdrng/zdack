@@ -1,0 +1,16 @@
+error[E0616]: field `todos` of struct `State` is private
+ --> tests/ui/read_state.rs:6:15
+  |
+6 |     let _ = s.todos.len();
+  |               ^^^^^ private field
+
+error[E0624]: method `todo` is private
+ --> tests/ui/read_state.rs:7:15
+  |
+7 |     let _ = s.todo(TodoId::from_raw(0));
+  |               ^^^^ private method
+  |
+ ::: src/model.rs
+  |
+  |     pub(crate) fn todo(&self, id: TodoId) -> Option<&Todo> {
+  |     ------------------------------------------------------ private method defined here

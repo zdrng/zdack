@@ -17,7 +17,11 @@ pub mod update;
 pub mod view;
 
 #[cfg(test)]
+mod catalogue;
+#[cfg(test)]
 mod model_check;
+#[cfg(kani)]
+mod proofs;
 
 pub use model::{
     ApiCall, ApiFailure, ApiResult, Draft, Effect, Event, Model, Pending, Remote, RequestId,

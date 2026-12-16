@@ -23,14 +23,14 @@ uniffi::setup_scaffolding!();
 /// One row of the list.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct TodoRow {
-    /// Pass back in `CompletePressed`.
+    /// Pass back in `CompletePressed` (ticked) or `ReopenPressed` (unticked).
     pub id: u32,
     /// Display text.
     pub title: String,
     /// Checked?
     pub done: bool,
-    /// A completion is in flight.
-    pub completing: bool,
+    /// A completion or reopen is in flight: disable the checkbox.
+    pub changing: bool,
 }
 
 /// Why the draft cannot be submitted.
@@ -95,6 +95,13 @@ pub enum Call {
         /// Send as `Idempotency-Key` header.
         idempotency_key: String,
     },
+    /// `POST /todos/{id}/reopen` with header `Idempotency-Key`.
+    ReopenTodo {
+        /// Target.
+        id: u32,
+        /// Send as `Idempotency-Key` header.
+        idempotency_key: String,
+    },
 }
 
 /// An effect the UI must execute, then answer with `UiEvent::HttpDone { request_id, .. }`.
@@ -129,6 +136,8 @@ pub enum CallResult {
     Created,
     /// `POST /todos/{id}/complete` succeeded.
     Completed,
+    /// `POST /todos/{id}/reopen` succeeded.
+    Reopened,
     /// The call failed.
     Failed {
         /// Why.
@@ -155,6 +164,13 @@ pub enum UiEvent {
     },
     /// Checkbox ticked. Pass a fresh random UUID per press.
     CompletePressed {
+        /// Target.
+        id: u32,
+        /// Fresh UUID.
+        idempotency_key: String,
+    },
+    /// Checkbox unticked. Pass a fresh random UUID per press.
+    ReopenPressed {
         /// Target.
         id: u32,
         /// Fresh UUID.
@@ -267,6 +283,13 @@ fn to_core_event(event: UiEvent) -> Result<Event, BridgeError> {
             id: todo_id(id),
             key: key(idempotency_key)?,
         },
+        UiEvent::ReopenPressed {
+            id,
+            idempotency_key,
+        } => Event::ReopenPressed {
+            id: todo_id(id),
+            key: key(idempotency_key)?,
+        },
         UiEvent::HttpDone { request_id, result } => Event::HttpDone {
             id: RequestId::from_raw(request_id),
             result: to_core_result(result),
@@ -293,6 +316,7 @@ fn to_core_result(result: CallResult) -> ApiResult {
         }
         CallResult::Created => ApiResult::Created,
         CallResult::Completed => ApiResult::Completed,
+        CallResult::Reopened => ApiResult::Reopened,
         CallResult::Failed { failure } => ApiResult::Failed(from_failure(failure)),
     }
 }
@@ -338,7 +362,7 @@ fn to_row(i: &ItemView) -> TodoRow {
         id: i.id.get(),
         title: i.title.clone(),
         done: i.done,
-        completing: i.completing,
+        changing: i.changing,
     }
 }
 
@@ -357,6 +381,10 @@ fn to_effect(e: &Effect) -> HttpEffect {
                     idempotency_key: hex_key(*key),
                 },
                 ApiCall::CompleteTodo { id, key } => Call::CompleteTodo {
+                    id: id.get(),
+                    idempotency_key: hex_key(*key),
+                },
+                ApiCall::ReopenTodo { id, key } => Call::ReopenTodo {
                     id: id.get(),
                     idempotency_key: hex_key(*key),
                 },

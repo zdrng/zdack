@@ -1,0 +1,28 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/stale_decision.rs:13:26
+   |
+12 |     let mut kept = None;
+   |         -------- `kept` declared here, outside of the closure body
+13 |     ledger.transact(|tx| kept = Some(tx.decide(&envelope)));
+   |                      --  ^^^^ `tx` escapes the closure body here
+   |                      |
+   |                      `tx` is a reference that is only valid in the closure body
+   |
+   = note: requirement occurs because of the type `Decision<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `Decision<'tx>` is invariant over the parameter `'tx`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/stale_decision.rs:15:21
+   |
+12 |     let mut kept = None;
+   |         -------- `kept` declared here, outside of the closure body
+13 |     ledger.transact(|tx| kept = Some(tx.decide(&envelope)));
+14 |     ledger.transact(|tx| {
+   |                      -- `tx` is a reference that is only valid in the closure body
+15 |         if let Some(decision) = kept {
+   |                     ^^^^^^^^ `tx` escapes the closure body here
+   |
+   = note: requirement occurs because of the type `Decision<'_>`, which makes the generic argument `'_` invariant
+   = note: the struct `Decision<'tx>` is invariant over the parameter `'tx`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

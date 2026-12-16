@@ -6,7 +6,8 @@ One engine for every supported agent harness:
     python3 zdack_hooks.py <harness> <event>   (hook payload as JSON on stdin)
 
     harness  claude | codex | copilot | gemini | vibe | opencode
-    event    session-start  inject the compact rule set
+    event    session-start  inject the compact rule set, and a hint when the project's zdack
+                            version (zdack.toml) differs from the installed one
              prompt         record the user's `zdack approve` (harnesses without an "ask" decision)
              pre-tool       guard the specification and the rule files
              post-tool      run clippy on the touched crate after every Rust edit
@@ -35,6 +36,11 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# The zdack version this engine belongs to. Stamped by scripts/build.py from zdack.json.
+VERSION = "0.3.0"
+# A project whose zdack.toml names no version predates recorded versions: the first published one.
+UNVERSIONED = "0.2.0"
 
 HARNESSES = ("claude", "codex", "copilot", "gemini", "vibe", "opencode")
 # Harnesses whose pre-tool hook can hand the decision to the user ("ask"). Gemini CLI has an
@@ -297,6 +303,69 @@ def tail(text: str, lines: int = OUTPUT_LINES) -> str:
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
+VERSION_NUMBER = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    """`0.3.0` → (0, 3, 0); anything else → None."""
+    match = VERSION_NUMBER.fullmatch(text.strip())
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def project_version(root: Path) -> str | None:
+    """The `version` of the `[zdack]` table in the project's zdack.toml, as written; None if absent."""
+    table = ""
+    for line in read_text(str(root / "zdack.toml")).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):  # a table header; `[[array]]` and others never name `zdack`
+            header = re.fullmatch(r"\[\s*([^\[\]]*?)\s*\](\s*#.*)?", stripped)
+            table = header.group(1) if header else stripped
+            continue
+        entry = re.fullmatch(r"version\s*=\s*(.*)", stripped)
+        if table == "zdack" and entry:
+            value = entry.group(1).strip()
+            quoted = re.fullmatch(r"\"([^\"]*)\"(\s*#.*)?|'([^']*)'(\s*#.*)?", value)
+            if not quoted:
+                return value
+            return quoted.group(1) if quoted.group(1) is not None else quoted.group(3)
+    return None
+
+
+def command_name(harness: str, skill: str) -> str:
+    """How the user starts a zdack skill in this harness."""
+    if harness == "opencode":
+        return f"/zdack-{skill}"
+    if harness == "codex":
+        return f"the `{skill}` skill of the zdack plugin"
+    return f"/zdack:{skill}"
+
+
+def version_hint(harness: str, root: Path) -> str | None:
+    """One line when the project's zdack version differs from the installed one, else None."""
+    written = project_version(root)
+    shown = UNVERSIONED if written is None else written
+    project, installed = parse_version(shown), parse_version(VERSION)
+    upgrade = command_name(harness, "upgrade")
+    if installed is None:
+        return None
+    if project is None:
+        return (
+            f"zdack {VERSION} is installed, but the version in this project's zdack.toml ({json.dumps(shown)}) "
+            f'is not a version (`[zdack] version = "X.Y.Z"`): tell the user; {upgrade} asks which one it is.'
+        )
+    if project < installed:
+        return (
+            f"zdack {VERSION} is installed, this project is at {shown}: run {upgrade}. "
+            "Tell the user; migrate only when they ask."
+        )
+    if project > installed:
+        return (
+            f"This project is at zdack {shown}, but only zdack {VERSION} is installed: tell the user to update "
+            "the zdack plugin. Its rules, patterns and migration notes may be older than this project."
+        )
+    return None
+
+
 def rules_text() -> str:
     for candidate in (Path(__file__).resolve().parent.parent / "rules.md", Path(__file__).resolve().parent / "rules.md"):
         if candidate.is_file():
@@ -474,8 +543,11 @@ def approval_reason(targets: list[str]) -> str:
 
 
 def session_start(hook: Hook) -> None:
-    if find_root(hook.cwd):
-        out_context(hook, rules_text(), "SessionStart")
+    root = find_root(hook.cwd)
+    if root is None:
+        return
+    hint = version_hint(hook.harness, root)
+    out_context(hook, rules_text() + (f"\n\n{hint}" if hint else ""), "SessionStart")
 
 
 def prompt(hook: Hook) -> None:

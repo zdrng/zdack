@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "zdack",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Correct by construction: a Rust core the compiler, a model checker and Kani vouch for, thin shells around it, and hooks that keep AI agents from weakening the rules.",
   "author": {
     "name": "zdrng"

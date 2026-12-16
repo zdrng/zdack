@@ -131,6 +131,74 @@ class SessionStart(Base):
         self.assertIn("spec.rs", self.p.run("opencode", "session-start")["context"])
 
 
+INSTALLED = json.loads((ROOT / "zdack.json").read_text())["version"]
+
+
+def context(harness: str, out: dict) -> str:
+    if harness == "vibe":
+        return out["hook_specific_output"]["additional_context"]
+    if harness == "opencode":
+        return out["context"]
+    if harness == "copilot":
+        return out["additionalContext"]
+    return out["hookSpecificOutput"]["additionalContext"]
+
+
+class Versions(Base):
+    """The session-start hint compares the project's `[zdack] version` with the installed zdack."""
+
+    def start(self, toml: str, harness: str = "claude") -> str:
+        (self.p.root / "zdack.toml").write_text(toml + '\n[core]\ncrates = ["server-core"]\n')
+        text = context(harness, self.p.run(harness, "session-start"))
+        self.assertIn("spec.rs", text)  # the rules always arrive
+        return text
+
+    def test_the_engine_and_the_template_carry_the_version_of_zdack_json(self) -> None:
+        self.assertIn(f'\nVERSION = "{INSTALLED}"\n', ENGINE.read_text())
+        self.assertIn(f'\nversion = "{INSTALLED}"\n', (ROOT / "template/zdack.toml").read_text())
+        self.assertNotIn("is installed", self.start((ROOT / "template/zdack.toml").read_text()))
+
+    def test_older_project_is_told_to_upgrade_in_each_spelling(self) -> None:
+        expected = f"zdack {INSTALLED} is installed, this project is at 0.0.1: run "
+        for harness, command in (
+            ("claude", "/zdack:upgrade"),
+            ("copilot", "/zdack:upgrade"),
+            ("gemini", "/zdack:upgrade"),
+            ("vibe", "/zdack:upgrade"),
+            ("opencode", "/zdack-upgrade"),
+            ("codex", "the `upgrade` skill of the zdack plugin"),
+        ):
+            self.assertIn(expected + command, self.start('[zdack]\nversion = "0.0.1"', harness), harness)
+
+    def test_versions_compare_numerically(self) -> None:
+        major, minor, _ = (int(part) for part in INSTALLED.split("."))
+        newer = f"{major}.{minor + 10}.0"  # e.g. 0.13.0: older than 0.3.0 as text, newer as a version
+        self.assertIn(f"This project is at zdack {newer}", self.start(f'[zdack]\nversion = "{newer}"'))
+
+    def test_newer_project_asks_for_a_zdack_update(self) -> None:
+        text = self.start("[zdack]\nversion = '999.0.0'  # single quotes and a comment")
+        self.assertIn(f"This project is at zdack 999.0.0, but only zdack {INSTALLED} is installed", text)
+        self.assertNotIn("upgrade", text)
+
+    def test_equal_version_adds_nothing(self) -> None:
+        text = self.start(f'# a comment\n[zdack]  # aligned\nversion = "{INSTALLED}"  # set by /zdack:new')
+        self.assertNotIn("is installed", text)
+        self.assertNotIn("This project is at", text)
+
+    def test_missing_version_counts_as_0_2_0(self) -> None:
+        for toml in ("", "[zdack]", '[core.extra]\nversion = "999.0.0"', '[[zdack]]\nversion = "999.0.0"'):
+            self.assertIn("this project is at 0.2.0: run /zdack:upgrade", self.start(toml), toml)
+
+    def test_malformed_version_never_crashes(self) -> None:
+        for toml in ('[zdack]\nversion = "1.2"', "[zdack]\nversion = 3", '[zdack]\nversion = "x.y.z"', '[zdack]\nversion = "', "[zdack\nversion = ["):
+            text = self.start(toml)
+            if toml.startswith("[zdack]"):
+                self.assertIn("is not a version", text, toml)
+                self.assertIn("/zdack:upgrade", text, toml)
+        result = self.p.run_raw("claude", "session-start")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class Guard(Base):
     def test_claude_asks_for_spec_and_rule_changes(self) -> None:
         cases = [

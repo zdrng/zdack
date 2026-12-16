@@ -1,0 +1,88 @@
+[package]
+name = "core-probe"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Not shipped, never run: the core crates linked into one WebAssembly module, so verify.sh can show that the core imports nothing."
+
+# Built by scripts/verify.sh for wasm32v1-none (a target without std) and inspected with
+# wasm-tools. On the host it is an ordinary crate that clippy, rustdoc and the tests check.
+[lib]
+crate-type = ["cdylib"]
+
+# Only the core crates (verify.sh checks that every crate in zdack.toml is here). Nothing else:
+# what this module imports is what the core imports.
+[dependencies]
+app-core = { path = "../app-core" }
+domain = { path = "../domain" }
+server-core = { path = "../server-core" }
+
+# The workspace's lints, word for word (verify.sh compares them), with two differences:
+# - `unsafe_code` is `deny` instead of `forbid`, so that the two pieces of glue a no_std
+#   WebAssembly module needs (`#[unsafe(no_mangle)]` exports, a `GlobalAlloc` impl) can carry
+#   `#[expect(unsafe_code, reason = "…")]`. A `forbid` cannot be lifted, not even there.
+# - `unused_crate_dependencies` is `deny`: a core crate the probe does not call is an error.
+[lints.rust]
+unsafe_code = "deny"
+unused_crate_dependencies = "deny"
+unused_must_use = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+elided_lifetimes_in_paths = "warn"
+let_underscore_drop = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+
+[lints.clippy]
+# Baseline: everything in `all` is an error, `pedantic` a warning (CI: -D warnings)
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# ── No panics in production code ──
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+unwrap_in_result = "deny"
+panic_in_result_fn = "deny"
+
+# ── Arithmetic: no silent overflows, no lossy casts ──
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+integer_division = "deny"
+lossy_float_literal = "deny"
+float_cmp_const = "deny"
+default_numeric_fallback = "warn"
+
+# ── Totality: every case is handled explicitly ──
+wildcard_enum_match_arm = "deny"
+
+# ── Exceptions must be justified and verifiable ──
+allow_attributes = "deny"                 # only #[expect], which reports itself once it becomes unnecessary
+allow_attributes_without_reason = "deny"  # every exception needs `reason = "…"`
+
+# ── Determinism & hygiene ──
+iter_over_hash_type = "deny"   # HashMap iteration order is nondeterministic → BTreeMap
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+rc_mutex = "deny"
+same_name_method = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+missing_assert_message = "warn"
+shadow_unrelated = "warn"
+clone_on_ref_ptr = "warn"

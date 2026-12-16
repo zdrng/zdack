@@ -1,0 +1,23 @@
+error[E0603]: function `apply` is private
+ --> tests/ui/call_apply.rs:3:26
+  |
+3 | use server_core::logic::{apply, apply_all};
+  |                          ^^^^^ private function
+  |
+note: the function `apply` is defined here
+ --> src/logic.rs
+  |
+  | pub(crate) fn apply(mut s: State, e: &Event) -> State {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: function `apply_all` is private
+ --> tests/ui/call_apply.rs:3:33
+  |
+3 | use server_core::logic::{apply, apply_all};
+  |                                 ^^^^^^^^^ private function
+  |
+note: the function `apply_all` is defined here
+ --> src/logic.rs
+  |
+  | pub(crate) fn apply_all(s: State, events: &[Event]) -> State {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
