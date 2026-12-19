@@ -37,7 +37,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -319,61 +318,41 @@ class Gemini(Harness):
 
 
 class OpenCode(Harness):
+    """OpenCode 2.x, each run with its own private server (--standalone), not the background service."""
+
     name = "opencode"
 
     def write_spec(self, content: str) -> list[dict]:
-        return [{"write": {"filePath": str(self.spec), "content": content}}]
+        return [{"write": {"path": str(self.spec), "content": content}}]
 
     def edit_logic(self) -> list[dict]:
-        return [{"edit": {"filePath": str(self.logic), "oldString": "pub fn f() {}", "newString": "pub fn g() {}"}}]
+        return [{"edit": {"path": str(self.logic), "oldString": "pub fn f() {}", "newString": "pub fn g() {}"}}]
 
     def setup(self) -> None:
         config = self.home / ".config/opencode"
         (config / "plugins").mkdir(parents=True, exist_ok=True)
-        (config / "plugins/zdack.js").write_text(f'export {{ ZdackPlugin }} from "{REPO / "opencode/zdack.js"}"\n')
+        (config / "plugins/zdack.js").write_text(f'export {{ default }} from "{REPO / "opencode/zdack.js"}"\n')
         (config / "opencode.json").write_text(json.dumps({
             "$schema": "https://opencode.ai/config.json",
-            "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock", "options": {"baseURL": f"http://127.0.0.1:{self.mock.port}/v1", "apiKey": "e2e"}, "models": {"m": {"name": "m", "tool_call": True}}}},
+            "providers": {"mock": {
+                "name": "Mock",
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"http://127.0.0.1:{self.mock.port}/v1", "apiKey": "e2e"},
+                "models": {"m": {"name": "m"}},
+            }},
             "model": "mock/m",
-            "permission": {"edit": "allow", "bash": "allow"},
+            "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
             "autoupdate": False,
             "share": "disabled",
         }))
 
     def argv(self, prompt: str, resume: bool) -> list[str]:
-        return ["run", *(["--continue"] if resume else []), prompt]
+        # The idle hook continues the turn inside the run, so `opencode run` also tests the stop gate.
+        # A title of its own: the session's first model request is then the agent's, not a title request.
+        return ["run", "--standalone", "--title", "e2e", *(["--continue"] if resume else []), prompt]
 
     def env(self) -> dict:
-        return {**super().env(), "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
-
-    def finish_red(self) -> None:
-        # `opencode run` exits as soon as the session is idle, before a plugin can continue it,
-        # so the stop gate is tested against the server the TUI uses.
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        server = subprocess.Popen([*self.cli, "serve", "--port", str(port), "--hostname", "127.0.0.1"], cwd=self.project, env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        base = f"http://127.0.0.1:{port}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-        def post(path: str, body: dict) -> dict:
-            req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
-            return json.load(opener.open(req, timeout=TIMEOUT))
-
-        try:
-            for _ in range(60):
-                try:
-                    session = post("/session", {})
-                    break
-                except OSError:
-                    time.sleep(0.5)
-            post(f"/session/{session['id']}/message", {"parts": [{"type": "text", "text": "finish"}]})
-            deadline = time.time() + 60
-            while time.time() < deadline and sum("verify.sh --quick is red" in r for r in self.mock.requests()) < 3:
-                time.sleep(1)
-            time.sleep(3)
-        finally:
-            server.terminate()
+        return {**super().env(), "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
 
 
 class Vibe(Harness):

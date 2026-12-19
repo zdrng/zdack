@@ -61,10 +61,10 @@ gemini extensions install https://github.com/zdrng/zdack
 ```
 git clone https://github.com/zdrng/zdack ~/.local/share/zdack
 mkdir -p ~/.config/opencode/plugins
-echo "export { ZdackPlugin } from \"$HOME/.local/share/zdack/opencode/zdack.js\"" > ~/.config/opencode/plugins/zdack.js
+echo "export { default } from \"$HOME/.local/share/zdack/opencode/zdack.js\"" > ~/.config/opencode/plugins/zdack.js
 ```
 
-Update with `git -C ~/.local/share/zdack pull`.
+Update with `git -C ~/.local/share/zdack pull`. The same line works in OpenCode 2.x and 1.x. An older install's `export { ZdackPlugin } …` works only in 1.x; OpenCode 2.x refuses it ("Plugin must export a default definition"), so zdack's hooks do not run there until you write the line above again.
 
 **Mistral Vibe**
 
@@ -127,7 +127,7 @@ dev-shell = ["nix", "develop", "-c"]   # a command prefix, as an array of words
 | Rules at session start | ✓ | ✓ | ✓ | ✓ | ✓ (system prompt) | ✓ |
 | Spec and rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
 | Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Stop gate | ✓ | ✓ | ✓ (the final warning is shown as a hook warning) | ✓ | ✓ in the TUI and server; not in `opencode run` | ✓ |
+| Stop gate | ✓ | ✓ | ✓ (the final warning is shown as a hook warning) | ✓ | ✓ (2.x: the final warning comes through the agent, see "Honest limits") | ✓ |
 
 ## How it is built
 
@@ -181,7 +181,7 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the
 
 With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
-The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. Against zdack 0.4.0 all six pass in Claude Code 2.1.325, Codex 0.169.0 and Mistral Vibe 3.1.2; OpenCode 2.3.0 fails all six (it does not load the 1.x plugin, see "Honest limits"); Gemini CLI was not installed for this run. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. Against zdack 0.4.0 all six pass in Claude Code 2.1.325, Codex 0.169.0, Mistral Vibe 3.1.2 and OpenCode 2.3.0; Gemini CLI was not installed for this run. The suite drives OpenCode 2.x; the plugin's 1.x side passed all six in OpenCode 1.19.6 with the suite's earlier 1.x harness (the model reads a file before it edits it, and the temporary directory is allowed as an external directory). The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
 
@@ -204,9 +204,9 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - Without a working `zdack`, edits are refused but the end of a turn is not: the stop gate only warns. In Copilot CLI an error inside `zdack hook` itself lets the call through, because it exits 0 there.
 - The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, which cannot parse them; the failed hook only warns there, so on Windows zdack protects nothing in Gemini CLI: edits of `spec.rs` and the rule files go through and the stop gate does not run. Windows is untested.
 - Shells, HTTP/DB/UI libraries, the FFI layer, the compiler and the OS are not proven. zdack keeps shells thin so they can be reviewed by eye.
-- OpenCode 2.x changed its plugin API: it does not load `opencode/zdack.js` (written for OpenCode 1.x), so in OpenCode 2.x zdack's hooks do not run at all. Use OpenCode 1.x until the adapter is ported.
-- The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
-- `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
+- OpenCode 2.x gives a server plugin no way to show you a notice (no toast, and a message added to the session either continues the turn or holds up `opencode run`). So zdack's warnings there reach you through the agent: it is asked, in its system prompt, to pass them on. A warning from the stop gate (still red after 3 attempts, or zdack could not run) comes with the agent's next request in that session, that is after your next prompt. Refused tool calls are told to the agent directly, as in every agent. The stop gate's hook (`experimental.idle`) is marked experimental in OpenCode 2.x and may change.
+- In OpenCode 2.x the tools a Code Mode `execute` program calls pass through zdack's hook one by one, as direct calls do (checked in 2.3.0, where the built-in file and shell tools are not available inside Code Mode at all).
+- The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode 1.x toasts, the OpenCode commands (`/zdack-spec` …; in OpenCode 2.3.0 one was run through the server API, not the TUI) and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
 - The web shell is compiled, linted and tested in a browser by `verify.sh`, but React, the browser and the page's layout and accessibility are not proven. Its Content Security Policy comes as a meta tag on the built page; the server that serves the page in production has to send it as a header (with `frame-ancestors`), which the template does not do. The browser tests run Chromium only.
 - The Kani harnesses are part of the template, seventeen value-level lemmas: the `Cents` arithmetic in `domain`; the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim, the completed and the reopened todo, and the key-reuse rule in `server-core`; the request counter and the request order in `app-core`. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. The first fourteen ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell, on an earlier version of the core; the three added later (the reopened todo, the key-reuse rule, the request order) have not run under Kani yet. None has run on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
