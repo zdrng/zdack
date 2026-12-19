@@ -17,9 +17,10 @@ use crate::logic::{
     Claim, DecideError, Envelope, EventKind, GuestCmd, Request, UserCmd, advance, complete,
     completed, decide_guest, delete, issue_id, key_check, owns, reopen, reopened,
 };
-use crate::model::Todo;
+use crate::model::{KeyUse, Todo};
 use crate::read::{Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, visible};
 use alloc::string::String;
+use alloc::vec;
 use domain::{Title, TitleError, TodoId, Untrusted, UserId};
 
 /// F1 / `IdSpaceExhausted`, for EVERY counter value: a create receives exactly the counter
@@ -320,17 +321,29 @@ fn any_claim() -> Claim {
     Claim::User(user, cmd)
 }
 
-/// P12 and F9 at the value level, for EVERY two such requests: an unused key decides nothing yet;
-/// a key first used for exactly this request is a retry (accepted); a key first used for any
-/// other request (another user, todo or kind) is refused as reused. (`decide` looks the key up
-/// per requester; the model checker covers the lookup and every other kind of request.)
+/// P12 and F9 at the value level, for EVERY two such requests and EVERY original outcome of one
+/// event: an unused key decides nothing yet; a key first used for exactly this request is a retry,
+/// told exactly what the first one was told; a key first used for any other request (another
+/// user, todo or kind) is refused as reused. (`decide` looks the key up per requester; the model
+/// checker covers the lookup and every other kind of request.)
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(3)]
 fn a_key_is_a_retry_only_for_the_same_request() {
     let (first, now) = (any_claim(), any_claim());
+    let (id, by) = (TodoId::from_raw(kani::any()), UserId::from_raw(kani::any()));
+    let record = KeyUse {
+        claim: first.clone(),
+        told: vec![EventKind::Completed { id, by }],
+    };
     assert!(key_check(None, &now).is_none());
-    match key_check(Some(&first), &now) {
-        Some(Ok(())) => assert!(first == now),
+    match key_check(Some(&record), &now) {
+        Some(Ok(again)) => {
+            assert!(first == now);
+            assert!(matches!(
+                again.as_slice(),
+                [EventKind::Completed { id: i, by: b }] if *i == id && *b == by
+            ));
+        }
         Some(Err(DecideError::KeyReused)) => assert!(first != now),
         Some(Err(DecideError::NotFound | DecideError::IdSpaceExhausted)) | None => {
             kani::panic("a used key is a retry or reused, nothing else");

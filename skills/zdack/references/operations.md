@@ -23,6 +23,9 @@ The shell writes exactly one line per request, as JSON, on its own stream (stdou
 {"git_sha":"3f9c2ab","logged_at_ms":1796824613088,"record":"command",
  "input":{"actor":2,"key":"0000…0003","command":{"cmd":"complete","id":0}},
  "outcome":{"refused":"not_found"}}
+{"git_sha":"3f9c2ab","logged_at_ms":1796824613089,"record":"command",
+ "input":{"actor":1,"key":"0000…0001","command":{"cmd":"create","title":"Buy milk"}},
+ "outcome":{"retry":[{"event":"created","id":0,"owner":1,"title":"Buy milk"}]}}
 {"git_sha":"3f9c2ab","logged_at_ms":1796824613090,"record":"query",
  "input":{"actor":1,"query":{"query":"my_todos"}},"outcome":{"todos":[0,2]}}
 {"git_sha":"3f9c2ab","logged_at_ms":1796824613091,"record":"refused",
@@ -30,28 +33,28 @@ The shell writes exactly one line per request, as JSON, on its own stream (stdou
 ```
 
 - `input` is the `Envelope` **after** parsing, written down by a shell-side DTO (the core has no serde): the actor as `authenticate` resolved it (never the token), the idempotency key, the parsed command or query, and every outside value the envelope carries (a time, an external ID) once it has them. A `Debug` string is not an input: nothing parses it back.
-- `outcome` is the result as data: the events, `refused` with the core's reason, or `not_persisted` (accepted, but the journal write failed, so nothing changed).
+- `outcome` is the result as data: the `events` of a request carried out, `retry` with what the request it repeats was told (section 9), `refused` with the core's reason, or `not_persisted` (its journal entry could not be written, so nothing changed and the client got 503; written after the fact, while the log still works).
+- **A command's line is part of its record.** The core hands the shell one `Record` per decided request (key, claim, outcome; `Record::entry()` is its journal entry if it is carried out) and applies and answers only once the shell wrote it (section 9). So the line is written **before** the request counts, never after: a request whose line cannot be written did not happen.
 - **Round trip by construction.** The DTO is the parsed value written down, and reading it back runs the **same** parsers the HTTP border runs (one `command`, one key parser, one guest rule, in `wire.rs` of the template), never a second, looser one. So replay cannot accept an input the border would refuse. Tested: every input written down and read back is the same key and claim (property test), and random sessions replay line by line.
 - **Reads** are logged too, one line each, with the reader and the query, and the answer as the IDs it contains, never the titles: a read changes nothing, but incident analysis needs to know what someone was shown, and replay checks it.
 - **Refused at the border** (bad JSON, a bad path, an invalid title, no or a malformed idempotency key, a guest asking for something only users may do): a separate line kind, `"record":"refused"`, with the route, the resolved actor and the reason. Never the refused value: it is untrusted and may be personal data. It never reached the core; there is nothing to replay.
-- **The log order is the commit order.** The line is written while the store's lock is held, by the same method that commits (`Store::execute`), whose fields are private to its module: no handler can commit without its line, or write its line after another commit. F7 in the spec shows why: a store that writes the line after unlocking is caught by the model checker (two racing creates log their IDs the other way round). With a database, write the line inside the transaction, or record the commit sequence number in it and sort by that.
+- **The log order is the commit order.** The line is written while the store's lock is held, inside the commit (`Tx::commit` runs the shell's `record` before it applies), by the store whose fields are private to its module: no handler can commit without its line, or write its line after another commit. F7 in the spec shows why: a store that writes the line after unlocking is caught by the model checker (two racing creates log their IDs the other way round). With a database, write the line inside the transaction, or record the commit sequence number in it and sort by that.
 - **Personal data.** Secrets cannot be in the line: the input is built from the `Envelope`, which holds the resolved user, not the token; untrusted values are parsed before they are written down. What it does hold: user IDs, todo IDs, titles (in a create's input and in its `created` event) and free-text log messages. Treat the log as personal data (access, retention), pseudonymize user IDs and titles before it leaves the operators' store, and never show it to users (section 13).
-- A log line that cannot be written is reported on stderr; the request stands (the journal, not the log, is the truth). Replay then stops at the first later line that depended on the missing one; a gap nothing depended on goes unnoticed, so alert on the stderr report.
+- **No response without its line.** A command whose line cannot be written is not carried out: its journal entry is taken back, nothing is applied, the client gets 503 and retries with the same key, which is decided afresh because nothing happened. A read whose line cannot be written is not answered either (503): the rule is one line per request, a read of personal data is what an audit asks about, and a read is safe to send again, so withholding costs a retry and nothing else. A border refusal is answered only once its line is written, too. Every such failure is reported on stderr; alert on it.
 
 ```rust
 impl Store {                                         // `Mutex<Store>`, fields private to this module
-    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
-        let journal = &mut self.journal;
-        let committed = self.ledger.transact(|tx| {   // one transaction, see section 9
+    fn execute(&mut self, envelope: &Envelope) -> Result<Outcome, Unrecorded> {
+        let (journal, log) = (&mut self.journal, &mut self.log);
+        self.ledger.transact(|tx| {                   // one transaction, see section 9
             let decision = tx.decide(envelope);
-            tx.commit(decision, |entry| journal.append(entry))
-        });
-        // the same `&mut self`, still under the lock: the log order is the commit order
-        self.write(Record::Command {
-            input: CommandInput::of(envelope),
-            outcome: CommandOutcome::of(&committed),
-        });
-        committed
+            // record first (entry, then line; a failed line takes the entry back), then apply
+            tx.commit(decision, |record| write_ahead(journal, log, record))
+        })
+    }
+    fn ask(&mut self, q: &QueryEnvelope) -> io::Result<Result<View, QueryError>> {
+        let log = &mut self.log;
+        self.ledger.query(q, |answer| log.write(&line(Logged::Query { … })))  // answered once logged
     }
 }
 ```
@@ -74,7 +77,8 @@ const GIT_SHA: &str = match option_env!("GIT_SHA") {
 ## 5. Events are the audit log
 
 - Events are facts in the past tense (`Added`, `Completed`, `Deleted`, `KeyUsed`). They are stored append-only, in the same transaction as the tables they update.
-- The unit of the log is the **journal entry** the core makes for each accepted request: `Entry { key, claim, events }` — the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, the user without the proof of login), and the events as plain `EventKind` data. The last event records the key with the request it was used for (`KeyUsed { key, claim }`; in the template's journal `{"event":"key_used","key":"…","claim":{"by":"user","user":1,"command":{…}}}`), so a restored ledger tells a retry from a reused key. `Tx::commit` hands it to the shell's `persist` **before** it applies the events (write-ahead): if writing fails, nothing changed and the client may retry with the same key. Rejected requests and retries change nothing and are not journaled.
+- The unit of the log is the **journal entry** the core makes for each request it carries out: `Entry { key, claim, events }` — the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, the user without the proof of login), and the events as plain `EventKind` data. The last event records the key with the request it was used for and what that request was told (`KeyUsed { key, claim, told }`; in the template's journal `{"event":"key_used","key":"…","claim":{"by":"user","user":1,"command":{…}},"told":[{"event":"created","id":0,…}]}`), so a restored ledger tells a retry from a reused key and answers a retry, even one sent after a restart, with the original outcome. Rejected requests and retries change nothing and are not journaled.
+- **Write-ahead.** A `Decision` is only data. `Tx::commit` hands the request's `Record` (its log line's content and, via `Record::entry()`, its journal entry) to the shell's `record` **before** it applies anything, and returns the outcome only when that succeeded. The shell writes the entry first (synced), then the log line; a log line that fails takes the entry back (the file is cut to where it was). If recording fails, nothing changed, nothing is answered, and the client retries with the same key. If the entry cannot be taken back either, the journal holds a request the ledger did not apply: the store fences itself (every later write 503) until a restart restores the ledger from the journal; the request then counts, and the client's retry is told its original outcome.
 - The event table answers "who did what, when" completely and in typed form, without extra audit code.
 - Current-state tables (`todos`) are projections of the events and can be rebuilt from them.
 
@@ -83,8 +87,9 @@ const GIT_SHA: &str = match option_env!("GIT_SHA") {
 **The trust boundary, honestly.**
 - **Guaranteed by types:** a shell cannot turn stored data into an `Event` or a `State` except through `restore`.
 - **Exhaustively checked (bounded):** restore accepts only entries that are steps the spec allows for the request they claim, and applies exactly what they store (P11, every real and forged entry of the small world); the journal of every commit restores to the state (F6, in every interleaving of two clients).
-- **Not proven, the storage's job:** that a claim is authentic. Whoever can write the journal can claim that alice deleted her todo, and restore will accept it if alice could have. Protect the journal like the database it is: append-only access, no shell code path that writes entries other than `persist`, and, if the threat model needs it, a MAC or signature per entry checked before `restore`.
-- **Tested:** the journal format (the shell's DTOs), that the write is durable (`sync_data`, a database commit) and that a torn last line stops the start.
+- **Not proven, the storage's job:** that a claim is authentic. Whoever can write the journal can claim that alice deleted her todo, and restore will accept it if alice could have. Protect the journal like the database it is: append-only access, no shell code path that writes entries other than the commit's `record`, and, if the threat model needs it, a MAC or signature per entry checked before `restore`.
+- **Exhaustively checked (bounded):** a request whose record fails is neither applied nor answered and leaves state and journal exactly as before (P13, U7, with every commit's record written, failing at the journal or failing at the log line); F6 and F7 hold through it.
+- **Tested:** the journal format (the shell's DTOs), that the write is durable (`sync_data`, a database commit), that a torn last line stops the start, that a failed append and a failed log line leave the file as it was, and that a journal that cannot be cut back fences the store.
 
 ## 6. Replay
 
@@ -92,11 +97,11 @@ A production log is enough to reproduce what happened. Provide replay as a shell
 
 1. **The build.** Check every line's `git_sha` against the binary. A line of another build is refused with the advice to `git checkout <sha>`, build with `GIT_SHA=<sha>` and replay with that binary: only the same core decides the same way.
 2. **The state.** Start from the empty ledger for a log that begins with the service's first request, or from the journal (`--from <journal>`, restored as at startup) for a log that begins where that journal ended: a rotated log, with a copy of the journal taken when it began (the journal is append-only, so its first N lines are the state at that moment).
-3. **Rerun every line in order through the core**, on the same commit path as production: `Ledger::rerun(self) -> Rerun` gives the ledger up by value, and `Rerun::command(key, &claim, persist)` runs `transact`, `decide` and `commit`; `persist` fails for a line logged as `not_persisted`, as it did. A read reruns through `Rerun::query`. A border refusal is counted; it holds nothing to replay. Every input is read back through the border's parsers (section 3).
+3. **Rerun every line in order through the core**, on the same commit path as production: `Ledger::rerun(self) -> Rerun` gives the ledger up by value, and `Rerun::command(key, &claim, record)` runs `transact`, `decide` and `commit`; `record` fails for a line logged as `not_persisted`, as it did, so nothing changes. A logged retry reruns as a retry and must be told the same original outcome. A read reruns through `Rerun::query`. A border refusal is counted; it holds nothing to replay. Every input is read back through the border's parsers (section 3).
 4. **Compare** each rerun outcome, written down as the log writes it, with the logged one. Stop at the first difference and report the line number, the logged outcome and the replayed outcome; exit non-zero.
 
 Why this is sound, and how far:
-- **Exhaustively checked (bounded):** F7 `log_replays`: in every interleaving of two clients, the log the store writes reruns to every logged outcome and to the current state. F7 holds only if the log order is the commit order and the claim holds everything `decide` depends on. The model of the template's store (the line written in the commit step) passes; a store that logs after unlocking, and a rerun that does not use the logged key, are caught. That the real shell behaves like that model is tested (the log of racing threads replays).
+- **Exhaustively checked (bounded):** F7 `log_replays`: in every interleaving of two clients, with every record written or failing, the log the store writes reruns to every logged outcome and to the current state. F7 holds only if the log order is the commit order and the claim holds everything `decide` depends on. The model of the template's store (the line written in the commit, before the events are applied) passes; a store that logs after unlocking, and a rerun that does not use the logged key, are caught. That the real shell behaves like that model is tested (the log of racing threads replays).
 - **Guaranteed by types:** a `Rerun` never becomes a `Ledger` again (trybuild `rerun_serves`), so a claimed user, taken from a log, changes only a ledger that no longer serves requests. Like a journal, the log is trusted for who asked; replay shows what the core decides for those claims.
 - **Symbolically proven:** the claim a line records (`Claim::of`) names exactly the requester and the command (the Kani harness of the journal claim).
 - **Tested:** the DTO round trip, the shell's replay of recorded and random sessions and of N racing threads, a tampered outcome reported at its line, a line of another build refused.
@@ -140,7 +145,7 @@ The emitted tests compile: the template's `incident.rs` ends with what `--emit-t
 
 ```rust
 pub struct Facts {
-    pub key_used_for: Option<Claim>,   // the request this requester's key was used for, if any
+    pub key_used_for: Option<KeyUse>,  // the request this requester's key was used for, and what it was told
     pub todo: Option<TodoFacts>,    // only the todo the command is about
     pub open_todos_of_actor: u32,   // only if a rule needs it
 }
@@ -160,18 +165,20 @@ Every request runs **load facts → decide → write events and projections** as
 In the core this is a type, not a convention (pattern 20 in `patterns.md`). In memory:
 
 ```rust
-impl Store {                          // shell: `Mutex<Store { ledger, journal }>`
-    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
-        let journal = &mut self.journal;
+impl Store {                          // shell: `Mutex<Store { ledger, journal, log }>`
+    fn execute(&mut self, envelope: &Envelope) -> Result<Outcome, Unrecorded> {
+        let (journal, log) = (&mut self.journal, &mut self.log);
         self.ledger.transact(|tx| {
             let decision = tx.decide(envelope);              // `decide` sees `&State`, read-only
-            tx.commit(decision, |entry| journal.append(entry)) // persist first, then apply; consumes both
-        })
+            tx.commit(decision, |record| write_ahead(journal, log, record))
+        })                                // record first, then apply, then answer; consumes both
     }
 }
 // the Mutex is how the shell gets the `&mut Ledger` that `transact` needs
 let outcome = app.store.lock()?.execute(&envelope);
 ```
+
+**The write-ahead order: decide → record → apply → answer.** After `decide` nothing has happened yet: a `Decision` is data, and its outcome is private (trybuild `unrecorded_answer`). `commit` hands the `Record` to `record`, applies only on `Ok`, and returns the outcome only then, so the answer comes from the committed result and a shell cannot apply or answer a request whose record failed (**guaranteed by types**). The record has two parts with two jobs, kept apart: the journal (durable truth, synced, kept forever, restored at startup) and the log line (every request, for operators and replay, with its own retention and its own sink). One durable record for both would force the log's retention and personal-data rules onto the journal, or the journal's sync on every read. So both are written before the request counts, in the order that can be undone: the journal entry (it can be cut back), then the log line (it cannot; once it is written, the request has happened). P13 and U7 in the spec, model-checked with records that fail at either write, catch a store that applies before recording, one that answers after a failed record, and one that leaves the entry of a failed record in the journal. With a database, write the event rows and the log row in the database transaction and commit it before answering; the commit is the record.
 
 - `Ledger::transact` needs `&mut Ledger`: shared between requests, the ledger must sit behind a lock or one owner task.
 - `Decision<'tx>` is branded with its transaction (an invariant lifetime, a fresh one per `transact`): it cannot leave the closure, cannot be committed later, and cannot be committed by another transaction (trybuild cases). `commit(self, …)` consumes the transaction.
@@ -201,6 +208,10 @@ impl<'tx, S: Storage> Tx<'tx, S> {
   - Optimistic: `UPDATE … WHERE id = $1 AND version = $2`. If no row matched, reload the facts and decide again.
 - Back these with database constraints: a `UNIQUE` index on the requester and the idempotency key, `(actor, key)` (a second commit of the same key by the same requester fails instead of running twice; another requester's key is another key, so one user can neither block nor detect another's request), and foreign keys.
 - The model checker's concurrency test shows what each of these must prevent: a store that decides on a snapshot and commits onto a changed state is caught by P4, P8 and P3.
+
+**Idempotency: a retry gets the original outcome.** A key exists so that a request whose answer was lost (a timeout, a 503, a dropped connection) can be sent again safely. A retry, the same request of the same requester with the same key, is told exactly what the first one was told, whatever happened since: a create's retry the same ID, a retried complete of a todo deleted since its original success (F9). That is why the key's record holds what its request was told (`KeyUsed { key, claim, told }`): the core repeats it, it never decides the retry again on today's state (that would tell the client its earlier request failed, which is false). A new request with a new key is decided on today's state as usual. Another request with a used key is refused (`KeyReused`, 422).
+
+**Key expiry (a pattern, not the template's behaviour).** In the template a used key stays used forever, so a late retry can never run twice (an `INTENDED` note in `spec.rs`). Production systems usually expire keys after a fixed window (for example 24 hours) so the key table stays bounded. Make that a named rule in the spec, not a cleanup job: the time enters through the `Envelope` (section 1), the key record stores when it was used, `decide` treats a key older than the window as unused, and the spec says so in plain words (a request with an expired key is decided afresh; within the window a retry gets the original outcome). Prune expired records only through the core, as events.
 
 Flows with several steps:
 

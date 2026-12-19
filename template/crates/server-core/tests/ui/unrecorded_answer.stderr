@@ -1,0 +1,5 @@
+error[E0616]: field `outcome` of struct `Decision` is private
+  --> tests/ui/unrecorded_answer.rs:13:63
+   |
+13 |     let _answered = ledger.transact(|tx| tx.decide(&envelope).outcome.is_ok());
+   |                                                               ^^^^^^^ private field

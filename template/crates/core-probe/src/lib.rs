@@ -34,9 +34,9 @@ use domain::{
     Untrusted, UserId,
 };
 use server_core::{
-    Actor, Claim, DecideError, Divergence, Envelope, EventKind, GuestCmd, Ledger, Load, Outcome,
-    Query, QueryEnvelope, QueryError, Request, RestoreError, Row, Sessions, UserCmd, View, answer,
-    needs,
+    Accepted, Actor, Claim, DecideError, Divergence, Envelope, EventKind, GuestCmd, Ledger, Load,
+    Outcome, Query, QueryEnvelope, QueryError, Record, Request, RestoreError, Row, Sessions,
+    UserCmd, View, answer, needs,
 };
 
 /// The `n`-th of `options`. The choice comes from a parameter, so every option stays reachable.
@@ -74,18 +74,18 @@ fn digest(parts: &[u32]) -> u32 {
     parts.iter().fold(0, |acc, x| acc.rotate_left(5) ^ x)
 }
 
-/// Not persisted: the error a probe's `persist` returns.
+/// Not persisted: the error a probe's `record` returns.
 #[derive(Debug)]
 struct NotPersisted;
 
-/// `persist` for a commit: keeps the entry when `persisted`, fails otherwise.
-fn persist_into(
+/// `record` for a commit: keeps the journal entry, if any, when `persisted`, fails otherwise.
+fn record_into(
     journal: &mut Vec<server_core::Entry>,
     persisted: bool,
-) -> impl FnOnce(&server_core::Entry) -> Result<(), NotPersisted> {
-    move |entry| {
+) -> impl FnOnce(&Record) -> Result<(), NotPersisted> {
+    move |record| {
         if persisted {
-            journal.push(entry.clone());
+            journal.extend(record.entry());
             Ok(())
         } else {
             Err(NotPersisted)
@@ -141,8 +141,8 @@ fn kind_code(kind: &EventKind) -> u32 {
         | EventKind::Reopened { id, by }
         | EventKind::Deleted { id, by } => id.get() ^ by.get(),
         EventKind::Logged { actor, message } => actor.map_or(0, UserId::get) ^ count(message.len()),
-        EventKind::KeyUsed { key, claim } => {
-            claim.actor().map_or(0, UserId::get) ^ u32::from(key.get() == 0)
+        EventKind::KeyUsed { key, claim, told } => {
+            claim.actor().map_or(0, UserId::get) ^ u32::from(key.get() == 0) ^ count(told.len())
         }
     }
 }
@@ -150,12 +150,15 @@ fn kind_code(kind: &EventKind) -> u32 {
 /// A code for each outcome of a commit.
 fn outcome_code(outcome: &Result<Outcome, NotPersisted>) -> u32 {
     match outcome {
-        Ok(Ok(events)) => digest(
+        Ok(Ok(Accepted::Now(events))) => digest(
             &events
                 .iter()
                 .map(|e| kind_code(e.kind()))
                 .collect::<Vec<_>>(),
         ),
+        Ok(Ok(retry @ Accepted::Retry(_))) => {
+            digest(&retry.told().iter().map(kind_code).collect::<Vec<_>>()) ^ 5
+        }
         Ok(Err(DecideError::NotFound)) => 1,
         Ok(Err(DecideError::IdSpaceExhausted)) => 2,
         Ok(Err(DecideError::KeyReused)) => 4,
@@ -215,7 +218,7 @@ fn server_core_write(seed: u64, len: u32, ids: u64, key: u64, choice: u32) -> Op
         let persisted = flags.checked_shr(count(pass))? & 1 == 1;
         let outcome = ledger.transact(|tx| {
             let decision = tx.decide(&envelope);
-            tx.commit(decision, persist_into(&mut journal, persisted))
+            tx.commit(decision, record_into(&mut journal, persisted))
         });
         codes.push(outcome_code(&outcome));
     }
@@ -224,16 +227,19 @@ fn server_core_write(seed: u64, len: u32, ids: u64, key: u64, choice: u32) -> Op
         Actor::Guest => None,
     };
     if let Some(reader) = reader {
-        codes.push(view_code(&ledger.query(&QueryEnvelope {
+        let q = QueryEnvelope {
             reader,
             query: Query::MyTodos,
-        })));
+        };
+        let logged = flags.checked_shr(2)? & 1 == 1;
+        let answered = ledger.query(&q, |_| if logged { Ok(()) } else { Err(NotPersisted) });
+        codes.push(answered.map_or(3, |answer| view_code(&answer)));
     }
     match Ledger::restore(journal) {
         Ok(restored) => {
             let mut rerun = restored.rerun();
             for claim in &claims {
-                let outcome = rerun.command(key, claim, |_entry| Ok(()));
+                let outcome = rerun.command(key, claim, |_record| Ok(()));
                 codes.push(outcome_code(&outcome));
             }
             codes.push(view_code(&rerun.query(user, Query::Todo { id: todo })));
@@ -283,7 +289,9 @@ fn server_core_read(seed: u64, len: u32, ids: u64, owner: u32, choice: u32) -> O
     Some(digest(&[
         load,
         view_code(&answer(&q, &rows)),
-        view_code(&Ledger::default().query(&q)),
+        Ledger::default()
+            .query(&q, |_| Ok::<(), NotPersisted>(()))
+            .map_or(3, |answer| view_code(&answer)),
     ]))
 }
 

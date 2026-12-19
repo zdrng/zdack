@@ -88,16 +88,37 @@ pub(crate) enum RawQuery {
     Todo { id: u32 },
 }
 
-/// An event as the journal and the request log write it: plain data on both sides.
+/// An event as the journal and the request log write it: plain data on both sides. A key's record
+/// holds what its request was told, so a retry, even after a restart, is told it again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum StoredEvent {
-    Created { id: u32, owner: u32, title: String },
-    Completed { id: u32, by: u32 },
-    Reopened { id: u32, by: u32 },
-    Deleted { id: u32, by: u32 },
-    Logged { actor: Option<u32>, message: String },
-    KeyUsed { key: String, claim: StoredClaim },
+    Created {
+        id: u32,
+        owner: u32,
+        title: String,
+    },
+    Completed {
+        id: u32,
+        by: u32,
+    },
+    Reopened {
+        id: u32,
+        by: u32,
+    },
+    Deleted {
+        id: u32,
+        by: u32,
+    },
+    Logged {
+        actor: Option<u32>,
+        message: String,
+    },
+    KeyUsed {
+        key: String,
+        claim: StoredClaim,
+        told: Vec<StoredEvent>,
+    },
 }
 
 /// A claim as the journal and a key record write it: who asked (a guest, or the user it names)
@@ -266,9 +287,10 @@ impl From<&EventKind> for StoredEvent {
                 actor: actor.map(UserId::get),
                 message: message.clone(),
             },
-            EventKind::KeyUsed { key, claim } => Self::KeyUsed {
+            EventKind::KeyUsed { key, claim, told } => Self::KeyUsed {
                 key: key_text(*key),
                 claim: claim.into(),
+                told: told.iter().map(Self::from).collect(),
             },
         }
     }
@@ -299,9 +321,13 @@ impl StoredEvent {
                 actor: actor.map(user_id),
                 message,
             },
-            Self::KeyUsed { key, claim } => EventKind::KeyUsed {
+            Self::KeyUsed { key, claim, told } => EventKind::KeyUsed {
                 key: parse_key(key)?,
                 claim: claim.parse()?,
+                told: told
+                    .into_iter()
+                    .map(Self::parse)
+                    .collect::<Result<_, _>>()?,
             },
         })
     }

@@ -142,7 +142,7 @@ pub enum Effect {
 pub enum ApiResult {
     /// Response to `ListTodos`.
     Todos(Vec<TodoItem>),
-    /// Response to `CreateTodo` (also for a duplicate retry).
+    /// Response to `CreateTodo` (also for a retry, which gets the original answer).
     Created,
     /// Response to `CompleteTodo`.
     Completed,

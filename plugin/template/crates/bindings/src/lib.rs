@@ -132,7 +132,7 @@ pub enum CallResult {
         /// Items.
         items: Vec<ServerTodo>,
     },
-    /// `POST /todos` succeeded (201 or duplicate 200).
+    /// `POST /todos` succeeded (201, a retry too: it gets the original answer).
     Created,
     /// `POST /todos/{id}/complete` succeeded.
     Completed,

@@ -332,7 +332,7 @@ fn order_questions() -> Vec<Question> {
 const fn after_end(came: Came) -> &'static str {
     match came {
         Came::Retry => {
-            ", sent again with the key of the same earlier request for it (which succeeded), is accepted as a retry, not refused as not found"
+            ", sent again with the key of the same earlier request for it (which succeeded), is accepted as a retry and told that success again, not refused as not found"
         }
         Came::Done => " is carried out",
         Came::NothingToDo => " is accepted with nothing to do",
@@ -344,7 +344,7 @@ const fn one_way(part: Part) -> &'static str {
     match part {
         Part::Done => "Once a todo is completed, nothing makes it open again.",
         Part::Key => {
-            "Once a requester has used a key, it stays used for good: every later request of theirs with it is a retry (the same request) or refused as reused (another request), however much later."
+            "Once a requester has used a key, it stays used for good: every later request of theirs with it is a retry (the same request, told the original outcome again) or refused as reused (another request), however much later."
         }
         Part::Todo => "A todo, once it exists, never disappears.",
         Part::Deleted => "A deleted ID never leaves the deleted list.",

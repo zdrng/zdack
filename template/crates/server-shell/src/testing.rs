@@ -20,7 +20,14 @@ pub(crate) fn app_with((ledger, journal): (Ledger, Journal)) -> App {
     sessions.insert(Secret::new(BOB.to_owned()), UserId::from_raw(2));
     App {
         sessions,
-        store: Mutex::new(Store::new(ledger, journal, Sink::Memory(Vec::new()))),
+        store: Mutex::new(Store::new(
+            ledger,
+            journal,
+            Sink::Memory {
+                bytes: Vec::new(),
+                broken: false,
+            },
+        )),
     }
 }
 

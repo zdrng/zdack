@@ -233,20 +233,24 @@ impl<T> NonEmpty<T> {
 ```rust
 pub struct Envelope { pub key: IdempotencyKey, pub request: Request }
 
-pub fn decide(s: &State, env: &Envelope) -> Result<Vec<Event>, DecideError> {
+pub enum Accepted { Now(Vec<Event>), Retry(Vec<EventKind>) }   // carried out now, or told again
+
+pub fn decide(s: &State, env: &Envelope) -> Result<Accepted, DecideError> {
     let claim = Claim::of(&env.request);                   // who asked for what, without the proof
     match s.key_use(claim.actor(), env.key) {              // the request this key was used for
-        Some(first) if *first == claim => return Ok(vec![]),       // a true retry: nothing more to do
-        Some(_) => return Err(DecideError::KeyReused),             // the same key, another request
+        Some(first) if first.claim == claim =>             // a true retry: nothing more to do,
+            return Ok(Accepted::Retry(first.told.clone())),   // told what the first one was told
+        Some(_) => return Err(DecideError::KeyReused),     // the same key, another request
         None => {}
     }
     let mut events = decide_request(s, &env.request)?;
-    events.push(Event::new(EventKind::KeyUsed { key: env.key, claim })); // a rejected request keeps its key
-    Ok(events)
+    let told = events.iter().map(|e| e.kind().clone()).collect();
+    events.push(Event::new(EventKind::KeyUsed { key: env.key, claim, told })); // a rejected request keeps its key
+    Ok(Accepted::Now(events))
 }
 ```
 
-**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. A key belongs to its requester: the state records `(actor, key)` with the request it was used for, a database has `UNIQUE (actor, key)` and stores the request (or an exact encoding of it) next to the key. The same requester, key and request is a retry: accepted again, as the first was, and nothing happens. The same key with another request (another command, target, title or message) is refused (`KeyReused`, HTTP 422 as the IETF HTTPAPI `Idempotency-Key` draft specifies for a key reused with a different payload), never taken as a retry: a client bug or a reused key that would otherwise be told "done" for something that never happened. Compare the whole request, not a hash of it, unless a collision is acceptable. With one global key table, a key another user has used turns my request into a silent "retry" (and tells me that they used it): a flow between users that N1 catches (pattern 22); the reuse check is per requester too. Spec: "P8 a used key decides nothing", "P9 accepted uses the key", "P12 a key reused for another request is refused", "F9 a true retry is accepted", all for the same requester; P2 requires the key record to name exactly this request. Teeth: a key table without the requests (another request with a used key passes as a retry: P12), a store that refuses a true retry (F9), and a reuse check across requesters (N1).
+**Rule:** The shell generates a fresh random key per user intent and reuses it on every retry of that intent. A key belongs to its requester: the state records `(actor, key)` with the request it was used for, a database has `UNIQUE (actor, key)` and stores the request (or an exact encoding of it) next to the key. The same requester, key and request is a retry: nothing happens, and it is told **exactly the original outcome**, whatever happened since (a create's retry the same ID, a retried complete of a todo deleted since the original success). A key exists so that a request whose answer was lost can be sent again safely; deciding the retry again on today's state would tell the client its earlier request failed when it did not. So the key's record holds what its request was told, and a database stores the response data next to the key. The same key with another request (another command, target, title or message) is refused (`KeyReused`, HTTP 422 as the IETF HTTPAPI `Idempotency-Key` draft specifies for a key reused with a different payload), never taken as a retry: a client bug or a reused key that would otherwise be told "done" for something that never happened. Compare the whole request, not a hash of it, unless a collision is acceptable. With one global key table, a key another user has used turns my request into a silent "retry" (and tells me that they used it): a flow between users that N1 catches (pattern 22); the reuse check is per requester too. Spec: "P8 a used key commits nothing", "P9 accepted uses the key", "P12 a key reused for another request is refused", "F9 a true retry gets the original outcome", all for the same requester; P2 requires the key record to name exactly this request and what it was told. Teeth: a key table without the requests (another request with a used key passes as a retry: P12), a store that refuses a true retry, a retry decided again on today's state, and a retry told nothing (F9), and a reuse check across requesters (N1). Keys that expire after a window are a named rule with the time in the `Envelope` (`operations.md`, section 9), never a cleanup job.
 
 ## 14. Typestate builders (`bon`)
 
@@ -268,13 +272,15 @@ pub(crate) fn query(s: &State, q: &QueryEnvelope) -> Result<View, QueryError>; /
 pub struct Ledger { /* private */ }                // the only way a shell reaches the three above
 impl Ledger {
     pub fn transact<R>(&mut self, work: impl for<'tx> FnOnce(Tx<'tx>) -> R) -> R;   // writes (pattern 20)
-    pub fn query(&self, q: &QueryEnvelope) -> Result<View, QueryError>;            // reads
+    pub fn query<E>(&self, q: &QueryEnvelope,                                       // reads, answered
+                    record: impl FnOnce(&Result<View, QueryError>) -> Result<(), E>)   // once logged
+        -> Result<Result<View, QueryError>, E>;
     pub fn restore(journal: impl IntoIterator<Item = Entry>) -> Result<Ledger, RestoreError>;
     pub fn rerun(self) -> Rerun;                    // given up by value, to replay a request log
 }
 impl Rerun {                                         // no way back to a Ledger
     pub fn command<E>(&mut self, key: IdempotencyKey, claim: &Claim,
-                      persist: impl FnOnce(&Entry) -> Result<(), E>) -> Result<Outcome, E>; // transact/decide/commit
+                      record: impl FnOnce(&Record) -> Result<(), E>) -> Result<Outcome, E>; // transact/decide/commit
     pub fn query(&self, reader: UserId, query: Query) -> Result<View, QueryError>;
 }
 
@@ -526,19 +532,27 @@ impl<'tx> Tx<'tx> {
     pub fn decide(&self, envelope: &Envelope) -> Decision<'tx> {     // `&self`: read-only
         Decision { envelope: envelope.clone(), outcome: decide(&self.ledger.state, envelope), brand: PhantomData }
     }
-    /// Persist the entry first; apply only if that succeeded (write-ahead). Consumes both.
-    pub fn commit<E>(self, decision: Decision<'tx>, persist: impl FnOnce(&Entry) -> Result<(), E>)
-        -> Result<Outcome, E>;
+    /// Record first (every decided request: its log line, and its journal entry if it is carried
+    /// out); apply and return the outcome only if that succeeded (write-ahead). Consumes both.
+    pub fn commit<E>(self, decision: Decision<'tx>, record: impl FnOnce(&Record) -> Result<(), E>)
+        -> Result<Outcome, E> {
+        let Decision { envelope, outcome, .. } = decision;
+        record(&Record::of(&envelope, &outcome))?;        // nothing counts before this succeeded
+        if let Ok(accepted) = &outcome {
+            self.ledger.state = apply_all(take(&mut self.ledger.state), accepted.events());
+        }
+        Ok(outcome)                                       // the answer is the committed result
+    }
 }
 ```
 
 ```rust
-impl Store {                          // shell: `Mutex<Store { ledger, journal }>`
-    fn execute(&mut self, envelope: &Envelope) -> io::Result<Outcome> {
-        let journal = &mut self.journal;
+impl Store {                          // shell: `Mutex<Store { ledger, journal, log }>`
+    fn execute(&mut self, envelope: &Envelope) -> Result<Outcome, Unrecorded> {
+        let (journal, log) = (&mut self.journal, &mut self.log);
         self.ledger.transact(|tx| {
             let decision = tx.decide(envelope);              // `decide` sees `&State`, read-only
-            tx.commit(decision, |entry| journal.append(entry)) // persist first, then apply; consumes both
+            tx.commit(decision, |record| write_ahead(journal, log, record)) // entry, then line
         })
     }
 }
@@ -551,9 +565,11 @@ Why each part is needed:
 - `for<'tx>`: the closure must work for every brand, so its result type cannot name one. A decision cannot be returned (`decision_escapes`) or smuggled out through a captured variable to be committed later (`stale_decision`).
 - The invariant brand: with a plain lifetime, two open transactions on two ledgers unify their lifetimes and a decision of one commits in the other; `foreign_decision` compiles with `PhantomData<&'tx ()>` and fails with the invariant brand. The witness `Owns<'s>` (pattern 8) uses a plain borrow, which is enough there because it borrows the one state.
 - `commit(self, …)`: one commit per transaction (`commit_twice`).
-- Private fields: no `Decision`, no `Ledger` from outside (`forge_decision`, `forge_ledger`, `mutate_ledger`); no `apply` from outside (`call_apply`).
+- Private fields: no `Decision`, no `Ledger` from outside (`forge_decision`, `forge_ledger`, `mutate_ledger`); no `apply` from outside (`call_apply`); no reading what a decision came to (`unrecorded_answer`), so the only answer a shell has is the one `commit` returns after the record.
 
-**The journal and restore.** Every accepted request becomes one `Entry { key, claim, events }`: the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, without the proof of login) and the events as plain `EventKind`s. `commit` hands it to the shell's `persist` before it applies anything. At startup `Ledger::restore(entries)` decides every entry's claim again, on the state restored so far, and accepts it only if the core decides exactly the stored events (`Divergence::{Rejected, Retry, OtherEvents}` otherwise). So a restored ledger is a state the core can reach, whatever the storage holds, and a shell cannot load events of its own making. What restore cannot know is whether a claim is authentic: whoever can write the journal can claim any user. That trust boundary is the storage's (`operations.md`, section 5).
+**Record before apply (write-ahead).** After `decide` nothing has happened: a `Decision` is data. The order is decide → record → apply → answer, and `commit` enforces it: it hands the `Record` (key, claim, outcome; `Record::entry()` is the journal entry of a request carried out now) to the shell's `record` for every decided request, applies only on `Ok`, and returns the outcome only then. A record that fails changes nothing and answers nothing: the client gets 503 and retries with the same key, which is decided afresh because nothing happened. The shell writes the journal entry first (it can be cut back) and the log line last (it cannot); a failed line takes the entry back, and an entry that cannot be taken back fences the store until a restart (`operations.md`, sections 5 and 9). Reads are recorded too: `Ledger::query(&q, record)` answers only once the line is written. Spec: **P13** `unrecorded_is_not_carried_out` (neither applied nor answered), **U7** `unrecorded_changes_nothing` (state and journal as before), judged by `judge_record` in the concurrency model, where every commit's record is written, fails at the journal, or fails at the log line. Teeth: a store that applies before recording and one that answers after a failed record (P13), one that keeps the entry of a failed record (U7).
+
+**The journal and restore.** Every request carried out becomes one `Entry { key, claim, events }`: the idempotency key, the request as a claim (`Claim::User(UserId, UserCmd)`, without the proof of login) and the events as plain `EventKind`s. It is part of the `Record` that `commit` hands to the shell before it applies anything. At startup `Ledger::restore(entries)` decides every entry's claim again, on the state restored so far, and accepts it only if the core decides exactly the stored events (`Divergence::{Rejected, Retry, OtherEvents}` otherwise). So a restored ledger is a state the core can reach, whatever the storage holds, and a shell cannot load events of its own making. What restore cannot know is whether a claim is authentic: whoever can write the journal can claim any user. That trust boundary is the storage's (`operations.md`, section 5).
 
 **Spec and model checking.**
 - `check_commit(before, env, out, after)` judges a commit against the state it lands on, with every P and F property of a step.
@@ -561,15 +577,15 @@ Why each part is needed:
 - After every step the journal must restore to the state: **F6** `journal_restores`. A restore that refuses everything is caught by F6.
 - Restore model: every real or forged entry of a small world, in every state restore can reach, judged by `check_replay`: **P11** `restore_applies_stored` (it applies exactly what the entry stores) plus every property of `check_commit` for the claimed request. A restore that trusts the storage is caught; one that re-decides but applies its own events instead of the stored ones is caught by P11.
 - Kani: `a_journal_claim_names_exactly_the_decided_request` (for every user and todo ID, the journaled claim names the requester and the command, and restore rebuilds that request). The request log records the same `Claim::of`.
-- Shell, **tested**: N threads send duplicate and conflicting requests to the real store; afterwards one create per key, unique IDs, one winning delete, nothing after it, every foreign request refused, and the journal file restores to a ledger that answers the same. A forged journal line stops the start.
+- Shell, **tested**: N threads send duplicate and conflicting requests to the real store; afterwards one create per key (whose ID every thread is told), unique IDs, one winning delete, nothing after it, every foreign request refused, and the journal file restores to a ledger that answers the same. A forged journal line stops the start. A failing log writer gives 503 and an unchanged state and journal, and the retry then succeeds once; a read-only journal gives 503 and a `not_persisted` line; a journal that cannot be cut back fences the store.
 
-**The request log and replay.** The journal holds what was accepted; the request log holds every request that reached the core, accepted or not, as `Logged { key, claim, outcome }`, written in the same lock as the commit. `Ledger::rerun(self) -> Rerun` gives a ledger up by value (no `Clone`, no way back: trybuild `rerun_serves`), and `Rerun::command(key, &claim, persist)` decides and commits each logged request again through `transact`/`decide`/`commit`; `persist` fails for a line logged as not persisted, as it did. So replay is the production path, and a claim taken from a log never changes a ledger that serves requests.
+**The request log and replay.** The journal holds what was accepted; the request log holds every request that reached the core, accepted or not, as its `Record { key, claim, outcome }`, written inside the commit, before the request counts. `Ledger::rerun(self) -> Rerun` gives a ledger up by value (no `Clone`, no way back: trybuild `rerun_serves`), and `Rerun::command(key, &claim, record)` decides and commits each logged request again through `transact`/`decide`/`commit`; `record` fails for a line logged as not persisted, as it did. So replay is the production path, and a claim taken from a log never changes a ledger that serves requests.
 - **F7** `log_replays`: rerunning the log from the initial state gives every line its logged outcome and ends in the current state. The concurrency model folds each line into what the log reruns to (`rerun_line`) and checks F7 whenever nothing is in flight. A store that writes the log line after releasing the lock is caught by F7 (two racing creates log their IDs the other way round), and so is a rerun that does not use the logged key (a logged retry is carried out again).
 - Shell, **tested**: every logged line reads back through the border's parsers to the same key and claim (property test), random sessions replay, the log of N racing threads replays, a changed outcome is reported at its line, a line of another build is refused (`operations.md`, sections 3 and 6).
 
 **With a database** the shape is the same: facts are loaded only through a transaction, events written only through the same transaction, and `commit(self)` consumes it (`operations.md`, section 9). That the decision is bound to its transaction is guaranteed by types; that the database isolates the transaction (isolation level, `SELECT … FOR UPDATE`, optimistic versions, a `UNIQUE` key on the idempotency key) is outside the proof and stays **tested**.
 
-**Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`, replay through `Ledger::rerun`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal and log format and its `--emit-test` rendering in the shell (the exhaustive matches show where), and the journal is persisted before the commit applies.
+**Rule:** Shells get the state only as a `Ledger`: writes through `transact` → `decide` → `commit`, reads through `Ledger::query`, startup through `Ledger::restore`, replay through `Ledger::rerun`. Never hand `decide` a `&mut`, never apply events outside `commit`, never keep a decision outside its transaction. Each new event or command variant needs its journal and log format and its `--emit-test` rendering in the shell (the exhaustive matches show where), and the record (journal entry and log line) is written before the commit applies.
 
 What this does not cover: a shell can drop its ledger and start from `Ledger::default()` (a reset), or skip persisting; the core cannot tell that memory or a disk went away. A reset that keeps writing to the old journal is caught at the next start as soon as the second history disagrees with the first (an ID issued again: `OtherEvents`; a key used again: `Retry`); durability itself is the storage's and tested.
 

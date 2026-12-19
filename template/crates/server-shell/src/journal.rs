@@ -1,10 +1,14 @@
-//! The journal: every accepted request, appended as one JSON line before the ledger changes
-//! (write-ahead), and restored at startup by `Ledger::restore`, which decides every entry again.
-//! The file format and its durability are unproven and tested.
+//! The journal: every request carried out, appended as one JSON line (and synced) before the
+//! ledger changes and before its log line (write-ahead, `store.rs`), and restored at startup by
+//! `Ledger::restore`, which decides every entry again. An append that fails leaves nothing of
+//! itself behind, and an append can be taken back when the log line after it fails, so the
+//! journal never holds a request the ledger did not apply. The file format and its durability
+//! are unproven and tested.
 //!
 //! Plain data on both sides: an `Entry` is a claim, and reading one back parses every value
 //! through the border's parsers (`wire.rs`).
 
+use crate::store::Unrecorded;
 use crate::wire::{Reject, StoredClaim, StoredEvent, key_text, parse_key};
 use serde::{Deserialize, Serialize};
 use server_core::{Entry, Ledger};
@@ -16,17 +20,63 @@ use std::path::Path;
 #[derive(Debug, Default)]
 pub(crate) struct Journal {
     file: Option<File>,
+    /// For tests: taking an append back fails, as a dying disk's would.
+    #[cfg(test)]
+    pub(crate) take_back_fails: bool,
+}
+
+/// Where an append began: what [`Journal::take_back`] cuts the file back to.
+#[derive(Clone, Copy, Debug)]
+#[must_use = "an append is taken back if the record's log line fails"]
+pub(crate) struct Appended {
+    start: u64,
 }
 
 impl Journal {
-    /// Appends one entry as one line and syncs it, before the ledger changes (write-ahead).
-    pub(crate) fn append(&mut self, entry: &Entry) -> io::Result<()> {
+    /// A journal on `file`.
+    pub(crate) const fn on(file: File) -> Self {
+        Self {
+            file: Some(file),
+            #[cfg(test)]
+            take_back_fails: false,
+        }
+    }
+
+    /// Appends one entry as one line and syncs it, before the ledger changes (write-ahead). If
+    /// that fails, whatever of the line reached the file is cut off again: a failed append
+    /// leaves the journal as it was (`Unrecorded::Journal`). If even that fails, the journal's
+    /// end is unknown (`Unrecorded::Stuck`).
+    pub(crate) fn append(&mut self, entry: &Entry) -> Result<Appended, Unrecorded> {
+        let Some(file) = &mut self.file else {
+            return Ok(Appended { start: 0 });
+        };
+        let mut line = serde_json::to_vec(&StoredEntry::from(entry))
+            .map_err(|e| Unrecorded::Journal(e.into()))?;
+        line.push(b'\n');
+        let start = file.metadata().map_err(Unrecorded::Journal)?.len();
+        let Err(failed) = file.write_all(&line).and_then(|()| file.sync_data()) else {
+            return Ok(Appended { start });
+        };
+        let unchanged = file.metadata().is_ok_and(|now| now.len() == start);
+        if unchanged {
+            return Err(Unrecorded::Journal(failed));
+        }
+        match file.set_len(start).and_then(|()| file.sync_data()) {
+            Ok(()) => Err(Unrecorded::Journal(failed)),
+            Err(cut) => Err(Unrecorded::Stuck(failed, cut)),
+        }
+    }
+
+    /// Takes the last append back: the file ends where it ended before it (and is synced).
+    pub(crate) fn take_back(&mut self, appended: Appended) -> io::Result<()> {
+        #[cfg(test)]
+        if self.take_back_fails {
+            return Err(io::Error::other("take-back failed (test)"));
+        }
         let Some(file) = &mut self.file else {
             return Ok(());
         };
-        let mut line = serde_json::to_vec(&StoredEntry::from(entry))?;
-        line.push(b'\n');
-        file.write_all(&line)?;
+        file.set_len(appended.start)?;
         file.sync_data()
     }
 }
@@ -41,7 +91,7 @@ pub(crate) fn open_journal(path: &Path) -> io::Result<(Ledger, Journal)> {
         .append(true)
         .open(path)?;
     let (ledger, _entries) = restore(BufReader::new(&file))?;
-    Ok((ledger, Journal { file: Some(file) }))
+    Ok((ledger, Journal::on(file)))
 }
 
 /// Reads a journal (never writes it) and restores the ledger from it: the starting point of a

@@ -42,6 +42,16 @@
 //! records and end in the current state (F7). So the log order is the commit order, and what a
 //! log line records of a request (its key and its claim) is everything `decide` depends on.
 //!
+//! Write-ahead: a decision is only data until it is committed, and a commit counts only once its
+//! [`Record`] (the request's log line and, for a request carried out now, its journal entry) is
+//! written. A store whose record write can fail is judged by `judge_record`: a request whose
+//! record failed is neither applied nor answered (P13), and leaves the state and the journal
+//! exactly as they were (U7), so its retry is decided afresh. F6 and F7 hold through such failures.
+//!
+//! Idempotency: a key exists so that a request whose answer was lost can be sent again safely. A
+//! retry (the same request of the same requester with the same key) is told exactly what the
+//! first one was told, whatever happened since (F9), and is never carried out again (P8).
+//!
 //! Validation: green checks show that the code meets the spec, not that the spec says what you
 //! mean. Three machine aids look at the spec itself:
 //!
@@ -57,9 +67,10 @@
 //!   shortest trace to every outcome, and behaviour the spec allows that may not be intended, as
 //!   yes/no questions. Each answer becomes a property, a `D…`, or a note in [`INTENDED`].
 
+pub use crate::ledger::Record;
 use crate::ledger::{Divergence, Entry};
 use crate::logic::{
-    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all,
+    Accepted, Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply_all,
 };
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, TodoView, View};
@@ -83,36 +94,8 @@ pub type Replay = fn(State, &Entry) -> Result<State, Divergence>;
 /// committed again. It sees what the log records of the input, never the logged outcome.
 pub type RerunStep = fn(State, IdempotencyKey, &Claim) -> (State, Outcome);
 
-/// One request as the request log records it: its key, its claim (who asked for what, without
-/// the proof of login) and what the core decided, as plain data.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Logged {
-    /// The request's idempotency key.
-    pub key: IdempotencyKey,
-    /// Who asked for what.
-    pub claim: Claim,
-    /// The events the core decided, or why it refused.
-    pub outcome: Result<Vec<EventKind>, DecideError>,
-}
-
-impl Logged {
-    /// The log line of a request the core decided as `out`.
-    #[must_use]
-    pub fn of(env: &Envelope, out: &Outcome) -> Self {
-        Self {
-            key: env.key,
-            claim: Claim::of(&env.request),
-            outcome: logged(out),
-        }
-    }
-}
-
-/// An outcome as plain data, the way a log records it.
-fn logged(out: &Outcome) -> Result<Vec<EventKind>, DecideError> {
-    out.as_ref()
-        .map(|events| events.iter().map(|e| e.kind().clone()).collect())
-        .map_err(|e| *e)
-}
+// A request as the request log records it is its [`Record`]: its key, its claim (who asked for
+// what, without the proof of login) and what the core decided, as plain data.
 
 /// The result of `query`.
 pub type Answer = Result<View, QueryError>;
@@ -128,9 +111,15 @@ fn items(ans: &Answer) -> &[TodoView] {
     }
 }
 
+/// The events a step commits: none for a refusal or a retry.
+fn committed(out: &Outcome) -> &[Event] {
+    out.as_ref().map_or(&[], Accepted::events)
+}
+
+/// The events a step commits, without the record of its key.
 fn domain_events(out: &Outcome) -> impl Iterator<Item = &EventKind> {
-    out.iter()
-        .flatten()
+    committed(out)
+        .iter()
         .map(Event::kind)
         .filter(|e| !matches!(e, EventKind::KeyUsed { .. }))
 }
@@ -148,9 +137,17 @@ fn key_used(s: &State, env: &Envelope) -> bool {
     s.is_key_used(actor_of(&env.request), env.key)
 }
 
-/// Whether `env` is a true retry: its requester used its key before, for exactly this request.
+/// What the request `env` repeats was told, if `env` is a true retry: its requester used its key
+/// before, for exactly this request.
+fn first_told<'s>(s: &'s State, env: &Envelope) -> Option<&'s [EventKind]> {
+    s.key_use(actor_of(&env.request), env.key)
+        .filter(|first| first.claim == Claim::of(&env.request))
+        .map(|first| first.told.as_slice())
+}
+
+/// Whether `env` is a true retry.
 fn is_retry(s: &State, env: &Envelope) -> bool {
-    s.key_use(actor_of(&env.request), env.key) == Some(&Claim::of(&env.request))
+    first_told(s, env).is_some()
 }
 
 // ───────────── Invariants ─────────────
@@ -181,18 +178,21 @@ pub fn guest_only_logs(req: &Request, out: &Outcome) -> Verdict {
 }
 
 /// P2 – Nobody acts on behalf of someone else: every event names the requester, and the record
-/// of the request's key names exactly this request (a key is recorded as the requester's own, for
-/// what it was used for).
+/// of the request's key names exactly this request and what it is told, its other events (a key
+/// is recorded as the requester's own, for what it was used for and what that came to).
 #[must_use]
 pub fn acts_only_as_self(req: &Request, out: &Outcome) -> Verdict {
     let me = actor_of(req);
-    Verdict::every(out.iter().flatten().map(Event::kind).map(|e| match e {
+    let others: Vec<&EventKind> = domain_events(out).collect();
+    Verdict::every(committed(out).iter().map(Event::kind).map(|e| match e {
         EventKind::Created { owner, .. } => Some(*owner) == me,
         EventKind::Completed { by, .. }
         | EventKind::Reopened { by, .. }
         | EventKind::Deleted { by, .. } => Some(*by) == me,
         EventKind::Logged { actor, .. } => *actor == me,
-        EventKind::KeyUsed { claim, .. } => *claim == Claim::of(req),
+        EventKind::KeyUsed { claim, told, .. } => {
+            *claim == Claim::of(req) && told.iter().eq(others.iter().copied())
+        }
     }))
 }
 
@@ -261,15 +261,12 @@ pub fn view_answers_query(q: &QueryEnvelope, ans: &Answer) -> Verdict {
 }
 
 /// P8 – Idempotency: a key is never used twice. A request whose key its requester has already
-/// used decides nothing, whatever it asks for: a retry is not carried out again (F9 says it is
-/// accepted), and another request with the key is refused (P12). (That it then changes nothing is
+/// used commits nothing, whatever it asks for: a retry is not carried out again (F9 says what it
+/// is told), and another request with the key is refused (P12). (That it then changes nothing is
 /// its frame, U5.)
 #[must_use]
 pub fn retry_is_noop(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
-    Verdict::when(
-        key_used(before, env),
-        !matches!(out, Ok(events) if !events.is_empty()),
-    )
+    Verdict::when(key_used(before, env), committed(out).is_empty())
 }
 
 /// P9 – An accepted request uses up its key, for its requester, so a retry cannot repeat it.
@@ -292,13 +289,18 @@ pub fn reused_key_is_refused(before: &State, env: &Envelope, out: &Outcome) -> V
 
 // ─ Progress (only for fresh keys, ones the requester has not used, except F9: the true retry) ─
 
-/// F9 – A true retry is accepted, as the request it repeats was: sent again by the same requester
-/// with the same key, the same request is accepted (a key is used up only by an accepted request,
-/// P9) and decides nothing (P8). It is not told the first one's events again (a create's retry
-/// does not repeat the new ID).
+/// F9 – A true retry gets the original outcome: sent again by the same requester with the same
+/// key, the same request is told exactly what the request it repeats was told (a create's retry
+/// the same new todo; a retried complete of a todo deleted since, the original success), and
+/// nothing is carried out again (P8). It is accepted as a retry, as the request it repeats was
+/// accepted (a key is used up only by an accepted request, P9), never decided again on what
+/// happened since.
 #[must_use]
-pub fn retry_is_accepted(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
-    Verdict::when(is_retry(before, env), out.is_ok())
+pub fn retry_gets_the_original_outcome(before: &State, env: &Envelope, out: &Outcome) -> Verdict {
+    match first_told(before, env) {
+        Some(told) => Verdict::of(*out == Ok(Accepted::Retry(told.to_vec()))),
+        None => Verdict::NotApplicable,
+    }
 }
 
 /// F1 – A logged-in user can create a todo while IDs are left; afterwards exactly
@@ -421,9 +423,10 @@ pub fn journal_restores(replay: Replay, journal: &[Entry], s: &State) -> Verdict
 /// F7 – The request log replays: rerunning every logged request in log order, from the initial
 /// state, as its claim with its key, gives each one the outcome the log records, and ends in the
 /// current state. (A log written out of commit order, or one that leaves out something `decide`
-/// depends on, does not.) (Unconditional.)
+/// depends on, does not. A request whose record failed has no line, and changed nothing: P13.)
+/// (Unconditional.)
 #[must_use]
-pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> Verdict {
+pub fn log_replays(rerun: RerunStep, log: &[Record], s: &State) -> Verdict {
     Verdict::of(
         log.iter()
             .try_fold(State::default(), |state, line| {
@@ -436,9 +439,42 @@ pub fn log_replays(rerun: RerunStep, log: &[Logged], s: &State) -> Verdict {
 /// One step of F7: `line` rerun on `replayed`, the state the log before it reran to. The state
 /// after, or `None` when the rerun outcome is not the one the line records.
 #[must_use]
-pub fn rerun_line(rerun: RerunStep, replayed: State, line: &Logged) -> Option<State> {
+pub fn rerun_line(rerun: RerunStep, replayed: State, line: &Record) -> Option<State> {
     let (after, outcome) = rerun(replayed, line.key, &line.claim);
-    (logged(&outcome) == line.outcome).then_some(after)
+    let rerun_as = Envelope {
+        key: line.key,
+        request: line.claim.request(),
+    };
+    (Record::of(&rerun_as, &outcome) == *line).then_some(after)
+}
+
+// ───────────── Write-ahead: nothing counts before it is recorded ─────────────
+
+/// P13 – Nothing counts before it is recorded: a request whose record (its log line and, if it
+/// is carried out now, its journal entry) could not be written is neither applied nor answered.
+/// The state is exactly as before (no todo, no counter, no key changed), and the requester is
+/// told nothing: the shell answers "unavailable", and the client retries with the same key.
+/// `told` is what the store told the requester, `None` for nothing.
+#[must_use]
+pub fn unrecorded_is_not_carried_out(
+    recorded: bool,
+    told: Option<&Outcome>,
+    before: &State,
+    after: &State,
+) -> Verdict {
+    Verdict::when(!recorded, told.is_none() && before == after)
+}
+
+/// U7 – A request whose record could not be written changes nothing at all: the state and the
+/// journal stay exactly as they were (a journal entry written for it before its log line failed
+/// is taken back). So nothing of it survives a restart either, and its retry is decided afresh.
+#[must_use]
+pub fn unrecorded_changes_nothing(
+    recorded: bool,
+    before: (&State, &[Entry]),
+    after: (&State, &[Entry]),
+) -> Verdict {
+    Verdict::when(!recorded, before == after)
 }
 
 // ───────────── Frame: what each step may change ─────────────
@@ -455,8 +491,8 @@ pub enum Place {
     Done(TodoId),
     /// Whether this ID is on the deleted list.
     Deleted(TodoId),
-    /// Whether this requester's idempotency key is recorded as used, and for which request
-    /// (`None` = the guests).
+    /// Whether this requester's idempotency key is recorded as used, for which request and with
+    /// what it was told (`None` = the guests).
     Key(Option<UserId>, IdempotencyKey),
     /// The counter of issued todo IDs.
     NextId,
@@ -641,8 +677,9 @@ pub fn released(s: &State) -> Released {
 pub struct Seen {
     /// Their own todos as stored: ID, title, done.
     pub todos: Vec<(TodoId, Title, bool)>,
-    /// The idempotency keys they have used, each with the request they used it for.
-    pub keys: Vec<(IdempotencyKey, Claim)>,
+    /// The idempotency keys they have used, each with the request they used it for and what that
+    /// request was told.
+    pub keys: Vec<(IdempotencyKey, Claim, Vec<EventKind>)>,
     /// What the declassifications release.
     pub released: Released,
 }
@@ -661,7 +698,7 @@ pub fn seen_by(s: &State, observer: Observer) -> Seen {
             .used_keys
             .iter()
             .filter(|((actor, _), _)| *actor == observer)
-            .map(|((_, key), claim)| (*key, claim.clone()))
+            .map(|((_, key), first)| (*key, first.claim.clone(), first.told.clone()))
             .collect(),
         released: released(s),
     }
@@ -681,7 +718,8 @@ pub enum Act {
 /// is outside this model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Told {
-    /// For a request: the events decided, or why it was refused.
+    /// For a request: what it was accepted as (the events decided, or what a retry is told
+    /// again), or why it was refused.
     Outcome(Outcome),
     /// For a query: the answer.
     Answer(Answer),
@@ -796,7 +834,8 @@ pub enum Came {
     Done,
     /// Accepted with nothing left to do: only its key is recorded.
     NothingToDo,
-    /// A retry: its requester has used its key before, for this request, so it decides nothing.
+    /// A retry: its requester has used its key before, for this request, so it decides nothing and
+    /// is told the original outcome.
     Retry,
     /// Refused, and why.
     Refused(DecideError),
@@ -957,6 +996,14 @@ pub const INTENDED: &[Intended] = &[
         question: "order create+create",
         answer: "Intended: when two users create at the same time, the order of arrival decides which todo gets which ID.",
     },
+    Intended {
+        question: "one-way Key",
+        answer: "Intended for the template: a used key stays used forever, so a late retry can never run twice. Production systems usually expire keys after a fixed window (e.g. 24 h); that would be a named rule, with the time entering through the Envelope (references/operations.md, idempotency).",
+    },
+    Intended {
+        question: "after-end complete or reopen → retry",
+        answer: "Intended: a retry must return the original outcome, because the original request did happen; refusing it would tell the client its earlier request failed, which is false. A new request with a new key on a deleted todo is still refused.",
+    },
 ];
 
 // ───────────── Everything together ─────────────
@@ -986,10 +1033,7 @@ pub fn check_query(ask: Ask, s: &State, q: &QueryEnvelope) -> Result<(), &'stati
 /// The identifier and name of the violated property.
 pub fn check_step(decide: Decide, before: &State, env: &Envelope) -> Result<(), &'static str> {
     let out = decide(before, env);
-    let after = match &out {
-        Ok(events) => apply_all(before.clone(), events),
-        Err(_) => before.clone(),
-    };
+    let after = apply_all(before.clone(), committed(&out));
     check_commit(before, env, &out, &after)
 }
 
@@ -1012,7 +1056,7 @@ pub fn judge_replay(replay: Replay, before: &State, entry: &Entry) -> Vec<(Verdi
         "P11 restore_applies_stored",
     )];
     if let Ok(after) = &restored {
-        let out = Ok(stored_events(entry));
+        let out = Ok(Accepted::Now(stored_events(entry)));
         judged.extend(judge_commit(before, &entry.envelope(), &out, after));
     }
     judged
@@ -1066,7 +1110,10 @@ pub fn judge_commit(
             reused_key_is_refused(before, env, out),
             "P12 reused_key_is_refused",
         ),
-        (retry_is_accepted(before, env, out), "F9 retry_is_accepted"),
+        (
+            retry_gets_the_original_outcome(before, env, out),
+            "F9 retry_gets_the_original_outcome",
+        ),
         (create_works(before, env, after), "F1 create_works"),
         (
             owner_can_complete(before, env, after),
@@ -1082,6 +1129,29 @@ pub fn judge_commit(
         (ids_consistent(after), "I1 ids_consistent (after)"),
     ];
     checks.into_iter().chain(other_frames).collect()
+}
+
+/// Every property of one request at a store whose record write may fail, judged: whether its
+/// record was written, what the requester was told (`None`: nothing), and the state and the
+/// journal before and after (P13, U7). A request whose record was written is a commit, judged by
+/// [`judge_commit`] as well.
+#[must_use]
+pub fn judge_record(
+    recorded: bool,
+    told: Option<&Outcome>,
+    before: (&State, &[Entry]),
+    after: (&State, &[Entry]),
+) -> [(Verdict, &'static str); 2] {
+    [
+        (
+            unrecorded_is_not_carried_out(recorded, told, before.0, after.0),
+            "P13 unrecorded_is_not_carried_out",
+        ),
+        (
+            unrecorded_changes_nothing(recorded, before, after),
+            "U7 unrecorded_changes_nothing",
+        ),
+    ]
 }
 
 /// Judges two runs of the same acts of `observer`, one from each state (N1). The model checker
