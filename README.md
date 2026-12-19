@@ -79,6 +79,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
 | Find behaviour the spec does not pin down: mutation testing of the core, every surviving mutant becomes a property you approve or a justified equivalence | `/zdack:gaps [crate \| --in-diff base]` | `/zdack-gaps` | skill `gaps` |
+| Turn a production log line into a core test, replayed with the build that wrote it; the verdict says code bug, missing property or not a bug | `/zdack:incident <log> [line \| what happened]` | `/zdack-incident` | skill `incident` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
 | Bring a zdack project up to the installed zdack version, one migration note at a time; every change ends green | `/zdack:upgrade [version]` | `/zdack-upgrade` | skill `upgrade` |
 

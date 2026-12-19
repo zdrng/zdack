@@ -110,6 +110,8 @@ For long histories, keep periodic snapshots of the state (tagged with the sha) a
 
 ## 7. From incident to test
 
+`/zdack:incident` walks through this section: finding the line, the build that wrote it, neutral values instead of personal data, a shrunk history, and the verdict.
+
 `server-shell replay <log> --emit-test <line>` replays the log up to that line (every earlier line must replay as logged) and prints a core test for it: the state the accepted requests before it built, the line's request or read, the spec's judgement of the step, and the outcome the log records. Paste it into `server-core/src/incident.rs`, which has the helpers, and rename it after what happened:
 
 ```rust

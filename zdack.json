@@ -12,6 +12,7 @@
     "feature": "Turn the red checks green: core, then shell, then bridge",
     "verify": "Run the Definition of Done and fix causes, never symptoms",
     "gaps": "Mutation testing of the core: every surviving mutant becomes a property you approve, or a justified equivalence",
+    "incident": "From a production log line to a core test: replay with the build that wrote it, then fix the code, add the missing property, or document why it was right",
     "new": "Create a new zdack project from the template",
     "review": "Score an existing project and write a phased migration plan",
     "upgrade": "Bring a zdack project up to the installed zdack version, one migration at a time"
