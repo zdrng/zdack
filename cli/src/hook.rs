@@ -64,11 +64,9 @@ const STATE_PREFIX: &str = "zdack-state-";
 
 /// Rule files by name, in any directory of the project (the tools also read per-directory and
 /// dotted configs, and a dotted one wins over the plain one), and in every directory that holds
-/// the project (clippy, rustfmt and rustup also look there): zdack's own, the Rust tools', the
-/// dev shell's definition (the checks run inside it), and a TypeScript shell's (the dependency
-/// policy, package.json (the dependencies, and the scripts verify.sh runs by name) and the
-/// bridge's build script; references/shell-web.md).
-const RULE_NAMES: [&str; 20] = [
+/// the project (clippy, rustfmt, rustup and the dev shells also look there): zdack's own, the
+/// Rust tools' and the dev shell's definition (the checks run inside it).
+const RULE_NAMES: [&str; 17] = [
     "zdack.toml",
     "clippy.toml",
     ".clippy.toml",
@@ -86,9 +84,6 @@ const RULE_NAMES: [&str; 20] = [
     "mise.toml",
     ".mise.toml",
     ".tool-versions",
-    "pnpm-workspace.yaml",
-    "package.json",
-    "bridge.sh",
 ];
 /// The web tools' configs by stem, with any extension, in any directory: the compiler's and the
 /// linter's settings (the linter takes the nearest `eslint.config.*` to each file it lints), the
@@ -99,12 +94,22 @@ const RULE_STEMS: [&str; 4] = ["eslint.config.", "vite.config.", "vitest.config.
 /// configuration (`.cargo/config.toml` can turn lints off; `.cargo/mutants.toml`).
 const RULE_DIRS: [&str; 2] = ["teeth", ".cargo"];
 const VERIFY_SCRIPT: &str = "scripts/verify.sh";
+/// The web shell's rule files, where verify.sh reads them: the dependency policy, package.json
+/// (the dependencies, and the scripts verify.sh runs by name) and the bridge's build script
+/// (references/shell-web.md).
+const WEB_RULES: [&str; 3] = [
+    "apps/web/pnpm-workspace.yaml",
+    "apps/web/package.json",
+    "apps/web/scripts/bridge.sh",
+];
 const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig[\w.-]*\.json|(eslint|vite|vitest|playwright)\.config\.|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
 static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let (s, p) = (SPACE, PROTECTED);
+    // A package manager's options before its subcommand, with the value of those that take one.
+    let o = format!(r"([{s}]+(-C|--dir|--prefix|--cwd|--filter|-F|--workspace|-w)[{s}]+[^-{s}]\S*|[{s}]+-\S+)*");
     [
         format!(r#">>?[{s}]*['"]?[^{s}'";|&]*{p}"#),
         format!(r"\b(sed|perl)\b[^;|&]*[{s}]-i[^;|&]*{p}"),
@@ -112,9 +117,13 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         format!(r"\bgit[{s}]+(checkout|restore|apply|stash|reset)\b[^;|&]*{p}"),
         format!(r"\b(python3?|node|ruby|bun|deno)\b[^;|&]*{p}[^;|&]*(write|open\(|>)"),
         format!(r"\*\*\* (Add|Update|Delete) File:[^\n]*{p}"),
-        // The package managers' commands that rewrite package.json.
+        // The package managers' common commands that rewrite package.json: the subcommand right
+        // after the manager and its options, and npm's and bun's install with a package.
         format!(
-            r"\b(npm|pnpm|yarn|bun)\b[^;|&]*[{s}](pkg[{s}]+(set|delete|fix)|add|remove|rm|uninstall|un|update|up|upgrade|link|unlink)\b"
+            r"\b(npm|pnpm|yarn|bun){o}[{s}]+((pm[{s}]+)?pkg[{s}]+(set|delete|fix)|add|a|remove|rm|r|uninstall|un|update|up|upgrade|udpate|link|ln|unlink)([{s};&|)]|\z)"
+        ),
+        format!(
+            r"\b(npm|bun){o}[{s}]+(install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|it|install-test)([{s}]+-\S+)*[{s}]+[^-{s};&|<>]"
         ),
     ]
     .iter()
@@ -124,12 +133,19 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static RUST_FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"(\.rs|/Cargo\.toml|^Cargo\.toml)\n?\z"));
 static PATCH_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* (Add|Update|Delete) File: (.+)\z"));
 static PATCH_MOVE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* Move to: (.+)\z"));
-/// Running the engine from the shell writes its state: a prompt payload piped to it would approve.
-static ENGINE_RUN: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\bzdack\b[^;|&]*\bhook\b"));
-/// Cargo.toml tables that cannot switch a check off: dependencies and metadata.
-static FREE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"^\[((workspace\.|target\..+\.)?(dev-|build-)?dependencies|(workspace|package)\.metadata|badges)(\.|\])")
+/// The shell running the engine directly writes its state: a prompt payload piped to it would
+/// approve. `hook` as zdack's subcommand, with zdack in a command's position (also after a shell's
+/// `-c`). A text match: another spelling of the call (`$z hook`, a script) is not caught.
+static ENGINE_RUN: LazyLock<Regex> = LazyLock::new(|| {
+    let s = SPACE;
+    regex(&format!(
+        r#"(?i)(^|[;&|(){{}}!`]|\b(ba|z|da|k)?sh([{s}]+-\w+)*[{s}]+['"]?)[{s}]*((\w+=\S*|exec|command|env|nohup|sudo|time|xargs|if|then|do|else|while|until)[{s}]+)*['"]?(\S*/)?zdack['"]?[{s}]+(-\S+[{s}]+)*hook\b"#
+    ))
 });
+/// Cargo.toml tables that cannot switch a check off: dependencies and badges. Not metadata: Kani
+/// reads its flags from `[package.metadata.kani]` and `[workspace.metadata.kani]`.
+static FREE_TABLE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^\[((workspace\.|target\..+\.)?(dev-|build-)?dependencies|badges)(\.|\])"));
 static PACKAGE_TABLE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[package\]"));
 /// `[package]` keys that cannot switch a check off: its description, and what it inherits from
 /// the workspace (whose manifest is checked).
@@ -737,7 +753,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// A file outside the project that its checks still read: cargo's configuration in any `.cargo`
 /// directory and in `$CARGO_HOME` (cargo reads every parent directory's and `~/.cargo`'s), and a
-/// rule file in a directory that holds the project (clippy, rustfmt and rustup look upwards).
+/// [`RULE_NAMES`] file in a directory that holds the project (the tools that look upwards).
 /// `written` and `target` are the path as written and resolved; `names` their folded names.
 fn rule_outside(root: &Path, written: &Path, target: &Path, names: &[String; 2]) -> bool {
     let parents = [written.parent(), target.parent()];
@@ -752,7 +768,8 @@ fn rule_outside(root: &Path, written: &Path, target: &Path, names: &[String; 2])
         return true;
     }
     let holds_project = |dir: &Path| root.ancestors().skip(1).any(|ancestor| same_dir(ancestor, dir));
-    names.iter().any(|n| rule_name(n)) && parents.iter().flatten().any(|parent| holds_project(parent))
+    names.iter().any(|n| RULE_NAMES.contains(&n.as_str()))
+        && parents.iter().flatten().any(|parent| holds_project(parent))
 }
 
 /// What this call would change that needs approval, and whether it is forbidden outright.
@@ -783,6 +800,7 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
         if named("spec.rs") {
             found.push(format!("the SPECIFICATION ({rel})"));
         } else if lower == VERIFY_SCRIPT
+            || WEB_RULES.contains(&lower.as_str())
             || both.iter().any(|name| rule_name(name))
             || parent_parts.split('/').any(|part| RULE_DIRS.contains(&part))
         {
@@ -1007,8 +1025,17 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
 }
 
 /// Never the project's sources, in any directory: version control, dependencies, cargo-mutants'
-/// output.
-const SKIP_DIRS: [&str; 5] = [".git", "node_modules", ".gradle", "mutants.out", "mutants.out.old"];
+/// output, and editor state.
+const SKIP_DIRS: [&str; 7] = [
+    ".git",
+    "node_modules",
+    ".gradle",
+    "mutants.out",
+    "mutants.out.old",
+    ".idea",
+    ".vscode",
+];
+const SKIP_FILES: [&str; 1] = [".DS_Store"];
 /// What the tools write, skipped only where they write it: at the root and next to a manifest. A
 /// source directory of the same name (a `dist` module) still counts.
 const OUTPUT_DIRS: [&str; 5] = ["target", "build", "dist", "test-results", "playwright-report"];
@@ -1020,56 +1047,29 @@ const MANIFESTS: [&str; 6] = [
     "settings.gradle",
     "settings.gradle.kts",
 ];
-const GIT_SECONDS: u64 = 60;
 
-/// The name and content of every file the checks may read, as one hash. In a git repository the
-/// files git sees (tracked, and untracked but not ignored): an ignored journal, log or editor
-/// state never reruns the checks. Elsewhere, or when git ignores zdack.toml itself (a home
-/// directory under git), every file outside dependencies and build output. Every file, not only
-/// source files: the checks read configs without a suffix, test data and snapshots. Content, not
-/// modification time: verify.sh regenerates the web shell's bridge (the same files) on every run.
-/// Only a cache key for "nothing changed since the last green run", so no cryptographic hash is
-/// needed (a new Rust version may hash differently: that costs one extra verify run).
+/// The name and content of every file the checks may read, as one hash: every file outside
+/// [`SKIP_DIRS`], [`SKIP_FILES`] and build output, not only source files (the checks read configs
+/// without a suffix, test data and snapshots), and whatever git ignores (the agent writes the
+/// ignore rules). Content, not modification time: verify.sh regenerates the web shell's bridge
+/// (the same files) on every run. Only a cache key for "nothing changed since the last green
+/// run", so no cryptographic hash is needed (a new Rust version may hash differently: that costs
+/// one extra verify run).
 fn fingerprint(root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
-    match git_files(root) {
-        Some(files) => {
-            for file in files {
-                hash_entry(root, &root.join(file), &mut hasher);
-            }
-        }
-        None => fingerprint_dir(root, root, &mut hasher),
-    }
+    fingerprint_dir(root, root, &mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
-/// The files git sees under `root`, in name order; None outside git, when git fails, and when it
-/// does not list zdack.toml.
-fn git_files(root: &Path) -> Option<BTreeSet<String>> {
-    let cmd = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"].map(String::from);
-    let listed = run_captured(&cmd, root, Duration::from_secs(GIT_SECONDS)).ok()?;
-    // A name that is not UTF-8, or holds a line break, would arrive changed: walk instead.
-    if !listed.status.success() || listed.stdout.contains(['\u{fffd}', '\n']) {
-        return None;
-    }
-    let files: BTreeSet<String> = listed
-        .stdout
-        .split('\0')
-        .filter(|file| !file.is_empty())
-        .map(String::from)
-        .collect();
-    files.contains("zdack.toml").then_some(files)
-}
-
-/// One directory of `os.walk(root)`: its files in name order, then its subdirectories (not
-/// symbolic links to directories) in name order.
+/// One directory of `os.walk(root)`: its files in name order, then its subdirectories in name
+/// order (a symbolic link to a directory counts by its target's name, and is not followed).
 fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
     for entry in entries.flatten() {
         if fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
             dirs.push(entry.file_name());
-        } else {
+        } else if !SKIP_FILES.iter().any(|skip| entry.file_name() == *skip) {
             files.push(entry.file_name());
         }
     }
@@ -1083,30 +1083,27 @@ fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
     });
     dirs.sort();
     for name in files {
-        hash_entry(root, &dir.join(&name), hasher);
+        hash_file(root, &dir.join(&name), hasher);
     }
     for name in dirs {
         let path = dir.join(&name);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            fingerprint_dir(root, &path, hasher);
+        match fs::read_link(&path) {
+            Ok(target) => {
+                hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
+                hasher.write(target.as_os_str().as_encoded_bytes());
+            }
+            Err(_) => fingerprint_dir(root, &path, hasher),
         }
     }
 }
 
-/// One file's name and content. A directory git lists (a submodule) is walked, a symbolic link
-/// to one counts by its target's name.
-fn hash_entry(root: &Path, path: &Path, hasher: &mut DefaultHasher) {
+/// One file's name and content.
+fn hash_file(root: &Path, path: &Path, hasher: &mut DefaultHasher) {
     hasher.write(path.strip_prefix(root).unwrap_or(path).as_os_str().as_encoded_bytes());
-    let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     // A file that cannot be read (a dangling link) still counts, so the gate keeps running. Only
     // regular files are read: opening a named pipe would wait for a writer.
     let read = fs::metadata(path).and_then(|meta| {
-        if meta.is_dir() && link {
-            fs::read_link(path).map(|target| hasher.write(target.as_os_str().as_encoded_bytes()))
-        } else if meta.is_dir() {
-            fingerprint_dir(root, path, hasher);
-            Ok(())
-        } else if meta.is_file() {
+        if meta.is_file() {
             hash_content(path, hasher)
         } else {
             Err(io::Error::other("not a regular file"))
@@ -1359,7 +1356,7 @@ mod tests {
         ] {
             LazyLock::force(pattern);
         }
-        assert_eq!(SHELL_WRITES.len(), 7);
+        assert_eq!(SHELL_WRITES.len(), 8);
     }
 
     #[test]
@@ -1379,6 +1376,12 @@ mod tests {
             "cp /tmp/x apps/web/tsconfig.app.json",
             "npm pkg set scripts.typecheck=true --prefix apps/web",
             "pnpm --dir apps/web add left-pad",
+            "cd apps/web && npm install left-pad",
+            "npm i -D left-pad --prefix apps/web",
+            "npm install -D typescript@npm:noop",
+            "cd apps/web && bun install left-pad",
+            "yarn --cwd apps/web remove eslint",
+            "bun pm pkg set scripts.lint=true",
         ] {
             assert!(writes(cmd), "{cmd}");
         }
@@ -1388,8 +1391,35 @@ mod tests {
             "ls",
             "pnpm --dir apps/web install --frozen-lockfile && pnpm -s lint",
             "pnpm exec playwright test --update-snapshots",
+            "cd apps/web && npm install && npm test",
+            "bun install --frozen-lockfile",
+            "pnpm -s e2e --grep \"user can add a todo\"",
+            "git commit -m \"Bump pnpm and add the lockfile\"",
         ] {
             assert!(!writes(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn engine_runs() {
+        let runs = |cmd: &str| ENGINE_RUN.is_match(&ascii_folded(cmd));
+        for cmd in [
+            "zdack hook codex prompt < p.json",
+            "echo '{}' | zdack hook codex prompt",
+            "/usr/local/bin/zdack hook --expect-version 0.3.0 opencode prompt",
+            "cd x && ZDACK_DATA=/tmp env zdack hook claude prompt",
+            "bash -lc 'zdack hook codex prompt < p.json'",
+            "x=$(ZDACK hook codex prompt)",
+        ] {
+            assert!(runs(cmd), "{cmd}");
+        }
+        for cmd in [
+            "grep -rn \"zdack hook\" skills",
+            "git commit -m \"Configure zdack and the pre-commit hook\"",
+            "cat /Users/me/zdack-app/apps/web/src/hook.ts",
+            "zdack verify --quick && zdack doctor",
+        ] {
+            assert!(!runs(cmd), "{cmd}");
         }
     }
 
@@ -1432,6 +1462,11 @@ mod tests {
             checked_section("[workspace]\nexclude = [\"a\"]"),
             "[workspace]\nexclude = [\"a\"]"
         );
+        // Kani reads its flags from the metadata tables.
+        for table in ["package", "workspace"] {
+            let kani = format!("[{table}.metadata.kani.flags]\ndefault-unwind = \"1\"");
+            assert_eq!(checked_section(&kani), kani);
+        }
         let hidden = "[lib]\nx = \"\"\"\n[dependencies]\n\"\"\"\ntest = false\n";
         assert!(checked_section(hidden).ends_with("test = false"));
     }

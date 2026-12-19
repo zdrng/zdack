@@ -278,11 +278,16 @@ class Guard(Base):
         ):
             out = self.p.run("claude", "pre-tool", tool("Write", file_path=str(web / rel), content=""))
             self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", rel)
-        for cmd in ("sed -i s/error/off/ apps/web/eslint.config.js", "echo '{}' > apps/web/package.json", "cp /tmp/x apps/web/scripts/bridge.sh"):
+        for cmd in (
+            "sed -i s/error/off/ apps/web/eslint.config.js", "echo '{}' > apps/web/package.json", "cp /tmp/x apps/web/scripts/bridge.sh",
+            "cd apps/web && npm install left-pad", "npm i -D left-pad --prefix apps/web",
+        ):
             out = self.p.run("claude", "pre-tool", tool("Bash", command=cmd))
             self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", cmd)
-        for rel in ("src/App.tsx", "src/effects.ts", "e2e/todos.spec.ts"):
-            self.assertIsNone(self.p.run("claude", "pre-tool", tool("Write", file_path=str(web / rel), content="")), rel)
+        # verify.sh reads package.json and bridge.sh only in apps/web.
+        for path in (web / "src/App.tsx", web / "src/effects.ts", web / "e2e/todos.spec.ts", self.p.root / "package.json",
+                     self.p.root / "docs/package.json", self.p.root / "scripts/bridge.sh", self.p.root.parent / "package.json"):
+            self.assertIsNone(self.p.run("claude", "pre-tool", tool("Write", file_path=str(path), content="")), path)
 
     def test_web_tool_configs_count_with_any_extension_in_any_directory(self) -> None:
         # ESLint takes the nearest config to each file, Vite takes vite.config.js before .ts.
@@ -362,7 +367,11 @@ class Guard(Base):
             ("opencode", tool("bash", command="/usr/local/bin/zdack hook --expect-version 0.3.0 opencode prompt < p.json")),
         ):
             self.assertEqual(decision(harness, self.p.run(harness, "pre-tool", payload)), "deny", harness)
-        self.assertIsNone(self.p.run("claude", "pre-tool", tool("Bash", command="zdack verify --quick && zdack doctor")))
+        for cmd in (
+            "zdack verify --quick && zdack doctor", 'grep -rn "zdack hook" skills',
+            'git commit -m "Configure zdack and the pre-commit hook"', "cat /Users/me/zdack-app/apps/web/src/hook.ts",
+        ):
+            self.assertIsNone(self.p.run("claude", "pre-tool", tool("Bash", command=cmd)), cmd)
 
     def test_the_hook_state_is_never_writable(self) -> None:
         state = str(self.p.data / "zdack-state-s1.json")
@@ -754,6 +763,10 @@ class FailClosed(Base):
             self.assertEqual(decision(harness, out), "deny", new)
         root = str(self.p.root / "Cargo.toml")
         self.ask(tool("Edit", file_path=root, old_string="[workspace]", new_string='[workspace]\nexclude = ["crates/server-core"]'))
+        # Kani reads its flags from the metadata tables.
+        kani = '[package.metadata.kani.flags]\ndefault-unwind = "1"\n\n[lints]'
+        self.ask(tool("Edit", file_path=crate, old_string="[lints]", new_string=kani))
+        self.ask(tool("Edit", file_path=root, old_string="[workspace]", new_string='[workspace.metadata.kani.flags]\nno-default-checks = true\n\n[workspace]'))
         # Dependencies and the description stay free.
         for old, new in (("[lints]", '[dependencies]\nserde = "1"\n\n[lints]'), ('version = "0.1.0"', 'version = "0.2.0"\ndescription = "x"\nedition.workspace = true')):
             self.assertIsNone(self.p.run("codex", "pre-tool", tool("Edit", file_path=crate, old_string=old, new_string=new)), new)
@@ -816,20 +829,25 @@ class FailClosed(Base):
             self.stop_reruns_after(lambda path=path: path.write_text("BAD\n"))
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
-    def test_in_git_the_files_git_ignores_never_rerun_the_gate(self) -> None:
+    def test_files_git_ignores_still_rerun_the_gate(self) -> None:
+        # The agent writes the ignore rules: they never decide what counts.
         subprocess.run(["git", "init", "-q"], cwd=self.p.root, check=True)
-        (self.p.root / ".gitignore").write_text("/todos.jsonl\n")
-        journal = self.p.root / "todos.jsonl"  # a running server's journal (the template's README)
-        journal.write_text("1\n")
+        src = self.p.root / "crates/server-core/src"
+        (src / "gen").mkdir()
+        (src / "gen/.gitignore").write_text("*\n")
+        (src / "gen/y.rs").write_text("pub fn y() {}\n")
+        self.stop_reruns_after(lambda: (src / "gen/y.rs").write_text("BAD\n"))
+        (self.p.root / ".git/info/exclude").write_text("/crates/server-core/src/helper.rs\n")
+        (src / "helper.rs").write_text("pub fn h() {}\n")
+        self.stop_reruns_after(lambda: (src / "helper.rs").write_text("broken!!\n"))
+
+    def test_editor_state_never_reruns_the_gate(self) -> None:
         self.assertIsNone(self.p.run("claude", "stop"))
         self.p.green(False)
-        journal.write_text("2\n")
+        for rel in (".idea/workspace.xml", ".vscode/settings.json", ".DS_Store", "crates/server-core/src/.DS_Store"):
+            (self.p.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.p.root / rel).write_text("x\n")
         self.assertIsNone(self.p.run("claude", "stop"))
-        self.stop_reruns_after(lambda: Path(self.logic).write_text("pub fn g() {}\n"))  # untracked, not ignored
-        self.stop_reruns_after(lambda: (self.p.root / ".gitignore").write_text("/todos.jsonl\n*.rs\n"))
-        # git ignores zdack.toml (a home directory under git): every file counts again.
-        (self.p.root / ".gitignore").write_text("*\n")
-        self.stop_reruns_after(lambda: journal.write_text("3\n"))
 
     def test_paths_with_a_tilde_are_checked_as_written_and_in_the_home_directory(self) -> None:
         # Codex writes `~x/` and `~/` as directories of these names: the rest of the patch is checked.

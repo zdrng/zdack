@@ -24,16 +24,18 @@ session start is `rules.md`, built into the binary. How it decides:
   `scripts/verify.sh`, the dev shell's definition, the Rust tools' configs (in any directory, also
   with a leading dot, and in the directories that hold the project, where the tools also look),
   the web tools' configs with any extension in any directory (`eslint.config.*`, `vite.config.*`,
-  `vitest.config.*`, `playwright.config.*`, `tsconfig*.json`), `package.json` and `bridge.sh`
-  (the web shell's dependencies, the scripts verify.sh runs by name, and the bridge's build), every
-  file under a `.cargo/` or `teeth/` directory, and cargo's `config.toml` outside the project (in
-  any `.cargo/` directory and in `$CARGO_HOME`); the full list is `RULE_NAMES` in `src/hook.rs`.
-  A `Cargo.toml` needs approval when anything but its dependencies and its description changes
-  (lints, profiles, workspace members, targets and whether their tests run, features, build
-  scripts); a new one passes only if that is a package with `[lints] workspace = true`. Through
-  the shell, the guard catches writes to these files and the package managers' commands that
-  rewrite `package.json`. The hook's own state files are never writable, and the agent's shell
-  never runs `zdack hook` (a prompt piped to it would approve).
+  `vitest.config.*`, `playwright.config.*`, `tsconfig*.json`), `package.json`,
+  `pnpm-workspace.yaml` and `scripts/bridge.sh` in `apps/web` (the web shell's dependencies, the
+  scripts verify.sh runs by name, and the bridge's build), every file under a `.cargo/` or
+  `teeth/` directory, and cargo's `config.toml` outside the project (in any `.cargo/` directory
+  and in `$CARGO_HOME`); the full list is `RULE_NAMES` in `src/hook.rs`. A `Cargo.toml` needs
+  approval when anything but its dependencies and its description changes (lints, profiles,
+  workspace members, targets and whether their tests run, features, build scripts, metadata such
+  as Kani's flags); a new one passes only if that is a package with `[lints] workspace = true`.
+  Through the shell, the guard catches common writes to these files and the package managers'
+  common commands that rewrite `package.json`. The hook's own state files are never writable, and
+  a direct `zdack hook` call from the agent's shell is denied (a prompt piped to it would
+  approve); like every shell check this is a text match that another spelling evades.
 - Names are compared as a case-insensitive file system compares them (on macOS `Spec.rs` and
   `ſpec.rs` are `spec.rs`), and a symbolic link counts by its own name and by its target's.
   Whether a path is inside the project is decided by identity, not spelling, so a firmlink or bind
@@ -42,11 +44,11 @@ session start is `rules.md`, built into the binary. How it decides:
 - `zdack approve` counts only in the user's prompt, never in text zdack wrote: the stop gate's
   message quotes verify.sh's output, and an agent may feed it back as a prompt.
 - The stop gate reruns `scripts/verify.sh --quick` when any file changed since its last green run
-  (a hash of names and contents). In a git repository these are the files git sees (tracked, and
-  untracked but not ignored), so an ignored journal or log never reruns it. Elsewhere, or when git
-  ignores `zdack.toml` itself, every file counts except under `.git`, `node_modules`, `.gradle`
-  and `mutants.out*`, and `target`, `build`, `dist`, `test-results` and `playwright-report` at the
-  root or next to a manifest (a source directory of such a name counts). It also runs while an
+  (a hash of names and contents). Every file counts, also those git ignores (the agent can write
+  the ignore rules), except under `.git`, `node_modules`, `.gradle`, `mutants.out*`, `.idea` and
+  `.vscode`, `.DS_Store`, and `target`, `build`, `dist`, `test-results` and `playwright-report`
+  at the root or next to a manifest (a source directory of such a name counts). So a journal or
+  log in the project reruns it too: keep those under `target/` or outside. It also runs while an
   approval is pending (a red tree is then reported to the user instead of blocking), and says so
   when `scripts/verify.sh` is missing.
 
