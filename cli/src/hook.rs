@@ -27,16 +27,12 @@
 //! Environment: `ZDACK_DATA` overrides where per-session state is kept (default: the plugin data
 //! directory the agent provides, else ~/.cache/zdack). `ZDACK_LOG=<file>` records every payload.
 //!
-//! This is a port of `hooks/zdack_hooks.py` with the same decisions, messages and state files,
-//! except where it is stricter: the failures above; more rule files (the dev shell's definition,
-//! dotted and per-directory tool configs, `.cargo/`); names compared as a case-insensitive file
-//! system does (`Spec.rs` and `ſpec.rs` are `spec.rs` on macOS); a path inside the project by
-//! identity, not spelling (a firmlink or bind mount of the project counts); a symbolic link checked
-//! by its own name and by its target's; a link loop resolved like Python's non-strict resolve; a
-//! new Cargo.toml must inherit the workspace lints; the stop gate also covers the web shell's
-//! files, still runs while an approval is pending, and says so when scripts/verify.sh is missing.
-//! Where the Python engine crashes (a dangling `*.rs` link, output that is not UTF-8), this one
-//! goes on.
+//! The guard compares names as a case-insensitive file system does (`Spec.rs` and `ſpec.rs` are
+//! `spec.rs` on macOS), decides whether a path is inside the project by identity, not spelling (a
+//! firmlink or bind mount of the project counts), and checks a symbolic link by its own name and
+//! by its target's. A path that starts with `~` is checked both as written and in the home
+//! directory: some agents expand it, others write a directory named `~`. A `zdack approve` in
+//! text the engine wrote itself (the stop gate's message, fed back as a prompt) never counts.
 
 use crate::process::run_captured;
 use crate::project::{self, VERSION, regex};
@@ -67,11 +63,10 @@ const VERIFY_SECONDS: u64 = 880;
 const STATE_PREFIX: &str = "zdack-state-";
 
 /// Rule files by name, in any directory of the project (the tools also read per-directory and
-/// dotted configs, and a dotted one wins over the plain one): zdack's own, the Rust tools', the
-/// dev shell's definition (the checks run inside it), and a TypeScript shell's (the compiler's and
-/// the linter's settings, the page's Content Security Policy in vite.config.ts, the browser tests'
-/// settings and the dependency policy; references/shell-web.md).
-const RULE_NAMES: [&str; 22] = [
+/// dotted configs, and a dotted one wins over the plain one), and in every directory that holds
+/// the project (clippy, rustfmt, rustup and the dev shells also look there): zdack's own, the
+/// Rust tools' and the dev shell's definition (the checks run inside it).
+const RULE_NAMES: [&str; 17] = [
     "zdack.toml",
     "clippy.toml",
     ".clippy.toml",
@@ -89,22 +84,32 @@ const RULE_NAMES: [&str; 22] = [
     "mise.toml",
     ".mise.toml",
     ".tool-versions",
-    "tsconfig.json",
-    "eslint.config.js",
-    "vite.config.ts",
-    "playwright.config.ts",
-    "pnpm-workspace.yaml",
 ];
+/// The web tools' configs by stem, with any extension, in any directory: the compiler's and the
+/// linter's settings (the linter takes the nearest `eslint.config.*` to each file it lints), the
+/// page's Content Security Policy (Vite takes `vite.config.js` before `vite.config.ts`), and the
+/// test runners'. `tsconfig*.json` too.
+const RULE_STEMS: [&str; 4] = ["eslint.config.", "vite.config.", "vitest.config.", "playwright.config."];
 /// Every file in a directory of these names is a rule file: the rules' teeth, and cargo's
 /// configuration (`.cargo/config.toml` can turn lints off; `.cargo/mutants.toml`).
 const RULE_DIRS: [&str; 2] = ["teeth", ".cargo"];
 const VERIFY_SCRIPT: &str = "scripts/verify.sh";
-const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
+/// The web shell's rule files, where verify.sh reads them: the dependency policy, package.json
+/// (the dependencies, and the scripts verify.sh runs by name) and the bridge's build script
+/// (references/shell-web.md).
+const WEB_RULES: [&str; 3] = [
+    "apps/web/pnpm-workspace.yaml",
+    "apps/web/package.json",
+    "apps/web/scripts/bridge.sh",
+];
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig[\w.-]*\.json|(eslint|vite|vitest|playwright)\.config\.|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
 static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let (s, p) = (SPACE, PROTECTED);
+    // A package manager's options before its subcommand, with the value of those that take one.
+    let o = format!(r"([{s}]+(-C|--dir|--prefix|--cwd|--filter|-F|--workspace|-w)[{s}]+[^-{s}]\S*|[{s}]+-\S+)*");
     [
         format!(r#">>?[{s}]*['"]?[^{s}'";|&]*{p}"#),
         format!(r"\b(sed|perl)\b[^;|&]*[{s}]-i[^;|&]*{p}"),
@@ -112,6 +117,14 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         format!(r"\bgit[{s}]+(checkout|restore|apply|stash|reset)\b[^;|&]*{p}"),
         format!(r"\b(python3?|node|ruby|bun|deno)\b[^;|&]*{p}[^;|&]*(write|open\(|>)"),
         format!(r"\*\*\* (Add|Update|Delete) File:[^\n]*{p}"),
+        // The package managers' common commands that rewrite package.json: the subcommand right
+        // after the manager and its options, and npm's and bun's install with a package.
+        format!(
+            r"\b(npm|pnpm|yarn|bun){o}[{s}]+((pm[{s}]+)?pkg[{s}]+(set|delete|fix)|add|a|remove|rm|r|uninstall|un|update|up|upgrade|udpate|link|ln|unlink)([{s};&|)]|\z)"
+        ),
+        format!(
+            r"\b(npm|bun){o}[{s}]+(install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|it|install-test)([{s}]+-\S+)*[{s}]+[^-{s};&|<>]"
+        ),
     ]
     .iter()
     .map(|pattern| regex(pattern))
@@ -120,7 +133,27 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static RUST_FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"(\.rs|/Cargo\.toml|^Cargo\.toml)\n?\z"));
 static PATCH_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* (Add|Update|Delete) File: (.+)\z"));
 static PATCH_MOVE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* Move to: (.+)\z"));
-static LINT_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[(workspace\.)?(lints|profile)"));
+/// The shell running the engine directly writes its state: a prompt payload piped to it would
+/// approve. `hook` as zdack's subcommand, with zdack in a command's position (also after a shell's
+/// `-c`). A text match: another spelling of the call (`$z hook`, a script) is not caught.
+static ENGINE_RUN: LazyLock<Regex> = LazyLock::new(|| {
+    let s = SPACE;
+    regex(&format!(
+        r#"(?i)(^|[;&|(){{}}!`]|\b(ba|z|da|k)?sh([{s}]+-\w+)*[{s}]+['"]?)[{s}]*((\w+=\S*|exec|command|env|nohup|sudo|time|xargs|if|then|do|else|while|until)[{s}]+)*['"]?(\S*/)?zdack['"]?[{s}]+(-\S+[{s}]+)*hook\b"#
+    ))
+});
+/// Cargo.toml tables that cannot switch a check off: dependencies and badges. Not metadata: Kani
+/// reads its flags from `[package.metadata.kani]` and `[workspace.metadata.kani]`.
+static FREE_TABLE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^\[((workspace\.|target\..+\.)?(dev-|build-)?dependencies|badges)(\.|\])"));
+static PACKAGE_TABLE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[package\]"));
+/// `[package]` keys that cannot switch a check off: its description, and what it inherits from
+/// the workspace (whose manifest is checked).
+static PACKAGE_FREE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(&format!(
+        r"^((name|version|description|license|authors|repository|homepage|documentation|readme|keywords|categories|publish)[{SPACE}]*=|[\w-]+\.workspace[{SPACE}]*=[{SPACE}]*true\z)"
+    ))
+});
 static SPACES: LazyLock<Regex> = LazyLock::new(|| regex(&format!("[{SPACE}]+")));
 static PACKAGE_NAME: LazyLock<Regex> =
     LazyLock::new(|| regex(&format!(r#"(?m)^[{SPACE}]*name[{SPACE}]*=[{SPACE}]*"([^"]+)""#)));
@@ -259,8 +292,8 @@ fn apply_replacements(mut text: String, edits: &[Value]) -> Result<Option<String
     for edit in edits {
         let edit = match edit {
             Value::Object(edit) => edit,
-            // Python looks the keys up in whatever the edit is: a string or a list without them
-            // changes nothing, anything else (or one that has them) is an error.
+            // A string or a list without the keys changes nothing; anything else (or one that
+            // has them) is an error.
             Value::String(s) if !keys().any(|k| s.contains(k)) => continue,
             Value::Array(a) if !keys().any(|k| a.iter().any(|item| item.as_str() == Some(k))) => continue,
             other => return Err(format!("an edit is not an object: {other}")),
@@ -312,7 +345,9 @@ fn apply_patch_text(patch: &str, cwd: &str) -> Vec<FileChange> {
         if let Some(header) = PATCH_HEADER.captures(line) {
             finish(current.take(), &mode, &hunks, &mut changes);
             let kind = header.get(1).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
-            let file = py::join_path(cwd, py::strip(header.get(2).map(|m| m.as_str()).unwrap_or_default()));
+            let raw = py::strip(header.get(2).map(|m| m.as_str()).unwrap_or_default());
+            let file = py::join_path(cwd, raw);
+            changes.extend(py::expand_home(raw).map(FileChange::unknown));
             current = Some(FileChange {
                 path: file,
                 after: (kind == "add").then(String::new),
@@ -329,7 +364,9 @@ fn apply_patch_text(patch: &str, cwd: &str) -> Vec<FileChange> {
                 after: None,
                 deleted: true,
             });
-            change.path = py::join_path(cwd, py::strip(target.as_str()));
+            let raw = py::strip(target.as_str());
+            change.path = py::join_path(cwd, raw);
+            changes.extend(py::expand_home(raw).map(FileChange::unknown));
         } else if line.starts_with("*** ") {
         } else if mode == "add" && line.starts_with('+') {
             let added = line.get(1..).unwrap_or_default();
@@ -367,7 +404,15 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         Some(_) => return Ok(None),
     };
     let mut tool = short_tool(&name);
-    let resolve = |raw: &Value| py::join_path(&hook.cwd, &to_str(raw));
+    // The path as written, and in the home directory when it starts with `~` (agents that expand
+    // it write there).
+    let locations = |raw: &Value| {
+        let raw = to_str(raw);
+        let written = py::join_path(&hook.cwd, &raw);
+        std::iter::once(written)
+            .chain(py::expand_home(&raw))
+            .collect::<Vec<_>>()
+    };
 
     if tool == "str_replace_editor" {
         // str_replace_editor (Copilot CLI) names its operation in `command`.
@@ -379,7 +424,7 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
             // insert, undo_edit: the result is unknown
             let raw = first(&ti, &["path", "file_path"]).filter(|v| truthy(v));
             return Ok(raw.map(|raw| Action {
-                files: vec![FileChange::unknown(resolve(raw))],
+                files: locations(raw).into_iter().map(FileChange::unknown).collect(),
                 command: None,
             }));
         }
@@ -393,18 +438,6 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         let Some(raw) = first(&ti, &["file_path", "filePath", "path", "absolute_path"]).filter(|v| truthy(v)) else {
             return Ok(None);
         };
-        let path = resolve(raw);
-        if is_write {
-            let after = first(&ti, &["content", "file_text"]).map(to_str).unwrap_or_default();
-            return Ok(Some(Action {
-                files: vec![FileChange {
-                    path,
-                    after: Some(after),
-                    deleted: false,
-                }],
-                command: None,
-            }));
-        }
         let edits = if is_multi {
             match ti.get("edits") {
                 Some(Value::Array(edits)) => edits.clone(),
@@ -413,15 +446,20 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         } else {
             vec![Value::Object(ti.clone())]
         };
-        let after = apply_replacements(py::read_text(&path), &edits)?;
-        return Ok(Some(Action {
-            files: vec![FileChange {
+        let mut files = Vec::new();
+        for path in locations(raw) {
+            let after = if is_write {
+                Some(first(&ti, &["content", "file_text"]).map(to_str).unwrap_or_default())
+            } else {
+                apply_replacements(py::read_text(&path), &edits)?
+            };
+            files.push(FileChange {
                 path,
                 after,
                 deleted: false,
-            }],
-            command: None,
-        }));
+            });
+        }
+        return Ok(Some(Action { files, command: None }));
     }
 
     let command = match first(&ti, &["command", "cmd", "patch", "patchText", "input"]) {
@@ -517,25 +555,38 @@ fn relative(root: &Path, target: &Path) -> Result<Option<String>, Failure> {
     Ok(None)
 }
 
-/// Everything that can weaken the rules in a Cargo.toml: lints and profiles.
-fn lint_section(text: &str) -> String {
+/// Everything in a Cargo.toml that can switch a check off: all but the dependencies and the
+/// package's description (which crates and targets exist and whether their tests run, lints,
+/// profiles, features, build scripts). A multi-line string could hide a table header, so a
+/// manifest with one counts whole.
+fn checked_section(text: &str) -> String {
+    let whole = text.contains("\"\"\"") || text.contains("'''");
+    let (mut free, mut package) = (false, false);
     let mut keep = Vec::new();
-    let mut active = false;
     for line in py::splitlines(text) {
         let stripped = py::strip(line);
-        if stripped.starts_with('[') {
-            active = LINT_HEADER.is_match(stripped);
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
         }
-        if active && !stripped.is_empty() && !stripped.starts_with('#') {
-            keep.push(SPACES.replace_all(stripped, " ").into_owned());
+        if !whole {
+            if stripped.starts_with('[') {
+                free = FREE_TABLE.is_match(stripped);
+                package = PACKAGE_TABLE.is_match(stripped);
+            } else if package && PACKAGE_FREE.is_match(stripped) {
+                continue;
+            }
+            if free {
+                continue;
+            }
         }
+        keep.push(SPACES.replace_all(stripped, " ").into_owned());
     }
     keep.join("\n")
 }
 
-/// The only lint section a new Cargo.toml may have without approval: the workspace's lints (a
+/// All a new Cargo.toml may check without approval: a package with the workspace's lints (a
 /// manifest without `[lints]` gets none of them).
-const INHERIT_LINTS: &str = "[lints]\nworkspace = true";
+const NEW_CRATE: &str = "[package]\n[lints]\nworkspace = true";
 
 fn tail(text: &str) -> String {
     let lines = py::splitlines(py::strip(text));
@@ -688,6 +739,39 @@ fn out_message(harness: &str, text: &str) -> Reply {
 
 // ───────────────────────────── guard ─────────────────────────────
 
+/// A rule file by name (folded): [`RULE_NAMES`], [`RULE_STEMS`] and `tsconfig*.json`.
+fn rule_name(name: &str) -> bool {
+    RULE_NAMES.contains(&name)
+        || RULE_STEMS.iter().any(|stem| name.starts_with(stem))
+        || (name.starts_with("tsconfig") && Path::new(name).extension().is_some_and(|ext| ext == "json"))
+}
+
+/// Whether two paths name the same existing directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A file outside the project that its checks still read: cargo's configuration in any `.cargo`
+/// directory and in `$CARGO_HOME` (cargo reads every parent directory's and `~/.cargo`'s), and a
+/// [`RULE_NAMES`] file in a directory that holds the project (the tools that look upwards).
+/// `written` and `target` are the path as written and resolved; `names` their folded names.
+fn rule_outside(root: &Path, written: &Path, target: &Path, names: &[String; 2]) -> bool {
+    let parents = [written.parent(), target.parent()];
+    let cargo_home = env_nonempty("CARGO_HOME").map(PathBuf::from);
+    let in_cargo_dir = parents.iter().flatten().any(|parent| {
+        parent
+            .file_name()
+            .is_some_and(|n| folded(&n.to_string_lossy()) == ".cargo")
+            || cargo_home.as_deref().is_some_and(|home| same_dir(parent, home))
+    });
+    if in_cargo_dir && names.iter().any(|n| n == "config" || n == "config.toml") {
+        return true;
+    }
+    let holds_project = |dir: &Path| root.ancestors().skip(1).any(|ancestor| same_dir(ancestor, dir));
+    names.iter().any(|n| RULE_NAMES.contains(&n.as_str()))
+        && parents.iter().flatten().any(|parent| holds_project(parent))
+}
+
 /// What this call would change that needs approval, and whether it is forbidden outright.
 ///
 /// A file counts by its name as written and by the name of what it resolves to (a symbolic link
@@ -706,6 +790,9 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
             return Ok((vec![format!("zdack's own state ({written})")], true));
         }
         let Some(rel) = relative(root, &target)? else {
+            if rule_outside(root, Path::new(&change.path), &target, &both) {
+                found.push(format!("a RULE file outside the project ({})", target.display()));
+            }
             continue;
         };
         let lower = folded(&rel);
@@ -713,28 +800,32 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
         if named("spec.rs") {
             found.push(format!("the SPECIFICATION ({rel})"));
         } else if lower == VERIFY_SCRIPT
-            || RULE_NAMES.iter().any(|name| named(name))
+            || WEB_RULES.contains(&lower.as_str())
+            || both.iter().any(|name| rule_name(name))
             || parent_parts.split('/').any(|part| RULE_DIRS.contains(&part))
         {
             found.push(format!("a RULE file ({rel})"));
         } else if named("cargo.toml") {
             let is_new = !Path::new(&change.path).exists();
-            let before = lint_section(&py::read_text(&change.path));
+            let before = checked_section(&py::read_text(&change.path));
             let after = change
                 .after
                 .as_deref()
-                .map(|after| lint_section(if change.deleted { "" } else { after }));
-            if is_new && after.as_deref() == Some(INHERIT_LINTS) {
+                .map(|after| checked_section(if change.deleted { "" } else { after }));
+            if is_new && after.as_deref() == Some(NEW_CRATE) {
                 continue; // a new crate that inherits the workspace lints
             }
             if is_new || after.as_ref() != Some(&before) {
-                found.push(format!("a RULE file ({rel}, lints or profile)"));
+                found.push(format!("a RULE file ({rel}: what it builds, tests or lints)"));
             }
         }
     }
     if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty()) {
         // `(?i)` folds `ſ` and the Kelvin sign, but not `ß` or the ligatures.
         let command = ascii_folded(command);
+        if ENGINE_RUN.is_match(&command) {
+            return Ok((vec!["zdack's own state (through `zdack hook`)".into()], true));
+        }
         if SHELL_WRITES.iter().any(|pattern| pattern.is_match(&command)) {
             if command.to_lowercase().contains(STATE_PREFIX) {
                 return Ok((vec!["zdack's own state".into()], true));
@@ -792,6 +883,12 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
         return Ok(Reply::default());
     }
     let mut state = State::load(&hook.session)?;
+    // Text zdack wrote never approves: the stop gate's message quotes verify.sh's output, which
+    // the agent controls, and some agents feed it back as a prompt (OpenCode, maybe others).
+    let continued = state.data.get("continued").and_then(Value::as_str).map(py::strip);
+    if py::strip(&text).starts_with("zdack:") || continued.is_some_and(|c| !c.is_empty() && text.contains(c)) {
+        return Ok(Reply::default());
+    }
     let until = serde_json::Number::from_f64(now() + APPROVAL_SECONDS).map_or(Value::Null, Value::Number);
     state.set("approved_until", until);
     state.take("pending");
@@ -927,89 +1024,111 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
     }
 }
 
+/// Never the project's sources, in any directory: version control, dependencies, cargo-mutants'
+/// output, and editor state.
 const SKIP_DIRS: [&str; 7] = [
-    "target",
     ".git",
     "node_modules",
-    "build",
     ".gradle",
     "mutants.out",
     "mutants.out.old",
+    ".idea",
+    ".vscode",
 ];
-/// The files the checks read: the Rust workspace's, the dev shell's, and the web shell's
-/// (`verify.sh --quick` also type-checks and lints apps/web).
-const FINGERPRINT_SUFFIXES: [&str; 20] = [
-    ".rs",
-    ".toml",
-    ".sh",
-    ".stderr",
-    ".lock",
-    ".nix",
-    ".tool-versions",
-    ".json",
-    ".yaml",
-    ".yml",
-    ".ts",
-    ".tsx",
-    ".mts",
-    ".cts",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".html",
-    ".css",
+const SKIP_FILES: [&str; 1] = [".DS_Store"];
+/// What the tools write, skipped only where they write it: at the root and next to a manifest. A
+/// source directory of the same name (a `dist` module) still counts.
+const OUTPUT_DIRS: [&str; 5] = ["target", "build", "dist", "test-results", "playwright-report"];
+const MANIFESTS: [&str; 6] = [
+    "Cargo.toml",
+    "package.json",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
 ];
 
-/// The name and content of every file the checks read, as one hash. Content, not modification
-/// time: verify.sh regenerates the web shell's bridge (the same files) on every run. Only a cache
-/// key for "nothing changed since the last green run", so no cryptographic hash is needed (a new
-/// Rust version may hash differently: that costs one extra verify run).
+/// The name and content of every file the checks may read, as one hash: every file outside
+/// [`SKIP_DIRS`], [`SKIP_FILES`] and build output, not only source files (the checks read configs
+/// without a suffix, test data and snapshots), and whatever git ignores (the agent writes the
+/// ignore rules). Content, not modification time: verify.sh regenerates the web shell's bridge
+/// (the same files) on every run. Only a cache key for "nothing changed since the last green
+/// run", so no cryptographic hash is needed (a new Rust version may hash differently: that costs
+/// one extra verify run).
 fn fingerprint(root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     fingerprint_dir(root, root, &mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
-/// One directory of `os.walk(root)`: its files in name order, then its subdirectories (not
-/// symbolic links to directories) in name order.
+/// One directory of `os.walk(root)`: its files in name order, then its subdirectories in name
+/// order (a symbolic link to a directory counts by its target's name, and is not followed).
 fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
     for entry in entries.flatten() {
         if fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
             dirs.push(entry.file_name());
-        } else {
+        } else if !SKIP_FILES.iter().any(|skip| entry.file_name() == *skip) {
             files.push(entry.file_name());
         }
     }
     files.sort();
-    dirs.retain(|d| !SKIP_DIRS.iter().any(|skip| d == skip));
+    let writes_output = dir == root || MANIFESTS.iter().any(|manifest| dir.join(manifest).is_file());
+    dirs.retain(|d| {
+        !SKIP_DIRS
+            .iter()
+            .chain(if writes_output { &OUTPUT_DIRS[..] } else { &[] })
+            .any(|skip| d == skip)
+    });
     dirs.sort();
     for name in files {
-        if !FINGERPRINT_SUFFIXES
-            .iter()
-            .any(|suffix| name.to_string_lossy().ends_with(suffix))
-        {
-            continue;
-        }
-        let path = dir.join(&name);
-        hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
-        // A file that cannot be read (a dangling link) still counts, so the gate keeps running.
-        match fs::read(&path) {
-            Ok(content) => {
-                hasher.write_usize(content.len());
-                hasher.write(&content);
-            }
-            Err(e) => hasher.write(e.to_string().as_bytes()),
-        }
+        hash_file(root, &dir.join(&name), hasher);
     }
     for name in dirs {
         let path = dir.join(&name);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            fingerprint_dir(root, &path, hasher);
+        match fs::read_link(&path) {
+            Ok(target) => {
+                hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
+                hasher.write(target.as_os_str().as_encoded_bytes());
+            }
+            Err(_) => fingerprint_dir(root, &path, hasher),
         }
     }
+}
+
+/// One file's name and content.
+fn hash_file(root: &Path, path: &Path, hasher: &mut DefaultHasher) {
+    hasher.write(path.strip_prefix(root).unwrap_or(path).as_os_str().as_encoded_bytes());
+    // A file that cannot be read (a dangling link) still counts, so the gate keeps running. Only
+    // regular files are read: opening a named pipe would wait for a writer.
+    let read = fs::metadata(path).and_then(|meta| {
+        if meta.is_file() {
+            hash_content(path, hasher)
+        } else {
+            Err(io::Error::other("not a regular file"))
+        }
+    });
+    if let Err(e) = read {
+        hasher.write(e.to_string().as_bytes());
+    }
+}
+
+/// The file's content and length, read in blocks (a large file is never held in memory).
+fn hash_content(path: &Path, hasher: &mut DefaultHasher) -> io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let mut block = vec![0; 1 << 16];
+    let mut length = 0;
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        hasher.write(block.get(..n).unwrap_or_default());
+        length += n;
+    }
+    hasher.write_usize(length);
+    Ok(())
 }
 
 fn stop(hook: &Hook) -> Result<Reply, Failure> {
@@ -1084,18 +1203,17 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
             ),
         ));
     }
+    let text = format!(
+        "zdack: scripts/verify.sh --quick is red (attempt {blocks}/{MAX_STOP_BLOCKS}). \
+         You may not finish while it is red.\n\n{}\n\n\
+         Fix the cause. Never weaken lints, tests, the spec or verify.sh to get green. \
+         If the fix needs a spec change, stop and ask the user.",
+        tail(&output)
+    );
     state.set("blocks", Value::from(blocks));
+    state.set("continued", Value::String(text.clone())); // never an approval (see prompt)
     state.save()?;
-    Ok(out_continue(
-        hook,
-        &format!(
-            "zdack: scripts/verify.sh --quick is red (attempt {blocks}/{MAX_STOP_BLOCKS}). \
-             You may not finish while it is red.\n\n{}\n\n\
-             Fix the cause. Never weaken lints, tests, the spec or verify.sh to get green. \
-             If the fix needs a spec change, stop and ask the user.",
-            tail(&output)
-        ),
-    ))
+    Ok(out_continue(hook, &text))
 }
 
 // ───────────────────────────── main ─────────────────────────────
@@ -1229,13 +1347,16 @@ mod tests {
             &RUST_FILE,
             &PATCH_HEADER,
             &PATCH_MOVE,
-            &LINT_HEADER,
+            &ENGINE_RUN,
+            &FREE_TABLE,
+            &PACKAGE_TABLE,
+            &PACKAGE_FREE,
             &SPACES,
             &PACKAGE_NAME,
         ] {
             LazyLock::force(pattern);
         }
-        assert_eq!(SHELL_WRITES.len(), 6);
+        assert_eq!(SHELL_WRITES.len(), 8);
     }
 
     #[test]
@@ -1251,6 +1372,16 @@ mod tests {
             "git checkout -- crates/core/src/spec.rs",
             "python3 -c \"open('Cargo.toml','w').write('')\"",
             "echo '{}' > /data/zdack-state-s1.json",
+            "echo x > apps/web/src/eslint.config.mjs",
+            "cp /tmp/x apps/web/tsconfig.app.json",
+            "npm pkg set scripts.typecheck=true --prefix apps/web",
+            "pnpm --dir apps/web add left-pad",
+            "cd apps/web && npm install left-pad",
+            "npm i -D left-pad --prefix apps/web",
+            "npm install -D typescript@npm:noop",
+            "cd apps/web && bun install left-pad",
+            "yarn --cwd apps/web remove eslint",
+            "bun pm pkg set scripts.lint=true",
         ] {
             assert!(writes(cmd), "{cmd}");
         }
@@ -1258,8 +1389,37 @@ mod tests {
             "cat crates/core/src/spec.rs && cargo test 2>&1 | tail",
             "bash scripts/verify.sh",
             "ls",
+            "pnpm --dir apps/web install --frozen-lockfile && pnpm -s lint",
+            "pnpm exec playwright test --update-snapshots",
+            "cd apps/web && npm install && npm test",
+            "bun install --frozen-lockfile",
+            "pnpm -s e2e --grep \"user can add a todo\"",
+            "git commit -m \"Bump pnpm and add the lockfile\"",
         ] {
             assert!(!writes(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn engine_runs() {
+        let runs = |cmd: &str| ENGINE_RUN.is_match(&ascii_folded(cmd));
+        for cmd in [
+            "zdack hook codex prompt < p.json",
+            "echo '{}' | zdack hook codex prompt",
+            "/usr/local/bin/zdack hook --expect-version 0.3.0 opencode prompt",
+            "cd x && ZDACK_DATA=/tmp env zdack hook claude prompt",
+            "bash -lc 'zdack hook codex prompt < p.json'",
+            "x=$(ZDACK hook codex prompt)",
+        ] {
+            assert!(runs(cmd), "{cmd}");
+        }
+        for cmd in [
+            "grep -rn \"zdack hook\" skills",
+            "git commit -m \"Configure zdack and the pre-commit hook\"",
+            "cat /Users/me/zdack-app/apps/web/src/hook.ts",
+            "zdack verify --quick && zdack doctor",
+        ] {
+            assert!(!runs(cmd), "{cmd}");
         }
     }
 
@@ -1287,13 +1447,28 @@ mod tests {
     }
 
     #[test]
-    fn lint_sections() {
-        let toml = "[package]\nname = \"x\"\n\n[lints]\nworkspace   =  true\n# note\n[profile.release]\nopt-level = 3\n[dependencies]\na = 1\n";
+    fn checked_sections() {
+        let toml = "[package]\nname = \"x\"\nedition.workspace = true\nautotests = false\n\n[lib]\ntest = false\n[lints]\nworkspace   =  true\n# note\n[profile.release]\nopt-level = 3\n[dependencies]\na = 1\n[target.'cfg(unix)'.dev-dependencies.b]\nversion = \"1\"\n[features]\nx = []\n";
         assert_eq!(
-            lint_section(toml),
-            "[lints]\nworkspace = true\n[profile.release]\nopt-level = 3"
+            checked_section(toml),
+            "[package]\nautotests = false\n[lib]\ntest = false\n[lints]\nworkspace = true\n[profile.release]\nopt-level = 3\n[features]\nx = []"
         );
-        assert_eq!(lint_section("[lints]\nworkspace = true"), INHERIT_LINTS);
+        assert_eq!(
+            checked_section("[package]\nname = \"x\"\n[lints]\nworkspace = true"),
+            NEW_CRATE
+        );
+        // The workspace's members are checked; a header inside a multi-line string hides nothing.
+        assert_eq!(
+            checked_section("[workspace]\nexclude = [\"a\"]"),
+            "[workspace]\nexclude = [\"a\"]"
+        );
+        // Kani reads its flags from the metadata tables.
+        for table in ["package", "workspace"] {
+            let kani = format!("[{table}.metadata.kani.flags]\ndefault-unwind = \"1\"");
+            assert_eq!(checked_section(&kani), kani);
+        }
+        let hidden = "[lib]\nx = \"\"\"\n[dependencies]\n\"\"\"\ntest = false\n";
+        assert!(checked_section(hidden).ends_with("test = false"));
     }
 
     #[test]

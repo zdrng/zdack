@@ -1,6 +1,6 @@
-//! The Python semantics the hook engine's decisions depend on, so that `zdack hook` decides as
-//! `hooks/zdack_hooks.py` does: truthiness, `str.strip` and `str.splitlines`, text files read
-//! with universal newlines, and pathlib's paths. Its answers are plain JSON (`serde_json`).
+//! The Python semantics the hook engine's decisions rest on (it began as a Python script):
+//! truthiness, `str.strip` and `str.splitlines`, text files read with universal newlines, and
+//! pathlib's paths. Its answers are plain JSON (`serde_json`).
 
 use serde_json::{Map, Value};
 use std::fs;
@@ -128,20 +128,20 @@ pub fn home() -> Option<String> {
     }
 }
 
-/// `Path(path).expanduser()` for `~` and `~/…`. Another user's `~name` stays as written.
-fn expanduser(path: String) -> String {
+/// `~` and `~/…` in the home directory (as `Path.expanduser()`); None for any other path,
+/// another user's `~name` included.
+pub fn expand_home(path: &str) -> Option<String> {
+    let path = normpath(path);
     let mut parts = path.splitn(2, '/');
-    if parts.next() == Some("~")
-        && let Some(home) = home()
-    {
-        return normpath(&format!("{home}/{}", parts.next().unwrap_or_default()));
+    if parts.next() != Some("~") {
+        return None;
     }
-    path
+    Some(normpath(&format!("{}/{}", home()?, parts.next().unwrap_or_default())))
 }
 
-/// The engine's `resolve(cwd, path)`: `~` expanded, relative paths joined to `cwd`, no I/O.
+/// `path` as written (a leading `~` too), relative to `cwd`, without I/O.
 pub fn join_path(cwd: &str, path: &str) -> String {
-    let p = expanduser(normpath(path));
+    let p = normpath(path);
     if p.starts_with('/') {
         p
     } else {
@@ -249,6 +249,12 @@ mod tests {
         assert_eq!(join_path("/p", "src/x.rs"), "/p/src/x.rs");
         assert_eq!(join_path("", "src/x.rs"), "src/x.rs");
         assert_eq!(join_path("/p", "/abs"), "/abs");
+        assert_eq!(join_path("/p", "~/x"), "/p/~/x");
+        assert_eq!(expand_home("~x/y"), None);
+        assert_eq!(expand_home("a/~/y"), None);
+        let home = normpath(&home().unwrap());
+        assert_eq!(expand_home("~/y"), Some(format!("{home}/y")));
+        assert_eq!(expand_home("~"), Some(home));
         assert_eq!(path_name("/a/b.rs"), "b.rs");
         assert_eq!(path_name("/"), "");
     }
