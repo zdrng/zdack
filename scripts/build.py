@@ -67,6 +67,8 @@ VERSION_LINES = {
     "cli/Cargo.lock": (r'(?<=^name = "zdack"\n)version = ".*"$', f'version = "{META["version"]}"'),
     "template/zdack.toml": (r'^version = ".*"$', f'version = "{META["version"]}"'),
 }
+# The README's install lines pin the flake to the tag of zdack's version (as often as they appear).
+README_PIN = (r"(?<=github:zdrng/zdack/v)\d+\.\d+\.\d+\b", META["version"])
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 # Seconds a hook may run: clippy after an edit, verify.sh at the end of a turn.
 TIMEOUT = {"session-start": 10, "prompt": 10, "pre-tool": 15, "post-tool": 300, "stop": 900}
@@ -449,6 +451,10 @@ def outputs() -> dict[str, bytes]:
         out[f"commands/zdack/{skill}.toml"] = gemini_command(skill, description)
     for rel in VERSION_LINES:
         out[rel] = stamped(rel)
+    readme, pins = re.subn(README_PIN[0], README_PIN[1], (ROOT / "README.md").read_text(encoding="utf-8"))
+    if not pins:
+        sys.exit("build.py: README.md must pin the flake as github:zdrng/zdack/v<version>")
+    out["README.md"] = readme
 
     # The Claude Code / Codex / Copilot CLI plugin carries everything but the zdack command:
     # rules, skills and template are copied.

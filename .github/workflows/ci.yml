@@ -46,6 +46,8 @@ jobs:
         run: nix develop -c cargo test --manifest-path cli/Cargo.toml --locked
       - name: CLI build
         run: nix develop -c cargo build --manifest-path cli/Cargo.toml --locked --release
+      - name: The flake's zdack package (nix profile install, flake inputs)
+        run: nix build .#zdack && ./result/bin/zdack --version
       - name: Hook tests (flake Python)
         run: nix develop -c python3 -m unittest discover -s tests
       - name: Hook tests and build.py (Python 3.9)

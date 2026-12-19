@@ -21,7 +21,24 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 
 zdack has two parts: the **plugin** for your agent (skills, hook configuration, template), installed below per agent, and the **`zdack` command**, which every hook runs. You install the command yourself and put it on the PATH; the plugin never downloads, builds or installs it.
 
-**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything, and `zdack verify [--quick|--full]` runs the project's `scripts/verify.sh` in its dev shell.
+**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow).
+
+- **Nix:** this repository is a flake. `nix profile install github:zdrng/zdack/v0.4.0` installs it; as a flake input it is `packages.<system>.zdack`, or `pkgs.zdack` through `overlays.default`:
+
+  ```nix
+  inputs.zdack.url = "github:zdrng/zdack/v0.4.0";   # a tag, a branch or a commit
+  inputs.zdack.inputs.nixpkgs.follows = "nixpkgs";  # build it with your nixpkgs
+
+  # NixOS:         nixpkgs.overlays = [ inputs.zdack.overlays.default ];
+  #                environment.systemPackages = [ pkgs.zdack ];
+  # home-manager:  home.packages = [ inputs.zdack.packages.${pkgs.system}.zdack ];
+  # a dev shell:   packages = [ inputs.zdack.packages.${system}.zdack ];
+  ```
+
+  Pin the tag of the plugin version you install: a branch moves on, and the hooks refuse a `zdack` of another version.
+- **From source, with Rust:** `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`).
+
+`zdack --version` shows its version, `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything, and `zdack verify [--quick|--full]` runs the project's `scripts/verify.sh` in its dev shell.
 
 Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. This holds only in a zdack project (a `zdack.toml` in the session's directory or above); in other repositories a missing `zdack` blocks nothing. So put `zdack` where your agent finds it (an agent started from an IDE or the desktop may not see `~/.cargo/bin`), and keep the plugin and `zdack` at the same version.
 
@@ -76,7 +93,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 
 ### Requirements
 
-You install these and put them on the PATH (or in the project's dev shell); zdack never installs or manages them, and `verify.sh` fails, naming the tool, when one it needs is missing. In this repository `nix develop` has all of them except Kani and `zdack` itself (`nix profile install github:zdrng/zdack` installs it from this flake).
+You install these and put them on the PATH (or in the project's dev shell); zdack never installs or manages them, and `verify.sh` fails, naming the tool, when one it needs is missing. In this repository `nix develop` has all of them except Kani and `zdack` itself (the flake installs it, see "Install").
 
 - **The hooks:** `zdack`, at the plugin's version (above).
 - **`scripts/verify.sh --quick`** (the stop gate): Rust stable with `rustfmt` and `clippy`.

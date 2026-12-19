@@ -1,5 +1,5 @@
 {
-  description = "zdack – development environment (hook engine, adapters, Rust template)";
+  description = "zdack – the zdack command and the development environment (CLI, adapters, template)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -12,36 +12,42 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      zdackFor =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "zdack";
+          version = (builtins.fromJSON (builtins.readFile ./zdack.json)).version;
+          # The crate embeds rules.md and checks its version against zdack.json.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./cli
+              ./rules.md
+              ./zdack.json
+            ];
+          };
+          buildAndTestSubdir = "cli";
+          cargoLock.lockFile = ./cli/Cargo.lock;
+          postUnpack = "cp $sourceRoot/cli/Cargo.lock $sourceRoot/Cargo.lock";
+          meta = {
+            description = "The zdack command: hook engine and project checks of the zdack plugin";
+            homepage = "https://github.com/zdrng/zdack";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "zdack";
+          };
+        };
     in
     {
-      # The zdack command (cli/): `nix profile install github:zdrng/zdack`, or this flake as an
-      # input. The plugin never installs it; this is one way to put it on the PATH.
-      packages = forAllSystems (
-        pkgs:
-        let
-          zdack = pkgs.rustPlatform.buildRustPackage {
-            pname = "zdack";
-            version = (builtins.fromJSON (builtins.readFile ./zdack.json)).version;
-            # The crate embeds rules.md and checks its version against zdack.json.
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./cli
-                ./rules.md
-                ./zdack.json
-              ];
-            };
-            buildAndTestSubdir = "cli";
-            cargoLock.lockFile = ./cli/Cargo.lock;
-            postUnpack = "cp $sourceRoot/cli/Cargo.lock $sourceRoot/Cargo.lock";
-            meta.mainProgram = "zdack";
-          };
-        in
-        {
-          inherit zdack;
-          default = zdack;
-        }
-      );
+      # The zdack command (cli/). The plugin never installs it; this is one way to put it on the
+      # PATH: `nix profile install github:zdrng/zdack/v<version>`, or this flake as an input
+      # (`packages.<system>.zdack`, or `overlays.default` for `pkgs.zdack`). Pin the tag of the
+      # plugin's version: the hooks refuse a zdack of another version.
+      packages = forAllSystems (pkgs: rec {
+        zdack = zdackFor pkgs;
+        default = zdack;
+      });
+
+      overlays.default = final: _prev: { zdack = zdackFor final; };
 
       devShells = forAllSystems (
         pkgs:
