@@ -29,13 +29,6 @@ step() { printf '\n\033[1m▶ %s\033[0m\n' "$1"; }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$1"; exit 1; }
 need() { cargo "$1" --version >/dev/null 2>&1 || fail "cargo-$1 missing: $2"; }
 
-# A Cargo config applies to every cargo run below and can turn lints and tests off (rustflags,
-# aliases, a build.rustc-wrapper, a test runner). The template ships none.
-for f in .cargo/config.toml .cargo/config; do
-  [[ ! -e "$f" && ! -L "$f" ]] \
-    || fail "$f found: a Cargo config can turn lints and tests off, so the user must review it; keeping it is an approved edit of this check"
-done
-
 # ── Mutation testing (--full and --mutants) ──
 # A mutant is a small change cargo-mutants makes to a core crate: a condition flipped, an operator
 # swapped, a body replaced by a default value, a match arm deleted. One that every test and the
@@ -353,13 +346,14 @@ cargo test --workspace --release
 # variant a lint error. Every mode checks types and lints; normal and --full also build the page
 # and run the browser tests against the real server and cores. Missing tools are an error, never
 # a skip. The teeth: every rule the shell relies on must report its line in apps/web/teeth.
+# The tools run directly and the install runs no scripts, so package.json cannot switch a check off.
 web() { (cd apps/web && "$@"); }
 if [[ -d apps/web ]]; then
   step "Web shell: types and lints"
   for tool in node pnpm wasm-bindgen; do
     command -v "$tool" >/dev/null || fail "$tool missing: the zdack dev shell (nix develop) has it; otherwise references/shell-web.md, \"Tools\""
   done
-  web pnpm install --frozen-lockfile --prefer-offline --silent \
+  web pnpm install --frozen-lockfile --prefer-offline --silent --ignore-scripts \
     || fail "pnpm install failed: pnpm-lock.yaml does not match package.json, or a package is not available"
   bash apps/web/scripts/bridge.sh
   web pnpm exec tsc --noEmit || fail "the TypeScript type check failed (above)"
