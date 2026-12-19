@@ -13,7 +13,8 @@
 //
 // When zdack is missing, is another version or fails, every hook says so: a tool call is
 // refused with the reason, the other hooks show it as an error toast (and in the tool output
-// or the system prompt where there is one). Nothing fails silently.
+// or the system prompt where there is one). Nothing fails silently. Outside a zdack project this
+// plugin does nothing, also without zdack; the shell-based adapters refuse watched tools everywhere.
 
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"

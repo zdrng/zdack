@@ -23,7 +23,7 @@ zdack has two parts: the **plugin** for your agent (skills, hook configuration, 
 
 **The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, and `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything.
 
-Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. Keep the plugin and `zdack` at the same version.
+Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. This holds in every repository, zdack project or not; only the OpenCode plugin looks for a `zdack.toml` first. So put `zdack` where your agent finds it (an agent started from an IDE or the desktop may not see `~/.cargo/bin`), and keep the plugin and `zdack` at the same version.
 
 Projects need Rust (stable) and `python3` (for `verify.sh`); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
@@ -164,7 +164,7 @@ Upkeep that only the template itself needed (re-blessed compile-fail fixtures fo
 ## Tests
 
 ```
-python3 -m unittest discover -s tests        # the hooks: every agent's payloads and outputs (seconds)
+python3 -m unittest discover -s tests        # the hook engine per agent (ZDACK_ENGINE=path/to/zdack: the zdack CLI) and the generated hook commands (seconds)
 python3 tests/e2e/run.py                     # the real agent CLIs against a scripted model
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
@@ -194,7 +194,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - The hooks are guard rails for a cooperative agent, not a sandbox. They catch direct edits, patches and the common shell writes; a determined process can still find another way.
 - The hooks run whichever `zdack` comes first on the PATH and trust it completely; only that program checks its version. Another program with that name, or a stub an agent writes into a PATH directory, turns every check off. `command -v zdack` shows which one runs.
 - Without a working `zdack`, edits are refused but the end of a turn is not: the stop gate only warns. In Copilot CLI an error inside `zdack hook` itself lets the call through, because it exits 0 there.
-- The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, where they do not work. Windows is untested.
+- The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, which cannot parse them; the failed hook only warns there, so on Windows zdack protects nothing in Gemini CLI: edits of `spec.rs` and the rule files go through and the stop gate does not run. Windows is untested.
 - Shells, HTTP/DB/UI libraries, the FFI layer, the compiler and the OS are not proven. zdack keeps shells thin so they can be reviewed by eye.
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.

@@ -14,7 +14,7 @@ Source of truth (edit these):
 The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
 downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
 <version> <agent> <event>`, wrapped so that a missing or failing zdack fails visibly (hook_command()).
-cli/Cargo.toml (once it exists) must carry zdack.json's version; build.py fails otherwise.
+cli/Cargo.toml must exist and carry zdack.json's version; build.py fails otherwise.
 
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
     hooks/zdack_hooks.py  VERSION = "…"             the Python engine's version (until it is removed)
@@ -128,7 +128,7 @@ def check_cli_version() -> None:
     """Every hook passes --expect-version from zdack.json, so cli/Cargo.toml must carry the same."""
     manifest = ROOT / "cli" / "Cargo.toml"
     if not manifest.is_file():
-        return
+        sys.exit("build.py: cli/Cargo.toml is missing; the hooks run the zdack command built from cli/")
     package = manifest.read_text(encoding="utf-8").partition("[package]\n")[2].split("\n[")[0]
     found = re.search(r'^version = "(.*)"$', package, re.M)
     if not found or found.group(1) != META["version"]:
