@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s tests
 Fast: `cargo` and `scripts/verify.sh` are replaced by stubs whose result each test chooses.
+ZDACK_ENGINE=/path/to/zdack runs the same tests against the zdack CLI (`zdack hook`) instead.
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "hooks" / "zdack_hooks.py"
+CLI = os.environ.get("ZDACK_ENGINE")
+ENGINE_CMD = [CLI, "hook"] if CLI else [sys.executable, str(ENGINE)]
+HARNESSES = ("claude", "codex", "copilot", "gemini", "vibe", "opencode")
+EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 
 WORKSPACE_TOML = textwrap.dedent(
     """\
@@ -68,7 +73,9 @@ class Project:
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout) if result.stdout.strip() else None
 
-    def run_raw(self, harness: str, event: str, payload: dict | str | None = None) -> subprocess.CompletedProcess:
+    def run_raw(
+        self, harness: str, event: str, payload: dict | str | None = None, flags: tuple[str, ...] = ()
+    ) -> subprocess.CompletedProcess:
         if not isinstance(payload, str):
             payload = json.dumps({"cwd": str(self.root), "session_id": "s1", **(payload or {})})
         env = {
@@ -79,11 +86,12 @@ class Project:
             "ZDACK_TEST_CLIPPY_OK": str(self.bin / "clippy-ok"),
         }
         return subprocess.run(
-            [sys.executable, str(ENGINE), harness, event],
+            [*ENGINE_CMD, *flags, harness, event],
             input=payload,
             capture_output=True,
             text=True,
             env=env,
+            cwd=self.root,  # agents run hooks in the session's directory
             check=False,
         )
 
@@ -117,8 +125,14 @@ class Inactive(Base):
                 payload = {**tool("Write", file_path=self.spec, content=""), "prompt": "zdack approve"}
                 self.assertIsNone(self.p.run(harness, event, payload), (harness, event))
 
+    def test_a_payload_that_cannot_be_read_is_silent_outside_a_zdack_project(self) -> None:
+        (self.p.root / "zdack.toml").unlink()
+        raw = '{"cwd": %s, "tool_name": "Write", "tool_input": {"file_path": "x.txt", "content": "a\\ud800b"}}' % json.dumps(str(self.p.root))
+        result = self.p.run_raw("claude", "pre-tool", raw)
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+
     def test_bad_arguments_exit_with_usage(self) -> None:
-        result = subprocess.run([sys.executable, str(ENGINE), "cursor", "stop"], capture_output=True, text=True, check=False)
+        result = subprocess.run([*ENGINE_CMD, "cursor", "stop"], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
 
 
@@ -157,6 +171,9 @@ class Versions(Base):
         self.assertIn(f'\nVERSION = "{INSTALLED}"\n', ENGINE.read_text())
         self.assertIn(f'\nversion = "{INSTALLED}"\n', (ROOT / "template/zdack.toml").read_text())
         self.assertNotIn("is installed", self.start((ROOT / "template/zdack.toml").read_text()))
+        if CLI:
+            version = subprocess.run([CLI, "--version"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(version, f"zdack {INSTALLED}\n")
 
     def test_older_project_is_told_to_upgrade_in_each_spelling(self) -> None:
         expected = f"zdack {INSTALLED} is installed, this project is at 0.0.1: run "
@@ -197,6 +214,43 @@ class Versions(Base):
                 self.assertIn("/zdack:upgrade", text, toml)
         result = self.p.run_raw("claude", "session-start")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(CLI, "--expect-version is a flag of the zdack CLI (set ZDACK_ENGINE)")
+class ExpectVersion(Base):
+    """The adapters pass the plugin's version; a binary of another version refuses tool calls."""
+
+    def test_the_same_version_runs_the_hook(self) -> None:
+        result = self.p.run_raw("claude", "session-start", flags=("--expect-version", INSTALLED))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("spec.rs", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_another_version_refuses_tool_calls_without_locking_the_session(self) -> None:
+        self.p.green(False)  # a stop that ran would block
+        for harness in HARNESSES:
+            for event in EVENTS:
+                payload = {**tool("Edit", file_path=self.logic), "prompt": "zdack approve"}
+                result = self.p.run_raw(harness, event, payload, flags=("--expect-version", "0.0.1"))
+                if event == "pre-tool":  # denied in the agent's protocol (OpenCode ignores exit codes)
+                    self.assertEqual(result.returncode, 0, (harness, result.stderr))
+                    self.assertEqual(decision(harness, json.loads(result.stdout)), "deny", harness)
+                else:  # a refused prompt or stop would repeat every turn
+                    code = 0 if harness == "copilot" else 1
+                    self.assertEqual((result.returncode, result.stdout), (code, ""), (harness, event))
+                self.assertIn(f"expects zdack 0.0.1, but the zdack on the PATH is {INSTALLED}", result.stderr)
+                self.assertIn("update the zdack binary or the zdack plugin", result.stderr)
+        self.assertEqual(self.p.cargo_calls(), [])  # nothing ran
+
+    def test_another_version_is_silent_outside_a_zdack_project(self) -> None:
+        (self.p.root / "zdack.toml").unlink()
+        for event in EVENTS:
+            result = self.p.run_raw("claude", event, tool("Edit", file_path=self.logic), flags=("--expect-version", "0.0.1"))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), event)
+
+    def test_a_missing_version_is_a_usage_error(self) -> None:
+        result = self.p.run_raw("claude", "stop", flags=("--expect-version",))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage", result.stderr)
 
 
 class Guard(Base):
@@ -278,6 +332,10 @@ class Guard(Base):
         cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: crates/server-core/src/spec.rs\n@@\n-// P1\n+// P2\n*** End Patch\nEOF"
         self.assertIsNotNone(self.p.run("codex", "pre-tool", tool("shell", command=["bash", "-lc", cmd])))
 
+    def test_a_command_object_is_read_in_the_order_sent(self) -> None:
+        out = self.p.run("claude", "pre-tool", tool("Bash", command={"z": "rm", "a": "spec.rs"}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+
     def test_the_hook_state_is_never_writable(self) -> None:
         state = str(self.p.data / "zdack-state-s1.json")
         out = self.p.run("claude", "pre-tool", tool("Write", file_path=state, content="{}"))
@@ -312,7 +370,11 @@ class Approval(Base):
     def test_stop_lets_a_turn_end_that_waits_for_approval(self) -> None:
         self.p.green(False)
         self.p.run("opencode", "pre-tool", {**self.edit(), "tool_name": "edit"})
-        self.assertIsNone(self.p.run("opencode", "stop"))
+        out = self.p.run("opencode", "stop")
+        if CLI:  # the turn ends, but the user is told that verify is red
+            self.assertIn("waits for your approval", out["message"])
+        else:
+            self.assertIsNone(out)
         self.assertEqual(self.p.run("opencode", "stop")["continue"][:6], "zdack:")
 
     def test_gemini_round_trip(self) -> None:
@@ -417,6 +479,10 @@ class Stop(Base):
         self.assertIn("still red", self.p.run("vibe", "stop")["system_message"])
         self.assertIn("still red", self.p.run("opencode", "stop", {"session_id": "o"})["message"])
 
+    def test_state_keeps_the_order_written(self) -> None:
+        self.assertIsNone(self.p.run("claude", "stop"))
+        self.assertEqual(list(json.loads((self.p.data / "zdack-state-s1.json").read_text())), ["green", "blocks"])
+
     def test_green_is_remembered_until_a_file_changes(self) -> None:
         self.assertIsNone(self.p.run("claude", "stop"))
         self.p.green(False)
@@ -485,6 +551,7 @@ class Copilot(Base):
         self.assertEqual((result.returncode, result.stdout), (2, ""))  # exit 2: Copilot shows stderr as a warning
         self.assertIn("still red", result.stderr)
 
+    @unittest.skipIf(CLI, "the Python engine fails open; the zdack CLI denies (FailClosed)")
     def test_a_crash_never_denies_a_tool_call(self) -> None:
         # Copilot CLI denies the tool call when a pre-tool hook exits with anything but 0 or 2.
         for session in ("c1", "s1"):
@@ -494,6 +561,193 @@ class Copilot(Base):
         self.assertIn("failed", result.stderr)
         # Other harnesses ignore a failing hook, so they keep the conventional exit code.
         self.assertEqual(self.p.run_raw("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2")).returncode, 1)
+
+
+def decision(harness: str, out: dict) -> str:
+    """The pre-tool decision in each protocol."""
+    if harness in ("claude", "codex"):
+        return out["hookSpecificOutput"]["permissionDecision"]
+    return out["permissionDecision"] if harness == "copilot" else out["decision"]
+
+
+@unittest.skipUnless(CLI, "where the zdack CLI is stricter than the Python engine (set ZDACK_ENGINE)")
+class FailClosed(Base):
+    """What the Python engine lets through (or crashes on), the zdack CLI refuses or still checks."""
+
+    def payload(self, content: str) -> str:
+        """A Write of spec.rs whose content is raw JSON text that serde_json rejects."""
+        return '{"cwd": %s, "session_id": "s1", "tool_name": "Write", "tool_input": {"file_path": %s, "content": "x", "extra": %s}}' % (
+            json.dumps(str(self.p.root)), json.dumps(self.spec), content)
+
+    def test_a_payload_that_cannot_be_read_is_denied(self) -> None:
+        for raw in ('"\\ud800"', "[" * 200 + "]" * 200, "NaN"):
+            for harness in HARNESSES:
+                result = self.p.run_raw(harness, "pre-tool", self.payload(raw))
+                self.assertEqual(result.returncode, 0, (harness, raw, result.stderr))
+                out = json.loads(result.stdout)
+                self.assertEqual(decision(harness, out), "deny", (harness, raw))
+                self.assertIn("could not check this call", json.dumps(out))
+        # The other events read it as an empty payload, as before.
+        self.assertEqual(self.p.run_raw("claude", "post-tool", self.payload("NaN")).returncode, 0)
+
+    def test_copilot_arguments_that_cannot_be_read_are_denied(self) -> None:
+        args = '{"path": %s, "old_str": "P1", "new_str": "P2\\ud800"}' % json.dumps(self.spec)
+        out = self.p.run("copilot", "pre-tool", {"sessionId": "c1", "toolName": "edit", "toolArgs": args})
+        self.assertEqual(out["permissionDecision"], "deny")
+
+    def test_a_crash_denies_the_tool_call(self) -> None:
+        for session in ("c1", "s1"):
+            (self.p.data / f"zdack-state-{session}.json").mkdir(parents=True)  # State.save() will fail
+        out = self.p.run("copilot", "pre-tool", copilot("edit", path=self.spec, old_str="P1", new_str="P2"))
+        self.assertEqual(out["permissionDecision"], "deny")
+        out = self.p.run("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_state_directory_that_is_a_file(self) -> None:
+        self.p.data.write_text("")
+        out = self.p.run("gemini", "pre-tool", tool("write_file", file_path=self.spec, content=""))
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("failed", out["reason"])
+        self.p.green(False)
+        self.assertIn("ended without scripts/verify.sh", self.p.run("claude", "stop")["systemMessage"])
+        result = self.p.run_raw("copilot", "stop", {"sessionId": "c1"})
+        self.assertEqual(result.returncode, 2)  # Copilot shows stderr as a warning
+        self.assertIn("ended without scripts/verify.sh", result.stderr)
+
+    def test_other_spellings_of_protected_files(self) -> None:
+        src = self.p.root / "crates/server-core/src"
+        cases = [
+            tool("Write", file_path=str(src / "Spec.rs"), content=""),
+            tool("Write", file_path=str(self.p.root / "ZDACK.toml"), content=""),
+            tool("Write", file_path=str(self.p.root / "Scripts/Verify.sh"), content=""),
+            tool("Bash", command="rm crates/server-core/src/SPEC.rs"),
+        ]
+        for payload in cases:
+            out = self.p.run("claude", "pre-tool", payload)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", payload)
+
+    def ask(self, payload: dict) -> None:
+        out = self.p.run("claude", "pre-tool", payload)
+        self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", payload)
+
+    def test_the_dev_shell_and_the_tools_configs_are_rule_files(self) -> None:
+        for rel in (
+            "flake.nix", "flake.lock", "shell.nix", "devbox.json", "mise.toml", ".tool-versions",
+            ".cargo/config.toml", ".cargo/config", ".clippy.toml", ".rustfmt.toml", ".deny.toml",
+            "rust-toolchain", "crates/server-core/clippy.toml",
+        ):
+            self.ask(tool("Write", file_path=str(self.p.root / rel), content=""))
+        self.ask(tool("Bash", command="echo '[build]' > .cargo/config.toml"))
+
+    def test_names_a_case_insensitive_file_system_folds(self) -> None:
+        self.ask(tool("Write", file_path=str(self.p.root / "crates/server-core/src/\u017fpec.rs"), content=""))
+        self.ask(tool("Write", file_path=str(self.p.root / "ru\ufb06fmt.toml"), content=""))
+        self.ask(tool("Bash", command="echo x > ru\ufb06fmt.toml"))
+
+    def test_another_path_to_the_project_is_inside_it(self) -> None:
+        # Where the file system has one: a macOS firmlink, a case-insensitive spelling (ſ is s).
+        root = os.path.realpath(self.p.root)
+        aliases = [a for a in ("/System/Volumes/Data" + root, root.replace("s", "\u017f", 1)) if a != root and os.path.exists(a)]
+        for alias in aliases:
+            self.assertTrue(os.path.samefile(alias, root), alias)
+            self.ask(tool("Write", file_path=alias + "/crates/server-core/src/spec.rs", content=""))
+
+    def test_a_new_cargo_toml_must_inherit_the_workspace_lints(self) -> None:
+        self.ask(tool("Write", file_path=str(self.p.root / "crates/loose/Cargo.toml"), content='[package]\nname = "loose"\n'))
+
+    def test_stop_while_an_approval_is_pending_still_reports_red(self) -> None:
+        self.p.green(False)
+        self.p.run("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2"))
+        self.assertIn("waits for your approval", self.p.run("codex", "stop")["systemMessage"])
+        self.assertEqual(self.p.run("codex", "stop")["decision"], "block")  # the next turn blocks again
+
+    def test_stop_without_verify_sh_says_so(self) -> None:
+        (self.p.root / "scripts/verify.sh").unlink()
+        self.assertIn("scripts/verify.sh is missing", self.p.run("claude", "stop")["systemMessage"])
+
+    def test_the_web_shells_files_rerun_the_gate(self) -> None:
+        main = self.p.root / "apps/web/src/main.ts"
+        main.parent.mkdir(parents=True)
+        main.write_text("ok\n")
+        self.assertIsNone(self.p.run("claude", "stop"))
+        self.p.green(False)
+        main.write_text("bad\n")
+        self.assertEqual(self.p.run("claude", "stop")["decision"], "block")
+
+    def test_links_count_by_their_target_and_loops_resolve(self) -> None:
+        src = self.p.root / "crates/server-core/src"
+        (src / "alias.rs").symlink_to("spec.rs")
+        (self.p.root / "loop").symlink_to("loop")
+        for path in (str(src / "alias.rs"), str(self.p.root / "loop/../crates/server-core/src/spec.rs")):
+            out = self.p.run("claude", "pre-tool", tool("Write", file_path=path, content=""))
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", path)
+
+    def test_stop_still_checks_with_a_dangling_link_or_bytes_that_are_not_utf8(self) -> None:
+        (self.p.root / "crates/server-core/src/gone.rs").symlink_to("missing.rs")
+        (self.p.root / "scripts/verify.sh").write_text("printf 'bad \\377 byte\\n'; exit 1\n")
+        out = self.p.run("claude", "stop")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("bad \ufffd byte", out["reason"])
+
+
+@unittest.skipUnless(CLI, "verify and doctor are commands of the zdack CLI (set ZDACK_ENGINE)")
+class Commands(Base):
+    """`zdack verify` and `zdack doctor`, run in the project through its dev shell."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        shell = self.p.bin / "devshell"
+        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\nexec "$@"\n')
+        shell.chmod(0o755)
+        (self.p.root / "zdack.toml").write_text(f'[zdack]\nversion = "{INSTALLED}"\ndev-shell = ["devshell"]\n')
+        (self.p.root / "scripts/verify.sh").write_text('echo "verify $*"; exit 3\n')
+        # cargo and its subcommands: each one present unless named in $ZDACK_TEST_MISSING.
+        (self.p.bin / "cargo").write_text(
+            '#!/bin/sh\ncase " $ZDACK_TEST_MISSING " in *" ${1#--} "*) exit 1;; esac\necho "cargo-$1 1.0"\n'
+        )
+        tool_stub = self.p.bin / "wasm-tools"
+        tool_stub.write_text('#!/bin/sh\necho "$(basename "$0") 1.0"\n')
+        tool_stub.chmod(0o755)
+
+    def zdack(self, *args: str, cwd: Path | None = None, missing: str = "") -> subprocess.CompletedProcess:
+        env = {
+            **os.environ,
+            "PATH": f"{self.p.bin}{os.pathsep}{os.environ['PATH']}",
+            "ZDACK_TEST_LOG": str(self.p.bin / "log"),
+            "ZDACK_TEST_MISSING": missing,
+        }
+        return subprocess.run([CLI, *args], capture_output=True, text=True, env=env, cwd=cwd or self.p.root / "crates", check=False)
+
+    def test_verify_runs_in_the_dev_shell_with_the_arguments_and_exit_code(self) -> None:
+        result = self.zdack("verify", "--quick", "a b")
+        self.assertEqual((result.returncode, result.stdout), (3, "verify --quick a b\n"), result.stderr)
+        self.assertEqual(self.p.cargo_calls(), ["devshell bash scripts/verify.sh --quick a b"])
+
+    def test_verify_outside_a_project_is_a_usage_error(self) -> None:
+        (self.p.root / "zdack.toml").unlink()
+        result = self.zdack("verify")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not a zdack project", result.stderr)
+
+    def test_doctor_counts_only_what_the_everyday_checks_need(self) -> None:
+        result = self.zdack("doctor", missing="mutants nextest kani")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("cargo-mutants", result.stdout)
+        self.assertNotIn("pnpm", result.stdout)  # no web shell, no web tools
+        self.assertTrue(self.p.cargo_calls()[0].startswith("devshell bash -c"), self.p.cargo_calls())
+        result = self.zdack("doctor", missing="version")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("cargo          missing", result.stdout)
+
+    def test_doctor_lists_the_web_tools_for_a_web_shell(self) -> None:
+        (self.p.root / "apps/web").mkdir(parents=True)
+        self.assertIn("pnpm", self.zdack("doctor").stdout)
+
+    def test_doctor_refuses_a_project_newer_than_the_binary(self) -> None:
+        (self.p.root / "zdack.toml").write_text('[zdack]\nversion = "999.0.0"\n')
+        result = self.zdack("doctor")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("newer than this binary", result.stdout)
 
 
 if __name__ == "__main__":
