@@ -1,8 +1,13 @@
-//! # bindings – the bridge between `app-core` and native UI shells
+//! # bindings – the bridge between `app-core` and UI shells
 //!
-//! `UniFFI` generates Kotlin (Android) and Swift (iOS) code from the types below.
-//! This crate is part of the SHELL: it holds the current model in a mutex and translates
-//! between plain FFI records and the core's strict types. It makes no decisions.
+//! Two front ends over the same types and the same translation:
+//! - feature `uniffi` (default): `UniFFI` generates Kotlin (Android) and Swift (iOS) from the
+//!   types below; [`App`] holds the model in a mutex.
+//! - feature `web`: `wasm-bindgen` exports `web::WebApp` to JavaScript, and `tsify` emits the
+//!   same types as TypeScript (`references/shell-web.md`).
+//!
+//! This crate is part of the SHELL: it translates between plain records and the core's strict
+//! types. It makes no decisions.
 //!
 //! The protocol is always the same:
 //!   1. the UI sends a `UiEvent` to `App::dispatch`
@@ -14,14 +19,25 @@ use app_core::{
 };
 use domain::{IdempotencyKey, Title, TitleError, TodoId, Untrusted};
 use std::fmt;
+#[cfg(feature = "uniffi")]
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
+
+#[cfg(feature = "web")]
+pub mod web;
 
 // ─────────────── FFI types (plain data) ───────────────
 
 /// One row of the list.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
 pub struct TodoRow {
     /// Pass back in `CompletePressed` (ticked) or `ReopenPressed` (unticked).
     pub id: u32,
@@ -34,7 +50,12 @@ pub struct TodoRow {
 }
 
 /// Why the draft cannot be submitted.
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify)
+)]
 pub enum TitleProblem {
     /// Empty or whitespace only.
     Empty,
@@ -43,7 +64,12 @@ pub enum TitleProblem {
 }
 
 /// Why a call failed.
-#[derive(Debug, Clone, Copy, uniffi::Enum)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify)
+)]
 pub enum Failure {
     /// No connection or timeout.
     Network,
@@ -60,7 +86,13 @@ pub enum Failure {
 }
 
 /// Everything the UI needs to draw. Nothing it could misuse.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
 pub struct Screen {
     /// Rows.
     pub items: Vec<TodoRow>,
@@ -77,10 +109,17 @@ pub struct Screen {
 }
 
 /// An HTTP call to perform.
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(tag = "type")
+)]
 pub enum Call {
     /// `GET /todos`
     ListTodos,
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// `POST /todos` with header `Idempotency-Key`.
     CreateTodo {
         /// Valid title.
@@ -88,6 +127,7 @@ pub enum Call {
         /// Send as `Idempotency-Key` header.
         idempotency_key: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// `POST /todos/{id}/complete` with header `Idempotency-Key`.
     CompleteTodo {
         /// Target.
@@ -95,6 +135,7 @@ pub enum Call {
         /// Send as `Idempotency-Key` header.
         idempotency_key: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// `POST /todos/{id}/reopen` with header `Idempotency-Key`.
     ReopenTodo {
         /// Target.
@@ -105,16 +146,29 @@ pub enum Call {
 }
 
 /// An effect the UI must execute, then answer with `UiEvent::HttpDone { request_id, .. }`.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
 pub struct HttpEffect {
     /// Echo this back.
+    #[cfg_attr(feature = "web", tsify(type = "bigint"))]
     pub request_id: u64,
     /// What to call.
     pub call: Call,
 }
 
 /// A todo as received from the server (not yet validated).
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
 pub struct ServerTodo {
     /// ID.
     pub id: u32,
@@ -125,7 +179,13 @@ pub struct ServerTodo {
 }
 
 /// The result of an HTTP call.
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(tag = "type")
+)]
 pub enum CallResult {
     /// Body of `GET /todos`.
     Todos {
@@ -146,7 +206,13 @@ pub enum CallResult {
 }
 
 /// Everything the UI can report.
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(tag = "type")
+)]
 pub enum UiEvent {
     /// Screen opened.
     Started,
@@ -157,11 +223,13 @@ pub enum UiEvent {
         /// Current text.
         text: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// "Add" pressed. Pass a fresh random UUID per press.
     SubmitPressed {
         /// Fresh UUID.
         idempotency_key: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// Checkbox ticked. Pass a fresh random UUID per press.
     CompletePressed {
         /// Target.
@@ -169,6 +237,7 @@ pub enum UiEvent {
         /// Fresh UUID.
         idempotency_key: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// Checkbox unticked. Pass a fresh random UUID per press.
     ReopenPressed {
         /// Target.
@@ -176,9 +245,11 @@ pub enum UiEvent {
         /// Fresh UUID.
         idempotency_key: String,
     },
+    #[cfg_attr(feature = "web", serde(rename_all = "camelCase"))]
     /// An effect finished.
     HttpDone {
         /// From the effect.
+        #[cfg_attr(feature = "web", tsify(type = "bigint"))]
         request_id: u64,
         /// What happened.
         result: CallResult,
@@ -186,7 +257,13 @@ pub enum UiEvent {
 }
 
 /// The answer to every event.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[cfg_attr(
+    feature = "web",
+    derive(serde::Serialize, serde::Deserialize, tsify::Tsify),
+    serde(rename_all = "camelCase")
+)]
 pub struct Update {
     /// Draw this.
     pub screen: Screen,
@@ -195,7 +272,8 @@ pub struct Update {
 }
 
 /// Errors in what the UI sent (programming errors in the shell, not user errors).
-#[derive(Debug, Clone, Copy, uniffi::Error)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Error))]
 pub enum BridgeError {
     /// The idempotency key is not a UUID / 32 hex digits.
     MalformedKey,
@@ -213,12 +291,37 @@ impl std::error::Error for BridgeError {}
 
 // ─────────────── The app object ───────────────
 
-/// One running app. Create once per screen/process and send it every event.
-#[derive(Debug, uniffi::Object)]
-pub struct App {
-    model: Mutex<Model>,
+/// The model and the protocol, without FFI. Each front end wraps one.
+#[derive(Debug, Default)]
+struct Bridge {
+    model: Model,
 }
 
+impl Bridge {
+    /// Feeds one event into the core. A malformed event changes nothing.
+    fn dispatch(&mut self, event: UiEvent) -> Result<Update, BridgeError> {
+        let event = to_core_event(event)?;
+        let (next, effects) = app_core::update(std::mem::take(&mut self.model), &event);
+        self.model = next;
+        Ok(Update {
+            screen: self.screen(),
+            effects: effects.iter().map(to_effect).collect(),
+        })
+    }
+
+    fn screen(&self) -> Screen {
+        to_screen(&app_core::view(&self.model))
+    }
+}
+
+/// One running app. Create once per screen/process and send it every event.
+#[cfg(feature = "uniffi")]
+#[derive(Debug, uniffi::Object)]
+pub struct App {
+    bridge: Mutex<Bridge>,
+}
+
+#[cfg(feature = "uniffi")]
 #[uniffi::export]
 impl App {
     /// A fresh app. Send `UiEvent::Started` next.
@@ -226,7 +329,7 @@ impl App {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            model: Mutex::new(Model::default()),
+            bridge: Mutex::new(Bridge::default()),
         })
     }
 
@@ -235,21 +338,19 @@ impl App {
     /// # Errors
     /// [`BridgeError::MalformedKey`] if the UI passed a malformed idempotency key.
     pub fn dispatch(&self, event: UiEvent) -> Result<Update, BridgeError> {
-        let event = to_core_event(event)?;
-        let mut model = self.model.lock().unwrap_or_else(PoisonError::into_inner);
-        let (next, effects) = app_core::update(std::mem::take(&mut *model), &event);
-        *model = next;
-        Ok(Update {
-            screen: to_screen(&app_core::view(&model)),
-            effects: effects.iter().map(to_effect).collect(),
-        })
+        self.bridge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dispatch(event)
     }
 
     /// The current screen, e.g. after a configuration change.
     #[must_use]
     pub fn screen(&self) -> Screen {
-        let model = self.model.lock().unwrap_or_else(PoisonError::into_inner);
-        to_screen(&app_core::view(&model))
+        self.bridge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .screen()
     }
 }
 
@@ -401,7 +502,7 @@ mod tests {
 
     #[test]
     fn full_round_trip_through_the_bridge() {
-        let app = App::new();
+        let mut app = Bridge::default();
         let start = app.dispatch(UiEvent::Started).unwrap();
         assert!(start.screen.loading, "start shows a spinner");
         let [
@@ -461,7 +562,7 @@ mod tests {
 
     #[test]
     fn invalid_server_data_becomes_a_protocol_failure() {
-        let app = App::new();
+        let mut app = Bridge::default();
         let start = app.dispatch(UiEvent::Started).unwrap();
         let id = start.effects.first().map(|e| e.request_id).unwrap();
         let update = app
@@ -485,7 +586,7 @@ mod tests {
 
     #[test]
     fn malformed_keys_are_rejected_at_the_bridge() {
-        let app = App::new();
+        let mut app = Bridge::default();
         assert!(
             matches!(
                 app.dispatch(UiEvent::SubmitPressed {

@@ -13,13 +13,13 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 - **A Rust core per side** (`server-core`, `app-core`): pure, total state machines with no I/O, no panics and no runtime dependencies. Every read and every write goes through the core (complete mediation): a shell cannot construct an event, change the state or read it, and queries are core functions with their own spec properties. Decision and commit are atomic by construction: the state lives in a core-owned ledger, `decide` only ever sees `&State`, and a decision can be committed only by the transaction it was made in; the persisted journal comes back only through a restore that decides every entry again. The request log is replayable: every line holds what the core received and answered, as data, and `server-shell replay` reruns it through the same commit path and stops at the first line the core decides differently; `--emit-test` turns that line into a core test.
 - **A specification per core** (`spec.rs`): invariants (I), safety (P), progress (F), frame (U: every step changes only what it names, nothing else) and noninterference (N: what one user is told never depends on another user's data, compared over two runs; every flow that remains is a named declassification, D) as executable predicates. A model checker visits every reachable state of a small world, and a *teeth test* proves that the spec rejects deliberately broken implementations. The spec itself is checked too: a property whose premise never holds in that world (vacuous) fails the check, every kind of input must reach every kind of outcome the spec does not rule out, and a catalogue shows you the shortest trace to every outcome and asks you, yes or no, about behaviour the spec allows that you may not have meant.
 - **A shared vocabulary** (`domain`): `Untrusted<T>`, `Secret<T>`, one ID type per entity, `NonEmpty<T>`, `Cents`, `IdempotencyKey`, all with property tests and compile-fail tests.
-- **Thin shells:** an axum HTTP server, and a UniFFI bridge with a Kotlin/Compose Android shell that only renders the `Screen` the core returns and executes the effects it asks for.
+- **Thin shells:** an axum HTTP server, and one bridge for two UI shells that only render the `Screen` the core returns and execute the effects it asks for: Kotlin/Compose on Android (UniFFI), and TypeScript/React on the web, where the same `app-core` runs as WebAssembly and the TypeScript compiles against types generated from Rust. The web shell is checked with the strictest TypeScript settings, typescript-eslint's strictest rules (with teeth), a Content Security Policy with Trusted Types, and browser tests against the real server and both cores.
 - **Strict tooling:** a lint set that forbids panics, unchecked arithmetic, `as` casts, wildcard matches and `#[allow]`; cargo-deny; Kani harnesses; mutation testing; one `scripts/verify.sh` as the Definition of Done.
 - **Hooks that enforce it** in every supported agent (see below).
 
 ## Install
 
-Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
+Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
 **Claude Code**
 
@@ -93,7 +93,7 @@ All hooks are silent outside repositories with a `zdack.toml`.
 |---|---|
 | Session start | Injects the compact rule set, and one line when the project's zdack version differs from the installed one (older: run `/zdack:upgrade`; newer: update zdack) |
 | Spec protection | Any edit to a `spec.rs` needs your approval, including edits through shell commands and patches |
-| Rule protection | Edits to `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of any `Cargo.toml` need your approval |
+| Rule protection | Edits to `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of any `Cargo.toml` need your approval, and in a web shell edits to `tsconfig.json`, `eslint.config.js`, `vite.config.ts` (its Content Security Policy), `playwright.config.ts`, `pnpm-workspace.yaml` and the lint teeth in `teeth/` |
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
 | Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
 
@@ -154,7 +154,7 @@ python3 tests/e2e/run.py                     # the real agent CLIs against a scr
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
-With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` standard library, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
@@ -179,6 +179,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
+- The web shell is compiled, linted and tested in a browser by `verify.sh`, but React, the browser and the page's layout and accessibility are not proven. Its Content Security Policy comes as a meta tag on the built page; the server that serves the page in production has to send it as a header (with `frame-ancestors`), which the template does not do. The browser tests run Chromium only.
 - The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim and the completed todo in `server-core`, and the request counter in `app-core`, fourteen harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
 - "The core imports nothing" is a fact about one WebAssembly build of the core, covering the code its probe's exports reach (every entry point the shells use, kept in step by hand; the core crates themselves are checked against `zdack.toml`). It shows that this code has no way to call the outside; it says nothing about the native build the shells link, about the shells, or about what the core computes.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach. Vacuity and coverage are bounded the same way, and the catalogue's lenses find only the kinds of surprise they look for.
@@ -187,7 +188,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 
 ## Roadmap
 
-`/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), a TypeScript/React and a Leptos web profile via WebAssembly, a `cargo zdack` CLI, and a with/without benchmark.
+`/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), client event logs that `/zdack:incident` can replay through `app-core`, a Leptos web profile, a `cargo zdack` CLI, and a with/without benchmark.
 
 ## License
 

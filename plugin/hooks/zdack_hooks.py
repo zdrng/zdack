@@ -64,9 +64,15 @@ RULE_FILES = {
     ".cargo/mutants.toml",
     "scripts/verify.sh",
 }
+# A TypeScript shell's rules, wherever the shell lives: the compiler's and the linter's settings,
+# the rules' teeth, the page's Content Security Policy (vite.config.ts), the browser tests'
+# settings and the dependency policy (references/shell-web.md).
+WEB_RULE_NAMES = {"tsconfig.json", "eslint.config.js", "vite.config.ts", "playwright.config.ts", "pnpm-workspace.yaml"}
+TEETH_DIR = "teeth"
 PROTECTED = (
     r"(spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain\.toml"
-    r"|mutants\.toml|verify\.sh|Cargo\.toml|" + STATE_PREFIX + r")"
+    r"|mutants\.toml|verify\.sh|Cargo\.toml|tsconfig\.json|eslint\.config\.js|vite\.config\.ts"
+    r"|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|" + STATE_PREFIX + r")"
 )
 # Shell commands that WRITE to a protected file. Reading or running them is fine.
 SHELL_WRITES = [
@@ -501,7 +507,7 @@ def violations(root: Path, action: Action) -> tuple[list[str], bool]:
             continue
         if name == "spec.rs":
             found.append(SPEC.format(file=rel))
-        elif rel in RULE_FILES:
+        elif rel in RULE_FILES or name in WEB_RULE_NAMES or TEETH_DIR in Path(rel).parent.parts:
             found.append(RULE.format(file=rel))
         elif name == "Cargo.toml":
             is_new = not Path(change.path).exists()

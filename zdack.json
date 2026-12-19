@@ -6,7 +6,7 @@
   "author": "zdrng",
   "license": "MIT",
   "repository": "https://github.com/zdrng/zdack",
-  "keywords": ["rust", "formal-verification", "correct-by-construction", "kani", "model-checking", "uniffi", "kotlin", "compose"],
+  "keywords": ["rust", "formal-verification", "correct-by-construction", "kani", "model-checking", "uniffi", "kotlin", "compose", "typescript", "react", "webassembly"],
   "commands": {
     "spec": "Specification first: approved I/P/F/U properties, questions answered, types, red checks, teeth test",
     "feature": "Turn the red checks green: core, then shell, then bridge",

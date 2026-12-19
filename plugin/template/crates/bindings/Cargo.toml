@@ -5,16 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 publish = false
-description = "UniFFI bridge: exposes app-core to Kotlin (Android) and Swift (iOS). Part of the shell, not the core."
+description = "The bridge: exposes app-core to Kotlin and Swift (UniFFI) and to TypeScript (wasm-bindgen). Part of the shell, not the core."
 
 [lib]
 crate-type = ["cdylib", "lib"]
 name = "zdack_app"
 
+[features]
+default = ["uniffi"]
+# Kotlin (Android) and Swift (iOS).
+uniffi = ["dep:uniffi"]
+# TypeScript: build for wasm32-unknown-unknown with --no-default-features --features web.
+web = ["dep:wasm-bindgen", "dep:serde", "dep:serde-wasm-bindgen", "dep:tsify"]
+
 [dependencies]
 app-core = { path = "../app-core" }
 domain = { path = "../domain" }
-uniffi = "0.33"
+uniffi = { version = "0.33", optional = true }
+# Exactly the version of the dev shell's wasm-bindgen-cli (flake.nix): the two must match.
+wasm-bindgen = { version = "=0.2.130", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+tsify = { version = "0.5", default-features = false, features = ["js"], optional = true }
 
 [lints]
 workspace = true

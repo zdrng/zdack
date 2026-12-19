@@ -211,6 +211,16 @@ class Guard(Base):
             out = self.p.run("claude", "pre-tool", payload)
             self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", payload)
 
+    def test_web_shell_rules_need_approval(self) -> None:
+        web = self.p.root / "apps/web"
+        for rel in ("tsconfig.json", "eslint.config.js", "vite.config.ts", "playwright.config.ts", "pnpm-workspace.yaml", "teeth/violations.tsx"):
+            out = self.p.run("claude", "pre-tool", tool("Write", file_path=str(web / rel), content=""))
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", rel)
+        out = self.p.run("claude", "pre-tool", tool("Bash", command="sed -i s/error/off/ apps/web/eslint.config.js"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        for rel in ("src/App.tsx", "src/effects.ts", "e2e/todos.spec.ts"):
+            self.assertIsNone(self.p.run("claude", "pre-tool", tool("Write", file_path=str(web / rel), content="")), rel)
+
     def test_gemini_denies_with_the_approval_instruction(self) -> None:
         out = self.p.run("gemini", "pre-tool", tool("replace", file_path=self.spec, old_string="P1", new_string="P2"))
         self.assertEqual(out["decision"], "deny")

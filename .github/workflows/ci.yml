@@ -42,12 +42,15 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.local/share/pnpm/store
             template/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock', 'template/apps/web/pnpm-lock.yaml') }}
           restore-keys: cargo-${{ runner.os }}-
       # Normal mode: formatting, lints, core purity, the core as a WebAssembly module with zero
       # imports (the shell's rustc, lld and wasm-tools), tests, docs, bridge and supply chain
-      # (cargo-deny). Kani is not in nixpkgs and not installed here; verify.sh reports it as
+      # (cargo-deny), and the web shell: types, lints, build and browser tests (Node, pnpm,
+      # wasm-bindgen-cli and Playwright's browsers come from the dev shell too).
+      # Kani is not in nixpkgs and not installed here; verify.sh reports it as
       # skipped (it is mandatory only with --full).
       - name: Definition of Done
         working-directory: template

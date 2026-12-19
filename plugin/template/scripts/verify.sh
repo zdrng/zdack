@@ -339,6 +339,43 @@ fi
 step "Tests: unit, property, model checking, spec teeth, compile-fail"
 cargo test --workspace --release
 
+# ── Web shell (apps/web; references/shell-web.md) ──
+# The TypeScript shell compiles against the declarations generated from the bridge, so a protocol
+# change it does not follow (a new event, effect or failure) is a type error, and an unhandled
+# variant a lint error. Every mode checks types and lints; normal and --full also build the page
+# and run the browser tests against the real server and cores. Missing tools are an error, never
+# a skip. The teeth: every rule the shell relies on must report its line in apps/web/teeth.
+web() { (cd apps/web && "$@"); }
+if [[ -d apps/web ]]; then
+  step "Web shell: types and lints"
+  for tool in node pnpm wasm-bindgen; do
+    command -v "$tool" >/dev/null || fail "$tool missing: the zdack dev shell (nix develop) has it; otherwise references/shell-web.md, \"Tools\""
+  done
+  web pnpm install --frozen-lockfile --prefer-offline --silent \
+    || fail "pnpm install failed: pnpm-lock.yaml does not match package.json, or a package is not available"
+  bash apps/web/scripts/bridge.sh
+  web pnpm -s typecheck || fail "the TypeScript type check failed (above)"
+  web pnpm -s lint || fail "ESLint failed (above)"
+  report=$(mktemp)
+  web pnpm exec eslint --no-ignore --format json teeth >"$report" || true
+  missed=$(python3 - "$report" <<'PY'
+import json, pathlib, re, sys
+report = json.load(open(sys.argv[1]))
+out = [] if report else ["no teeth file was linted"]
+for f in report:
+    lines = pathlib.Path(f["filePath"]).read_text().splitlines()
+    want = {(n + 2, m.group(1)) for n, l in enumerate(lines) for m in [re.search(r"//\s*teeth:\s*(\S+)", l)] if m}
+    got = {(m["line"], m.get("ruleId")) for m in f["messages"]}
+    out += [f"{f['filePath']}:{l}: {r} did not report this line" for l, r in sorted(want - got)]
+    out += [f"{f['filePath']}:{l}: unexpected {r}" for l, r in sorted(got - want, key=str)]
+print("\n".join(out))
+PY
+)
+  rm -f "$report"
+  [[ -z "$missed" ]] || { sed 's/^/      /' <<<"$missed"; fail "the web shell's lint rules lost their teeth (above): a rule the shell relies on is off or no longer reports"; }
+  echo "  ✓ types, lints, and the rules' teeth"
+fi
+
 [[ "$MODE" == "--quick" ]] && { printf '\n\033[32m✓ Quick checks green.\033[0m\n'; exit 0; }
 
 step "Documentation"
@@ -355,6 +392,14 @@ if [[ -d crates/bindings ]]; then
   [[ -s "$out/uniffi/zdack_app/zdack_app.kt" ]] || fail "Kotlin bindings were not generated"
   rm -rf "$out"
   echo "  ✓ Kotlin bindings"
+fi
+
+if [[ -d apps/web ]]; then
+  step "Web shell: build and browser tests"
+  web pnpm -s build >/dev/null || fail "the web build failed"
+  grep -q 'http-equiv="Content-Security-Policy"' apps/web/dist/index.html \
+    || fail "the built page has no Content Security Policy (vite.config.ts, plugin zdack-csp)"
+  web pnpm -s e2e || fail "the browser tests failed (above); ports 3000 and 4173 must be free"
 fi
 
 step "Supply chain (cargo-deny)"

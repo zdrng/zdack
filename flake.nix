@@ -50,6 +50,15 @@
                 # module's imports and exports.
                 lld
                 wasm-tools
+                # Web shell (apps/web): the bridge as WebAssembly with its TypeScript types, and the
+                # TypeScript app. wasm-bindgen-cli must be the exact version of the `wasm-bindgen`
+                # crate (`=0.2.130` in crates/bindings/Cargo.toml); bump both together.
+                wasm-bindgen-cli_0_2_130
+                nodejs_24
+                pnpm
+                # Browser tests: Playwright's browsers from nixpkgs, so @playwright/test in
+                # apps/web/package.json must be this version exactly (playwright-driver.version).
+                playwright-driver.browsers
                 # Hook engine, its tests and scripts/build.py (the hooks need python3 >= 3.9).
                 python3
                 # Runs the hook tests on Python 3.9, the minimum the README promises (nixpkgs no
@@ -65,6 +74,9 @@
               ];
 
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+            PLAYWRIGHT_VERSION = pkgs.playwright-driver.version;
           };
         }
       );

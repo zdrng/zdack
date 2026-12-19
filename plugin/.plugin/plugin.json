@@ -15,7 +15,10 @@
     "model-checking",
     "uniffi",
     "kotlin",
-    "compose"
+    "compose",
+    "typescript",
+    "react",
+    "webassembly"
   ],
   "skills": "skills/",
   "hooks": "hooks/copilot-hooks.json"

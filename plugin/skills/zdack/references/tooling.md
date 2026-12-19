@@ -124,9 +124,9 @@ The rule and the way to close a gap are in `patterns.md`, section 18; the comman
 | **UniFFI** (0.33) | Generates Kotlin/Swift bindings from Rust types. Used by Mozilla in Firefox for Android/iOS. MPL-2.0. |
 | **cargo-ndk** | Builds the bridge for Android ABIs into `jniLibs`. |
 | **Gobley** / Ubique `uniffi-kotlin-multiplatform-bindings` | UniFFI for Kotlin Multiplatform (Android + iOS from Kotlin). |
-| **wasm-bindgen** + **tsify** | Web shell: `app-core` as WebAssembly with TypeScript types (zdack v2 profile). |
+| **wasm-bindgen** + **tsify** | Web shell: the bridge (`bindings`, feature `web`) as WebAssembly, its types as TypeScript (`references/shell-web.md`). The crate and the CLI must be the same version. |
 | **detekt**, **Konsist** | Kotlin lints and architecture tests (as unit tests). |
-| **typescript-eslint** (`strict-type-checked`), branded types (Zod 4, Valibot, Effect, ArkType) | TypeScript shells (v2 profile). |
+| **TypeScript** (strictest flags) + **typescript-eslint** (`strictTypeChecked`), **Playwright** | Web shell: types and lints with teeth, browser tests against the built page, the real server and both cores (`references/shell-web.md`). |
 
 ## G. Supply chain
 

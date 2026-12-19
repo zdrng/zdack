@@ -49,7 +49,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 META = json.loads((ROOT / "zdack.json").read_text(encoding="utf-8"))
 NAME = META["name"]
-SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_modules", "__pycache__", ".git"}
+SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_modules", "__pycache__", ".git",
+        "dist", "test-results", "playwright-report"}
+# Generated inside the template (apps/web/.gitignore): never copied, wherever a build left it.
+SKIP_PATHS = {Path("apps/web/src/bridge")}
 GENERATED_DIRS = ["plugin", "commands"]
 
 ENGINE = "hooks/zdack_hooks.py"
@@ -342,7 +345,9 @@ def files_under(directory: Path) -> list[Path]:
     out = []
     for path in sorted(directory.rglob("*")):
         rel = path.relative_to(directory)
-        if any(part in SKIP or part.startswith("mutants.out") for part in rel.parts):
+        if any(part in SKIP or part.startswith("mutants.out") for part in rel.parts) or any(
+            rel == skipped or skipped in rel.parents for skipped in SKIP_PATHS
+        ):
             continue
         if path.is_file():
             out.append(path)

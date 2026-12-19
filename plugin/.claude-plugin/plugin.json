@@ -15,6 +15,9 @@
     "model-checking",
     "uniffi",
     "kotlin",
-    "compose"
+    "compose",
+    "typescript",
+    "react",
+    "webassembly"
   ]
 }

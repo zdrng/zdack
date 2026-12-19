@@ -23,11 +23,12 @@ crates/
   server-core/           server state machine: decide/apply + spec          (core: no_std)
   app-core/              app state machine: update/view + spec               (core: no_std)
   server-shell/          HTTP + storage around server-core. No decisions.
-  bindings/              UniFFI bridge: app-core → Kotlin/Swift. No decisions.
+  bindings/              the bridge: app-core → Kotlin/Swift (UniFFI) and TypeScript (wasm-bindgen). No decisions.
   bindgen/               build-time tool that generates the Kotlin/Swift code
   testkit/               model checker (dev-dependency only)
   core-probe/            every core crate in one WebAssembly module (not shipped, never run)
 apps/android/            Kotlin/Compose shell: renders the Screen, runs effects
+apps/web/                TypeScript/React shell on the same app-core as WebAssembly
 scripts/verify.sh        Definition of Done
 ```
 
@@ -45,6 +46,7 @@ The reference implementation is the template that ships with zdack: `template/` 
 - `references/patterns.md` – every pattern with code that compiles under the zdack lints. **Read before writing the first domain type.**
 - `references/bridge.md` – the core ↔ shell protocol and how to add an event, an effect or a screen field.
 - `references/shell-kotlin.md` – rules for the Kotlin/Compose shell.
+- `references/shell-web.md` – rules for the TypeScript/React shell: the bridge as WebAssembly, strict TypeScript and lints, the Content Security Policy, dependencies.
 - `references/tooling.md` – verification ladder, tools, maturity, installation.
 - `references/operations.md` – logging, replay, audit trail, transactions and external systems.
 
@@ -116,7 +118,7 @@ The steps are the skills `spec`, `feature`, `verify`, `gaps`, `new`, `review` an
 ## The zdack hooks (when zdack is installed as a plugin or extension)
 
 - **Session start:** injects the compact rules, plus one line when the project's zdack version differs from the installed one (older: suggest `/zdack:upgrade` to the user; newer: the user should update zdack).
-- **Spec and rule protection:** edits to `spec.rs`, `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of a `Cargo.toml` require the user's approval. Claude Code asks the user directly. In Codex, Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe the edit is refused with an explanation: describe the change in plain words, ask the user to reply `zdack approve`, end the turn, and apply exactly that change once they have. The approval lasts until the end of that turn.
+- **Spec and rule protection:** edits to `spec.rs`, `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh`, the lint/profile sections of a `Cargo.toml`, and a web shell's `tsconfig.json`, `eslint.config.js`, `vite.config.ts`, `playwright.config.ts`, `pnpm-workspace.yaml` and `teeth/` require the user's approval. Claude Code asks the user directly. In Codex, Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe the edit is refused with an explanation: describe the change in plain words, ask the user to reply `zdack approve`, end the turn, and apply exactly that change once they have. The approval lasts until the end of that turn.
 - **Quick check:** after every Rust edit, clippy runs on the touched crate; errors come back immediately.
 - **Stop gate:** finishing is refused while `scripts/verify.sh --quick` is red (at most 3 times, then the user is warned).
 
