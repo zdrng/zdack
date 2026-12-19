@@ -4,3 +4,4 @@ mutants.out*
 __pycache__/
 *.pyc
 node_modules/
+.claude/worktrees/

@@ -14,6 +14,35 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # The zdack command (cli/): `nix profile install github:zdrng/zdack`, or this flake as an
+      # input. The plugin never installs it; this is one way to put it on the PATH.
+      packages = forAllSystems (
+        pkgs:
+        let
+          zdack = pkgs.rustPlatform.buildRustPackage {
+            pname = "zdack";
+            version = (builtins.fromJSON (builtins.readFile ./zdack.json)).version;
+            # The crate embeds rules.md and checks its version against zdack.json.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./cli
+                ./rules.md
+                ./zdack.json
+              ];
+            };
+            buildAndTestSubdir = "cli";
+            cargoLock.lockFile = ./cli/Cargo.lock;
+            postUnpack = "cp $sourceRoot/cli/Cargo.lock $sourceRoot/Cargo.lock";
+            meta.mainProgram = "zdack";
+          };
+        in
+        {
+          inherit zdack;
+          default = zdack;
+        }
+      );
+
       devShells = forAllSystems (
         pkgs:
         let

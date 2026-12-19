@@ -14,10 +14,12 @@ Source of truth (edit these):
 The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
 downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
 <version> <agent> <event>`, wrapped so that a missing or failing zdack fails visibly (hook_command()).
-cli/Cargo.toml must exist and carry zdack.json's version; build.py fails otherwise.
+Outside a zdack project (no zdack.toml here or above) a hook command exits 0 before it looks for
+zdack, so a missing zdack blocks nothing in other repositories.
 
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
-    hooks/zdack_hooks.py  VERSION = "…"             the Python engine's version (until it is removed)
+    cli/Cargo.toml        version = "…"             the zdack command's version (its [package])
+    cli/Cargo.lock        version = "…"             the same, in the lockfile's zdack entry
     template/zdack.toml   [zdack] version = "…"     the installed version, which /zdack:new copies
                                                     and /zdack:upgrade compares a project against
 
@@ -59,10 +61,10 @@ SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_mo
 SKIP_PATHS = {Path("apps/web/src/bridge")}
 GENERATED_DIRS = ["plugin", "commands"]
 
-ENGINE = "hooks/zdack_hooks.py"
 # Source lines that carry zdack's version: file → (pattern of the line, the line it becomes).
 VERSION_LINES = {
-    ENGINE: (r'^VERSION = ".*"$', f'VERSION = "{META["version"]}"'),
+    "cli/Cargo.toml": (r'^version = ".*"$', f'version = "{META["version"]}"'),
+    "cli/Cargo.lock": (r'(?<=^name = "zdack"\n)version = ".*"$', f'version = "{META["version"]}"'),
     "template/zdack.toml": (r'^version = ".*"$', f'version = "{META["version"]}"'),
 }
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
@@ -106,6 +108,9 @@ def hook_command(agent: str, event: str) -> str:
     fail = fail_code(agent, event)
     on_purpose = "2" if fail == 2 else "1|2"  # the engine has already said why on stderr
     return (
+        # Not a zdack project (no zdack.toml here or above): nothing to guard, as in the engine.
+        # Pure parameter expansion: no external program, so it ends whatever the PATH holds.
+        'd=${PWD:-/}; while [ ! -f "$d/zdack.toml" ]; do [ -z "$d" ] || [ "$d" = / ] && exit 0; d=${d%/*}; done; '
         f'command -v zdack >/dev/null 2>&1 || {{ echo "{NOT_INSTALLED}" >&2; exit {fail}; }}; '
         f"zdack hook --expect-version {META['version']} {agent} {event}; c=$?; "
         f"case $c in 0) exit 0;; {on_purpose}) exit {fail};; esac; "
@@ -122,18 +127,6 @@ def copilot_powershell(event: str) -> str:
         f"if ($c -eq 0 -or $c -eq 2) {{ exit $c }}; "
         f'[Console]::Error.WriteLine("{FAILED}"); exit 2'
     )
-
-
-def check_cli_version() -> None:
-    """Every hook passes --expect-version from zdack.json, so cli/Cargo.toml must carry the same."""
-    manifest = ROOT / "cli" / "Cargo.toml"
-    if not manifest.is_file():
-        sys.exit("build.py: cli/Cargo.toml is missing; the hooks run the zdack command built from cli/")
-    package = manifest.read_text(encoding="utf-8").partition("[package]\n")[2].split("\n[")[0]
-    found = re.search(r'^version = "(.*)"$', package, re.M)
-    if not found or found.group(1) != META["version"]:
-        sys.exit(f"build.py: cli/Cargo.toml [package] version must be {META['version']} (zdack.json), "
-                 f"found {found.group(1) if found else 'none'}")
 
 
 def dump(obj: object) -> str:
@@ -478,7 +471,6 @@ def stale_extras(wanted: dict[str, bytes]) -> list[Path]:
 
 def main() -> int:
     check = "--check" in sys.argv[1:]
-    check_cli_version()
     wanted = outputs()
     differing = [rel for rel, content in wanted.items() if not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != content]
     extras = stale_extras(wanted)

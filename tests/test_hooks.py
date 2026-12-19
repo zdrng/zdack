@@ -1,8 +1,9 @@
 """Tests for the harness-neutral hook engine, with each harness's real payload shapes.
 
+The engine is the zdack CLI (`zdack hook`): build it first with
+`cargo build --release --manifest-path cli/Cargo.toml`, or point ZDACK_ENGINE at a zdack binary.
 Run: python3 -m unittest discover -s tests
 Fast: `cargo` and `scripts/verify.sh` are replaced by stubs whose result each test chooses.
-ZDACK_ENGINE=/path/to/zdack runs the same tests against the zdack CLI (`zdack hook`) instead.
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINE = ROOT / "hooks" / "zdack_hooks.py"
-CLI = os.environ.get("ZDACK_ENGINE")
-ENGINE_CMD = [CLI, "hook"] if CLI else [sys.executable, str(ENGINE)]
+CLI = os.environ.get("ZDACK_ENGINE") or str(ROOT / "cli" / "target" / "release" / "zdack")
+if not Path(CLI).is_file():
+    sys.exit(f"no zdack binary at {CLI}: build it (cargo build --release --manifest-path cli/Cargo.toml) or set ZDACK_ENGINE")
+ENGINE_CMD = [CLI, "hook"]
 HARNESSES = ("claude", "codex", "copilot", "gemini", "vibe", "opencode")
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 
@@ -168,12 +170,11 @@ class Versions(Base):
         return text
 
     def test_the_engine_and_the_template_carry_the_version_of_zdack_json(self) -> None:
-        self.assertIn(f'\nVERSION = "{INSTALLED}"\n', ENGINE.read_text())
+        self.assertIn(f'\nversion = "{INSTALLED}"\n', (ROOT / "cli/Cargo.toml").read_text())
         self.assertIn(f'\nversion = "{INSTALLED}"\n', (ROOT / "template/zdack.toml").read_text())
         self.assertNotIn("is installed", self.start((ROOT / "template/zdack.toml").read_text()))
-        if CLI:
-            version = subprocess.run([CLI, "--version"], capture_output=True, text=True, check=True).stdout
-            self.assertEqual(version, f"zdack {INSTALLED}\n")
+        version = subprocess.run([CLI, "--version"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(version, f"zdack {INSTALLED}\n")
 
     def test_older_project_is_told_to_upgrade_in_each_spelling(self) -> None:
         expected = f"zdack {INSTALLED} is installed, this project is at 0.0.1: run "
@@ -216,7 +217,6 @@ class Versions(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
-@unittest.skipUnless(CLI, "--expect-version is a flag of the zdack CLI (set ZDACK_ENGINE)")
 class ExpectVersion(Base):
     """The adapters pass the plugin's version; a binary of another version refuses tool calls."""
 
@@ -371,10 +371,8 @@ class Approval(Base):
         self.p.green(False)
         self.p.run("opencode", "pre-tool", {**self.edit(), "tool_name": "edit"})
         out = self.p.run("opencode", "stop")
-        if CLI:  # the turn ends, but the user is told that verify is red
-            self.assertIn("waits for your approval", out["message"])
-        else:
-            self.assertIsNone(out)
+        # the turn ends, but the user is told that verify is red
+        self.assertIn("waits for your approval", out["message"])
         self.assertEqual(self.p.run("opencode", "stop")["continue"][:6], "zdack:")
 
     def test_gemini_round_trip(self) -> None:
@@ -551,17 +549,6 @@ class Copilot(Base):
         self.assertEqual((result.returncode, result.stdout), (2, ""))  # exit 2: Copilot shows stderr as a warning
         self.assertIn("still red", result.stderr)
 
-    @unittest.skipIf(CLI, "the Python engine fails open; the zdack CLI denies (FailClosed)")
-    def test_a_crash_never_denies_a_tool_call(self) -> None:
-        # Copilot CLI denies the tool call when a pre-tool hook exits with anything but 0 or 2.
-        for session in ("c1", "s1"):
-            (self.p.data / f"zdack-state-{session}.json").mkdir(parents=True)  # State.save() will fail
-        result = self.p.run_raw("copilot", "pre-tool", copilot("edit", path=self.spec, old_str="P1", new_str="P2"))
-        self.assertEqual((result.returncode, result.stdout), (0, ""))
-        self.assertIn("failed", result.stderr)
-        # Other harnesses ignore a failing hook, so they keep the conventional exit code.
-        self.assertEqual(self.p.run_raw("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2")).returncode, 1)
-
 
 def decision(harness: str, out: dict) -> str:
     """The pre-tool decision in each protocol."""
@@ -570,9 +557,8 @@ def decision(harness: str, out: dict) -> str:
     return out["permissionDecision"] if harness == "copilot" else out["decision"]
 
 
-@unittest.skipUnless(CLI, "where the zdack CLI is stricter than the Python engine (set ZDACK_ENGINE)")
 class FailClosed(Base):
-    """What the Python engine lets through (or crashes on), the zdack CLI refuses or still checks."""
+    """Inputs on which the guard must refuse or keep checking, never fail open."""
 
     def payload(self, content: str) -> str:
         """A Write of spec.rs whose content is raw JSON text that serde_json rejects."""
@@ -690,7 +676,6 @@ class FailClosed(Base):
         self.assertIn("bad \ufffd byte", out["reason"])
 
 
-@unittest.skipUnless(CLI, "verify and doctor are commands of the zdack CLI (set ZDACK_ENGINE)")
 class Commands(Base):
     """`zdack verify` and `zdack doctor`, run in the project through its dev shell."""
 

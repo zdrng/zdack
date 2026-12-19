@@ -90,10 +90,24 @@ class Shell(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
+        # The hooks run in a zdack project (a subdirectory of it, like a session cwd can be).
+        self.project = self.tmp / "project"
+        (self.project / "crates").mkdir(parents=True)
+        (self.project / "zdack.toml").write_text("[zdack]\n")
+        self.cwd = self.project / "crates"
 
-    def run_command(self, command: str, path: str) -> subprocess.CompletedProcess:
+    def run_command(self, command: str, path: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        where = cwd or self.cwd
         return subprocess.run([SH, "-c", command], input='{"cwd": "/x"}', capture_output=True, text=True,
-                              env={**os.environ, "PATH": path}, check=False, timeout=30)
+                              env={**os.environ, "PATH": path, "PWD": str(where)}, cwd=where, check=False, timeout=30)
+
+    def test_outside_a_zdack_project_a_missing_zdack_blocks_nothing(self) -> None:
+        outside = self.tmp / "elsewhere"
+        outside.mkdir()
+        for agent, commands in posix_commands().items():
+            for command in commands:
+                result = self.run_command(command, str(self.bin), cwd=outside)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), f"{agent}: {command}")
 
     def stub(self, body: str) -> str:
         stub = self.bin / "zdack"
