@@ -346,14 +346,33 @@ cargo test --workspace --release
 # variant a lint error. Every mode checks types and lints; normal and --full also build the page
 # and run the browser tests against the real server and cores. Missing tools are an error, never
 # a skip. The teeth: every rule the shell relies on must report its line in apps/web/teeth.
-# The tools run directly and the install runs no scripts, so package.json cannot switch a check off.
+# The tools run directly, the install runs no scripts and no .pnpmfile.cjs, and every package is an
+# exact registry version with its integrity, unpatched and not overridden: package.json and the
+# lockfile cannot swap a tool (tsc, eslint, vite, playwright) for a local copy that passes.
 web() { (cd apps/web && "$@"); }
 if [[ -d apps/web ]]; then
   step "Web shell: types and lints"
   for tool in node pnpm wasm-bindgen; do
     command -v "$tool" >/dev/null || fail "$tool missing: the zdack dev shell (nix develop) has it; otherwise references/shell-web.md, \"Tools\""
   done
-  web pnpm install --frozen-lockfile --prefer-offline --silent --ignore-scripts \
+  foreign=$(python3 - apps/web <<'PY'
+import json, pathlib, re, sys
+web = pathlib.Path(sys.argv[1])
+pkg = json.loads((web / "package.json").read_text())
+out = [f"package.json: {k} changes how packages resolve" for k in ("pnpm", "overrides", "resolutions") if k in pkg]
+for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+    out += [f"package.json: {field} {n} is {v!r}, not an exact version" for n, v in pkg.get(field, {}).items()
+            if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", v)]
+lock = (web / "pnpm-lock.yaml").read_text()
+out += [f"pnpm-lock.yaml: section {s}" for s in re.findall(r"(?m)^([^\s#][^:]*):", lock)
+        if s not in ("lockfileVersion", "settings", "importers", "packages", "snapshots")]
+out += [f"pnpm-lock.yaml:{n}: {l.strip()}" for n, l in enumerate(lock.splitlines(), 1)
+        if re.search(r"\b(link|file):|resolution: (?!\{integrity: \S+\}$)", l.strip())]
+print("\n".join(out))
+PY
+) || fail "could not read apps/web/package.json or pnpm-lock.yaml"
+  [[ -z "$foreign" ]] || { sed 's/^/      /' <<<"$foreign"; fail "the web shell resolves a package outside the registry, or patches or overrides one (above): every package must be an exact registry version, so a check cannot run a local copy"; }
+  web pnpm install --frozen-lockfile --prefer-offline --silent --ignore-scripts --ignore-pnpmfile \
     || fail "pnpm install failed: pnpm-lock.yaml does not match package.json, or a package is not available"
   bash apps/web/scripts/bridge.sh
   web pnpm exec tsc --noEmit || fail "the TypeScript type check failed (above)"
