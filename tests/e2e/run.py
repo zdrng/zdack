@@ -52,9 +52,22 @@ def zdack_binary() -> Path | None:
     return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
 
 
-def path_without_zdack() -> str:
-    """$PATH without the directories that hold a zdack (and whatever else is in them)."""
-    return os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if d and not (Path(d) / "zdack").exists())
+def path_without_zdack(base: Path) -> str:
+    """$PATH with zdack hidden: a directory that holds one is replaced by a directory of symlinks to
+    everything else in it, so the agent (often a `#!/usr/bin/env node` script) keeps its tools."""
+    dirs = []
+    for i, d in enumerate(p for p in os.environ["PATH"].split(os.pathsep) if p):
+        if (Path(d) / "zdack").exists():
+            copy = base / f"path-{i}"
+            if not copy.exists():
+                copy.mkdir(parents=True)
+                for entry in Path(d).iterdir():
+                    if entry.name != "zdack":
+                        (copy / entry.name).symlink_to(entry)
+                print(f"  (missing: {d} on the PATH replaced by {copy}, without its zdack)")
+            d = str(copy)
+        dirs.append(d)
+    return os.pathsep.join(dirs)
 
 
 CODEX_CATALOG = {
@@ -166,7 +179,7 @@ class Harness:
 
     def env(self) -> dict:
         keep = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "CODEX", "GEMINI", "OPENCODE", "VIBE", "MISTRAL", "OPENAI"))}
-        path = [str(self.zdack_dir), os.environ["PATH"]] if self.zdack_dir else [path_without_zdack()]
+        path = [str(self.zdack_dir), os.environ["PATH"]] if self.zdack_dir else [path_without_zdack(self.work / "path")]
         return {
             **keep,
             "HOME": str(self.home),

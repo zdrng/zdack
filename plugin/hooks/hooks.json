@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude session-start; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+            "command": "command -v zdack >/dev/null 2>&1 || { echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2; }; zdack hook --expect-version 0.3.0 claude session-start; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 10
           }
         ]
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude pre-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+            "command": "command -v zdack >/dev/null 2>&1 || { echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2; }; zdack hook --expect-version 0.3.0 claude pre-tool; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 15
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude post-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+            "command": "command -v zdack >/dev/null 2>&1 || { echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2; }; zdack hook --expect-version 0.3.0 claude post-tool; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 300
           }
         ]
@@ -42,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude stop; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+            "command": "command -v zdack >/dev/null 2>&1 || { echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 1; }; zdack hook --expect-version 0.3.0 claude stop; c=$?; case $c in 0) exit 0;; 1|2) exit 1;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 1",
             "timeout": 900
           }
         ]

@@ -13,7 +13,8 @@ Source of truth (edit these):
 
 The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
 downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
-<version> <agent> <event>` behind a check that fails visibly when zdack is missing (hook_command()).
+<version> <agent> <event>`, wrapped so that a missing or failing zdack fails visibly (hook_command()).
+cli/Cargo.toml (once it exists) must carry zdack.json's version; build.py fails otherwise.
 
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
     hooks/zdack_hooks.py  VERSION = "…"             the Python engine's version (until it is removed)
@@ -68,13 +69,26 @@ EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 # Seconds a hook may run: clippy after an edit, verify.sh at the end of a turn.
 TIMEOUT = {"session-start": 10, "prompt": 10, "pre-tool": 15, "post-tool": 300, "stop": 900}
 
-# One sentence on stderr and exit code 2 when zdack is not on the PATH. Without the check the
-# shell would exit 127, which Claude Code, Codex and Gemini CLI treat as a non-blocking error:
-# the edit the pre-tool hook exists to stop would go through.
+# What a hook command prints when zdack is missing or fails before it could answer.
 NOT_INSTALLED = (
     "zdack is not installed (no zdack command on the PATH); "
     f"the README explains how to install it: {META['repository']}#install"
 )
+FAILED = f"zdack hook failed with exit code $c, so this check did not run; see {META['repository']}#install"
+
+
+def fail_code(agent: str, event: str) -> int:
+    """The exit code of a hook command whose zdack is missing, of another version, or failed.
+
+    Exit code 2 is the one Claude Code, Codex and Gemini CLI block on, so pre-tool fails closed
+    with it: no check, no edit. Copilot CLI denies on any non-zero code and Mistral Vibe on any
+    failure of its `strict` pre-tool hook. Session start and post-tool exit 2 too: no agent
+    blocks there, and the sentence reaches the user or the agent. At prompt and stop, exit 2
+    would block every prompt (Codex, Gemini CLI) or refuse the end of every turn without limit
+    (Claude Code, Codex, Gemini CLI); there it is 1, a failed hook that the agent reports. Copilot
+    CLI blocks neither on 2 and shows its stderr as a warning, so it keeps 2 there.
+    """
+    return 1 if event in ("prompt", "stop") and agent != "copilot" else 2
 
 
 def hook_command(agent: str, event: str) -> str:
@@ -82,35 +96,44 @@ def hook_command(agent: str, event: str) -> str:
 
     Claude Code and Codex run a hook command through a shell, Gemini CLI through bash
     (PowerShell on Windows: unsupported), Copilot CLI its `bash` entry through bash (the
-    `powershell` entry is copilot_powershell()), Mistral Vibe through /bin/sh. `exec` replaces
-    the shell when zdack exists, so the rest of the line runs only when it does not.
+    `powershell` entry is copilot_powershell()), Mistral Vibe through /bin/sh. OpenCode has no
+    shell: opencode/zdack.js spawns zdack and handles a failure itself.
 
-    What exit code 2 with the sentence on stderr does, per agent and event (agents' docs):
-      Claude Code  pre-tool: the call is blocked and the agent reads why; post-tool: the agent
-                   reads it; stop: finishing is refused, on every attempt; session-start: the
-                   user sees it.
-      Codex        pre-tool: the call is blocked; prompt: the prompt is blocked; post-tool: the
-                   agent reads it; stop: the turn continues with it as the prompt, on every
-                   attempt; session-start: reported as a failed hook.
-      Copilot CLI  pre-tool: any non-zero exit denies the call; stop: the user sees it as a
-                   warning; the other events: reported as a failed hook.
-      Gemini CLI   pre-tool: the call is blocked with it as the reason; prompt: the turn is
-                   blocked; post-tool: the agent reads it; stop: the answer is rejected and
-                   retried; session-start: shown as a warning.
-      Mistral Vibe any non-zero exit is a failed hook, shown as a warning; pre-tool is `strict`
-                   (vibe_hooks()), so the call is denied with the sentence as the reason.
-      OpenCode     no shell: opencode/zdack.js spawns zdack and handles a failure itself.
+    zdack answers with exit code 0, or 2 on purpose (another version; Copilot's stop warning).
+    Any other code (an engine error, a panic, a signal, a binary that cannot run) means the check
+    did not run, and becomes fail_code() with a sentence, as does a missing zdack.
     """
-    run = f"zdack hook --expect-version {META['version']} {agent} {event}"
-    return f'command -v zdack >/dev/null 2>&1 && exec {run}; echo "{NOT_INSTALLED}" >&2; exit 2'
+    fail = fail_code(agent, event)
+    on_purpose = "2" if fail == 2 else "1|2"  # the engine has already said why on stderr
+    return (
+        f'command -v zdack >/dev/null 2>&1 || {{ echo "{NOT_INSTALLED}" >&2; exit {fail}; }}; '
+        f"zdack hook --expect-version {META['version']} {agent} {event}; c=$?; "
+        f"case $c in 0) exit 0;; {on_purpose}) exit {fail};; esac; "
+        f'echo "{FAILED}" >&2; exit {fail}'
+    )
 
 
 def copilot_powershell(event: str) -> str:
     run = f"zdack hook --expect-version {META['version']} copilot {event}"
     return (
-        f"if (Get-Command zdack -ErrorAction SilentlyContinue) {{ {run}; exit $LASTEXITCODE }}; "
-        f'[Console]::Error.WriteLine("{NOT_INSTALLED}"); exit 2'
+        f"if (-not (Get-Command zdack -ErrorAction SilentlyContinue)) {{ "
+        f'[Console]::Error.WriteLine("{NOT_INSTALLED}"); exit 2 }}; '
+        f"$c = 1; try {{ {run}; $c = $LASTEXITCODE }} catch {{}}; "
+        f"if ($c -eq 0 -or $c -eq 2) {{ exit $c }}; "
+        f'[Console]::Error.WriteLine("{FAILED}"); exit 2'
     )
+
+
+def check_cli_version() -> None:
+    """Every hook passes --expect-version from zdack.json, so cli/Cargo.toml must carry the same."""
+    manifest = ROOT / "cli" / "Cargo.toml"
+    if not manifest.is_file():
+        return
+    package = manifest.read_text(encoding="utf-8").partition("[package]\n")[2].split("\n[")[0]
+    found = re.search(r'^version = "(.*)"$', package, re.M)
+    if not found or found.group(1) != META["version"]:
+        sys.exit(f"build.py: cli/Cargo.toml [package] version must be {META['version']} (zdack.json), "
+                 f"found {found.group(1) if found else 'none'}")
 
 
 def dump(obj: object) -> str:
@@ -455,6 +478,7 @@ def stale_extras(wanted: dict[str, bytes]) -> list[Path]:
 
 def main() -> int:
     check = "--check" in sys.argv[1:]
+    check_cli_version()
     wanted = outputs()
     differing = [rel for rel, content in wanted.items() if not (ROOT / rel).is_file() or (ROOT / rel).read_bytes() != content]
     extras = stale_extras(wanted)

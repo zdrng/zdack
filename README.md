@@ -21,16 +21,11 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 
 zdack has two parts: the **plugin** for your agent (skills, hook configuration, template), installed below per agent, and the **`zdack` command**, which every hook runs. You install the command yourself and put it on the PATH; the plugin never downloads, builds or installs it.
 
-**The `zdack` command.** Two ways today:
+**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, and `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything.
 
-- A release archive from [GitHub Releases](https://github.com/zdrng/zdack/releases): `zdack-<version>-<target>.tar.gz` for Linux (x86_64, aarch64; static) and macOS (x86_64, aarch64). Check it against `SHA256SUMS` (and, with the GitHub CLI, `gh attestation verify <archive> --repo zdrng/zdack`), unpack it and move `zdack` into a directory on your PATH.
-- From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`).
+Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. Keep the plugin and `zdack` at the same version.
 
-How it reaches your PATH is your choice; package managers (Homebrew, a Nix flake, the AUR) may follow. `zdack --version` shows the version, and `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything.
-
-**Keep the versions equal.** Every hook runs `zdack hook --expect-version <plugin version> …`. A `zdack` of another version refuses to run and names both versions; update the one that is behind. Without `zdack` on the PATH every hook refuses with "zdack is not installed …" and exit code 2 instead of letting anything through, in every repository (OpenCode: only in zdack projects). What each agent then does is under "Hooks".
-
-Projects need Rust (stable); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
+Projects need Rust (stable) and `python3` (for `verify.sh`); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
 **Claude Code**
 
@@ -126,16 +121,6 @@ dev-shell = ["nix", "develop", "-c"]   # a command prefix, as an array of words
 | Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Stop gate | ✓ | ✓ | ✓ (the final warning is shown as a hook warning) | ✓ | ✓ in the TUI and server; not in `opencode run` | ✓ |
 
-**Without zdack, or with another version.** The hooks are `zdack hook --expect-version <version> <agent> <event>`. When `zdack` is not on the PATH, the hook command prints one sentence saying so (with a link to "Install") and exits with code 2; a `zdack` of another version does the same with its own sentence. No protection is dropped silently:
-
-| | Claude Code | Codex | Copilot CLI | Gemini CLI | OpenCode | Mistral Vibe |
-|---|---|---|---|---|---|---|
-| Edit or shell command (pre-tool) | refused, the agent reads why | refused | refused | refused, the agent reads why | refused, the agent reads why | refused (a `strict` hook), the agent reads why |
-| Your prompt | – | blocked | reported as a failed hook | blocked | error notice | warning |
-| After an edit | the agent reads it | the agent reads it | reported as a failed hook | the agent reads it | appended to the tool output | warning |
-| End of turn | refused on every attempt | the turn continues on every attempt | warning | the answer is rejected and retried | error notice | warning |
-| Session start | shown to you | reported as a failed hook | reported as a failed hook | warning | in the system prompt and an error notice | warning |
-
 ## How it is built
 
 One source, generated adapters. Edit the sources, then run `python3 scripts/build.py`; CI fails when a generated file is stale (`python3 scripts/build.py --check`).
@@ -158,11 +143,9 @@ plugin/                 a self-contained Claude Code, Codex and Copilot CLI plug
 .agents/plugins/        Codex marketplace → plugin/
 ```
 
-`scripts/build.py` writes the version from `zdack.json` into every hook command (`--expect-version`) and into `[zdack] version` in `template/zdack.toml`. `cli/Cargo.toml` carries the same version. The generated hook commands contain no paths: they find `zdack` on the PATH.
+`scripts/build.py` writes the version from `zdack.json` into every hook command (`--expect-version`) and into `[zdack] version` in `template/zdack.toml`. `cli/Cargo.toml` must carry the same version (`build.py` fails otherwise). The generated hook commands contain no paths: they find `zdack` on the PATH.
 
 The hooks are `zdack hook <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `create`, `str_replace_editor`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
-
-**Releases.** Bump the version in `zdack.json` and `cli/Cargo.toml` together, then push the tag `v<version>`. `.github/workflows/release.yml` checks that the tag and both files agree, builds `zdack` for Linux (musl, static) and macOS on x86_64 and aarch64, and creates a draft release with the archives, `SHA256SUMS` and build provenance attestations, to be checked and published by hand.
 
 ## Versions and migration notes
 
@@ -186,11 +169,11 @@ python3 tests/e2e/run.py                     # the real agent CLIs against a scr
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
-`python3` (3.9 or newer) is needed only for working on zdack itself: `scripts/build.py` and these tests. Users of the plugin need the `zdack` command, not Python. The end-to-end suite runs a built `zdack`: `$ZDACK_BIN`, else `cli/target/release/zdack` (`cargo build --release --manifest-path cli/Cargo.toml`); it stops with that hint when there is none.
+`scripts/build.py` and these tests need `python3` 3.9 or newer. The end-to-end suite runs a built `zdack`: `$ZDACK_BIN`, else `cli/target/release/zdack` (`cargo build --release --manifest-path cli/Cargo.toml`); it stops with that hint when there is none.
 
 With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
-The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. The first five passed against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1 when the hooks were a Python script, and again with the generated `zdack hook` commands against Claude Code 2.1.325, Codex 0.169.0 and Mistral Vibe 3.1.2, through a stand-in `zdack` that runs that script; not yet with the Rust `zdack`. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. It has not yet been run against the Rust `zdack`. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
 
@@ -209,8 +192,9 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 ## Honest limits
 
 - The hooks are guard rails for a cooperative agent, not a sandbox. They catch direct edits, patches and the common shell writes; a determined process can still find another way.
-- The plugin does not install, update or pin the `zdack` command; that is yours. A missing or mismatched `zdack` stops the hooks visibly, but also everywhere: every agent then refuses every edit and shell command the hooks watch, in every repository (OpenCode only in zdack projects), Codex and Gemini CLI also every prompt, and in Claude Code (observed), Codex and Gemini CLI (their documented behaviour) the end of every turn is refused again and again, so a turn runs until you interrupt it. Install or update `zdack` before you use the plugin.
-- The check for a missing `zdack` is written for POSIX shells (sh, bash, zsh). Copilot CLI's PowerShell hooks have their own; Gemini CLI on Windows runs hooks in PowerShell, where it does not work. Windows is untested. Of the table under "Hooks" for a missing `zdack`, these were observed: Claude Code (edit refused, end of turn refused again and again), Codex (session start failed, prompt blocked; headless, it prints only "Blocked", not the sentence), Mistral Vibe (edit refused) and OpenCode's plugin code on its own; the rest follows the agents' documentation.
+- The hooks run whichever `zdack` comes first on the PATH and trust it completely; only that program checks its version. Another program with that name, or a stub an agent writes into a PATH directory, turns every check off. `command -v zdack` shows which one runs.
+- Without a working `zdack`, edits are refused but the end of a turn is not: the stop gate only warns. In Copilot CLI an error inside `zdack hook` itself lets the call through, because it exits 0 there.
+- The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, where they do not work. Windows is untested.
 - Shells, HTTP/DB/UI libraries, the FFI layer, the compiler and the OS are not proven. zdack keeps shells thin so they can be reviewed by eye.
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.

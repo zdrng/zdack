@@ -1,8 +1,10 @@
 """Tests for the hook commands scripts/build.py generates for each agent.
 
 Run: python3 -m unittest discover -s tests
-Each command must run `zdack hook --expect-version <version> <agent> <event>`, pass stdin and the
-exit code through, and fail visibly (one sentence on stderr, exit code 2) without zdack on the PATH.
+Each command must run `zdack hook --expect-version <version> <agent> <event>` with its stdin, pass
+exit codes 0 and 2 through, and fail visibly (one sentence on stderr) when zdack is missing or fails
+otherwise: with exit code 2 at pre-tool, where the agents block on it, and never in a way that
+blocks every prompt or every end of a turn.
 """
 
 from __future__ import annotations
@@ -50,10 +52,19 @@ def posix_commands() -> dict[str, list[str]]:
 EVENTS = ["session-start", "prompt", "pre-tool", "post-tool", "stop"]
 
 
+def event_of(command: str) -> str:
+    return re.search(r"zdack hook --expect-version \S+ \S+ (\S+);", command).group(1)
+
+
+def fail_code(agent: str, event: str) -> int:
+    """2 blocks in Claude Code, Codex and Gemini CLI: at pre-tool always; never at prompt or stop."""
+    return 1 if event in ("prompt", "stop") and agent != "copilot" else 2
+
+
 class Commands(unittest.TestCase):
     def test_every_agent_runs_zdack_hook_with_the_plugin_version(self) -> None:
         for agent, commands in posix_commands().items():
-            events = [re.search(rf"exec zdack hook --expect-version {re.escape(VERSION)} {agent} (\S+);", c) for c in commands]
+            events = [re.search(rf"zdack hook --expect-version {re.escape(VERSION)} {agent} (\S+);", c) for c in commands]
             self.assertTrue(all(events), f"{agent}: {commands}")
             expected = [e for e in EVENTS if not (agent == "claude" and e == "prompt")]  # Claude Code asks natively
             self.assertEqual(sorted(m.group(1) for m in events), sorted(expected), agent)
@@ -84,7 +95,13 @@ class Shell(unittest.TestCase):
         return subprocess.run([SH, "-c", command], input='{"cwd": "/x"}', capture_output=True, text=True,
                               env={**os.environ, "PATH": path}, check=False, timeout=30)
 
-    def test_without_zdack_every_hook_fails_visibly_with_exit_code_2(self) -> None:
+    def stub(self, body: str) -> str:
+        stub = self.bin / "zdack"
+        stub.write_text(f"#!{SH}\n{body}\n")
+        stub.chmod(0o755)
+        return os.pathsep.join([str(self.bin), os.environ.get("PATH", "")])
+
+    def test_without_zdack_every_hook_fails_visibly(self) -> None:
         # Only a directory without zdack, and the one sh lives in (it has no zdack either here).
         path = os.pathsep.join([str(self.bin), str(Path(SH).parent)])
         if (Path(SH).parent / "zdack").exists():
@@ -92,22 +109,41 @@ class Shell(unittest.TestCase):
         for agent, commands in posix_commands().items():
             for command in commands:
                 result = self.run_command(command, path)
-                self.assertEqual(result.returncode, 2, f"{agent}: {command}")
+                self.assertEqual(result.returncode, fail_code(agent, event_of(command)), f"{agent}: {command}")
                 self.assertEqual(result.stdout, "")
                 self.assertRegex(result.stderr, r"^zdack is not installed \(no zdack command on the PATH\); .*#install\n$")
 
-    def test_with_zdack_the_hook_gets_its_arguments_and_stdin_and_its_exit_code_passes_through(self) -> None:
-        stub = self.bin / "zdack"
-        stub.write_text(f'#!{SH}\necho "$*"; cat; exit 7\n')
-        stub.chmod(0o755)
-        path = os.pathsep.join([str(self.bin), os.environ.get("PATH", "")])
-        for agent, commands in posix_commands().items():
+    def test_with_zdack_the_hook_gets_its_arguments_and_stdin_and_0_and_2_pass_through(self) -> None:
+        for code in (0, 2):
+            path = self.stub(f'echo "$*"; cat; exit {code}')
+            for agent, commands in posix_commands().items():
+                for command in commands:
+                    result = self.run_command(command, path)
+                    want = code if code == 0 else fail_code(agent, event_of(command))
+                    self.assertEqual(result.returncode, want, f"{agent}: {result.stderr}")
+                    self.assertTrue(result.stdout.startswith(f"hook --expect-version {VERSION} {agent} "))
+                    self.assertTrue(result.stdout.endswith('{"cwd": "/x"}'))
+                    self.assertEqual(result.stderr, "")
+
+    def test_any_other_exit_of_zdack_fails_visibly(self) -> None:
+        # An engine error (1), a binary that cannot run (126), a panic (101), a signal (137).
+        for body in ("exit 1", "exit 7", "exit 101", "exit 126", "kill -9 $$"):
+            path = self.stub(body)
+            for agent, commands in posix_commands().items():
+                for command in commands:
+                    result = self.run_command(command, path)
+                    fail = fail_code(agent, event_of(command))
+                    self.assertEqual(result.returncode, fail, f"{agent} {body}: {command}")
+                    if body != "exit 1" or fail == 2:
+                        self.assertRegex(result.stderr, r"zdack hook failed with exit code \d+, so this check did not run; .*#install\n$")
+
+    def test_a_zdack_that_cannot_run_blocks_an_edit(self) -> None:
+        path = self.stub("exit 0")
+        (self.bin / "zdack").chmod(0o644)
+        for commands in posix_commands().values():
             for command in commands:
-                result = self.run_command(command, path)
-                self.assertEqual(result.returncode, 7, f"{agent}: {result.stderr}")
-                self.assertTrue(result.stdout.startswith(f"hook --expect-version {VERSION} {agent} "))
-                self.assertTrue(result.stdout.endswith('{"cwd": "/x"}'))
-                self.assertEqual(result.stderr, "")
+                if event_of(command) == "pre-tool":
+                    self.assertEqual(self.run_command(command, path).returncode, 2, command)
 
 
 if __name__ == "__main__":
