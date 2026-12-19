@@ -3,7 +3,8 @@
 # zdack verify – the Definition of Done. A change is finished when this is green.
 #
 #   scripts/verify.sh           all fast levels (after every change)
-#   scripts/verify.sh --quick   formatting, lints, core purity, tests (used by the Stop hook)
+#   scripts/verify.sh --quick   formatting, lints, core purity, tests, web shell types and lints
+#                               (used by the Stop hook)
 #   scripts/verify.sh --full    + Kani (mandatory) + mutation testing (CI / before merge)
 #   scripts/verify.sh --mutants [cargo-mutants arguments, e.g. --in-diff FILE]
 #                               only the mutation-testing step (/zdack:gaps); the gate is --full
@@ -27,6 +28,13 @@ ALLOWED_DEPS="$(toml_array allowed-deps) $CORE_CRATES"
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$1"; }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$1"; exit 1; }
 need() { cargo "$1" --version >/dev/null 2>&1 || fail "cargo-$1 missing: $2"; }
+
+# A Cargo config applies to every cargo run below and can turn lints and tests off (rustflags,
+# aliases, a build.rustc-wrapper, a test runner). The template ships none.
+for f in .cargo/config.toml .cargo/config; do
+  [[ ! -e "$f" && ! -L "$f" ]] \
+    || fail "$f found: a Cargo config can turn lints and tests off, so the user must review it; keeping it is an approved edit of this check"
+done
 
 # ── Mutation testing (--full and --mutants) ──
 # A mutant is a small change cargo-mutants makes to a core crate: a condition flipped, an operator
@@ -354,8 +362,8 @@ if [[ -d apps/web ]]; then
   web pnpm install --frozen-lockfile --prefer-offline --silent \
     || fail "pnpm install failed: pnpm-lock.yaml does not match package.json, or a package is not available"
   bash apps/web/scripts/bridge.sh
-  web pnpm -s typecheck || fail "the TypeScript type check failed (above)"
-  web pnpm -s lint || fail "ESLint failed (above)"
+  web pnpm exec tsc --noEmit || fail "the TypeScript type check failed (above)"
+  web pnpm exec eslint --max-warnings=0 . || fail "ESLint failed (above)"
   report=$(mktemp)
   web pnpm exec eslint --no-ignore --format json teeth >"$report" || true
   missed=$(python3 - "$report" <<'PY'
@@ -396,10 +404,10 @@ fi
 
 if [[ -d apps/web ]]; then
   step "Web shell: build and browser tests"
-  web pnpm -s build >/dev/null || fail "the web build failed"
+  web pnpm exec vite build >/dev/null || fail "the web build failed"
   grep -q 'http-equiv="Content-Security-Policy"' apps/web/dist/index.html \
     || fail "the built page has no Content Security Policy (vite.config.ts, plugin zdack-csp)"
-  web pnpm -s e2e || fail "the browser tests failed (above); ports 3000 and 4173 must be free"
+  web pnpm exec playwright test || fail "the browser tests failed (above); ports 3000 and 4173 must be free"
 fi
 
 step "Supply chain (cargo-deny)"
