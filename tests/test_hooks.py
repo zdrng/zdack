@@ -529,7 +529,8 @@ class DevShell(Base):
     def setUp(self) -> None:
         super().setUp()
         shell = self.p.bin / "devshell"
-        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\nexec "$@"\n')
+        # Drops a leading "--" like `nix develop -c`; dash's exec would take "--" as the command.
+        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\n[ "$1" = -- ] && shift\nexec "$@"\n')
         shell.chmod(0o755)
 
     def use(self, value: str) -> None:
