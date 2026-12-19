@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s tests
 Fast: `cargo` and `scripts/verify.sh` are replaced by stubs whose result each test chooses.
+ZDACK_ENGINE=/path/to/zdack runs the same tests against the zdack CLI (`zdack hook`) instead.
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "hooks" / "zdack_hooks.py"
+CLI = os.environ.get("ZDACK_ENGINE")
+ENGINE_CMD = [CLI, "hook"] if CLI else [sys.executable, str(ENGINE)]
+HARNESSES = ("claude", "codex", "copilot", "gemini", "vibe", "opencode")
+EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 
 WORKSPACE_TOML = textwrap.dedent(
     """\
@@ -68,7 +73,9 @@ class Project:
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout) if result.stdout.strip() else None
 
-    def run_raw(self, harness: str, event: str, payload: dict | str | None = None) -> subprocess.CompletedProcess:
+    def run_raw(
+        self, harness: str, event: str, payload: dict | str | None = None, flags: tuple[str, ...] = ()
+    ) -> subprocess.CompletedProcess:
         if not isinstance(payload, str):
             payload = json.dumps({"cwd": str(self.root), "session_id": "s1", **(payload or {})})
         env = {
@@ -79,7 +86,7 @@ class Project:
             "ZDACK_TEST_CLIPPY_OK": str(self.bin / "clippy-ok"),
         }
         return subprocess.run(
-            [sys.executable, str(ENGINE), harness, event],
+            [*ENGINE_CMD, *flags, harness, event],
             input=payload,
             capture_output=True,
             text=True,
@@ -118,7 +125,7 @@ class Inactive(Base):
                 self.assertIsNone(self.p.run(harness, event, payload), (harness, event))
 
     def test_bad_arguments_exit_with_usage(self) -> None:
-        result = subprocess.run([sys.executable, str(ENGINE), "cursor", "stop"], capture_output=True, text=True, check=False)
+        result = subprocess.run([*ENGINE_CMD, "cursor", "stop"], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
 
 
@@ -157,6 +164,9 @@ class Versions(Base):
         self.assertIn(f'\nVERSION = "{INSTALLED}"\n', ENGINE.read_text())
         self.assertIn(f'\nversion = "{INSTALLED}"\n', (ROOT / "template/zdack.toml").read_text())
         self.assertNotIn("is installed", self.start((ROOT / "template/zdack.toml").read_text()))
+        if CLI:
+            version = subprocess.run([CLI, "--version"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(version, f"zdack {INSTALLED}\n")
 
     def test_older_project_is_told_to_upgrade_in_each_spelling(self) -> None:
         expected = f"zdack {INSTALLED} is installed, this project is at 0.0.1: run "
@@ -197,6 +207,30 @@ class Versions(Base):
                 self.assertIn("/zdack:upgrade", text, toml)
         result = self.p.run_raw("claude", "session-start")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@unittest.skipUnless(CLI, "--expect-version is a flag of the zdack CLI (set ZDACK_ENGINE)")
+class ExpectVersion(Base):
+    """The adapters pass the plugin's version; a binary of another version refuses every hook."""
+
+    def test_the_same_version_runs_the_hook(self) -> None:
+        result = self.p.run_raw("claude", "session-start", flags=("--expect-version", INSTALLED))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("spec.rs", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_another_version_fails_closed_for_every_event(self) -> None:
+        for harness in HARNESSES:
+            for event in EVENTS:
+                result = self.p.run_raw(harness, event, tool("Edit", file_path=self.logic), flags=("--expect-version", "0.0.1"))
+                self.assertEqual((result.returncode, result.stdout), (2, ""), (harness, event))
+                self.assertIn(f"expects zdack 0.0.1, but the zdack on the PATH is {INSTALLED}", result.stderr)
+                self.assertIn("update the zdack binary or the zdack plugin", result.stderr)
+        self.assertEqual(self.p.cargo_calls(), [])  # nothing ran
+
+    def test_a_missing_version_is_a_usage_error(self) -> None:
+        result = self.p.run_raw("claude", "stop", flags=("--expect-version",))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage", result.stderr)
 
 
 class Guard(Base):

@@ -1,0 +1,28 @@
+[package]
+name = "zdack"
+version = "0.3.0"
+edition = "2024"
+description = "zdack's command line: the hook engine for every agent, verify and doctor"
+license = "MIT"
+repository = "https://github.com/zdrng/zdack"
+publish = false
+
+# Its own workspace: the CLI is not part of the template.
+[workspace]
+
+[dependencies]
+# Hook payloads and state. arbitrary_precision keeps every number a payload can hold, as Python's
+# json does (1e400, big integers): without it such a payload would not parse at all.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+# The engine's patterns (protected files, shell writes, zdack.toml lines).
+regex = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

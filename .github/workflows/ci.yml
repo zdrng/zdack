@@ -30,6 +30,38 @@ jobs:
           nix develop -c uv run --no-project --python 3.9 python scripts/build.py --check
           nix develop -c uv run --no-project --python 3.9 python -m unittest discover -s tests
 
+  # The zdack CLI (cli/): lints, formatting and its own tests, then every hook test again with
+  # `zdack hook` as the engine (ZDACK_ENGINE), on the flake's Python and on Python 3.9.
+  cli:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            cli/target
+          key: cli-${{ runner.os }}-${{ hashFiles('flake.lock', 'cli/Cargo.lock') }}
+          restore-keys: cli-${{ runner.os }}-
+      - name: Format
+        run: nix develop -c cargo fmt --manifest-path cli/Cargo.toml --check
+      - name: Lints (warnings = errors)
+        run: nix develop -c cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Tests
+        run: nix develop -c cargo test --manifest-path cli/Cargo.toml --locked
+      - name: Build
+        run: nix develop -c cargo build --manifest-path cli/Cargo.toml --locked --release
+      - name: Hook tests against the CLI (flake Python)
+        run: ZDACK_ENGINE="$PWD/cli/target/release/zdack" nix develop -c python3 -m unittest discover -s tests
+      - name: Hook tests against the CLI (Python 3.9)
+        run: ZDACK_ENGINE="$PWD/cli/target/release/zdack" nix develop -c uv run --no-project --python 3.9 python -m unittest discover -s tests
+
   template:
     runs-on: ubuntu-latest
     steps:
