@@ -40,7 +40,7 @@ If stripping to a skeleton: reduce `spec.rs` files to the header comment, an emp
 
 ## 3. Verify
 
-Run `scripts/verify.sh`. It must be green before the first line of business logic. Note which tools are missing (`cargo-deny`, `wasm-tools` and the `wasm32v1-none` target, Kani, `cargo-mutants`; for the web shell Node, pnpm, `wasm-bindgen-cli` and Playwright's browsers) and give the install commands (`references/tooling.md`, "Installation"; the zdack Nix dev shell has all but Kani).
+Run `scripts/verify.sh`. It must be green before the first line of business logic. If a tool is missing, name it and leave the installing to the user: the zdack README, "Requirements" (https://github.com/zdrng/zdack#requirements), lists what each mode needs, and `zdack doctor` shows what is there.
 
 ## 4. Report
 
