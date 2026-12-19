@@ -393,7 +393,13 @@ class Vibe(Harness):
             f'[[providers]]\nname = "mock"\napi_base = "http://127.0.0.1:{self.mock.port}/v1"\napi_key_env_var = ""\n\n'
             '[[models]]\nname = "m"\nprovider = "mock"\nalias = "mock"\n'
         )
-        shutil.copytree(REPO, vibe / "plugins/zdack", ignore=shutil.ignore_patterns(".git", "target", "__pycache__", "mutants.out*"))
+        # Only tracked files, as a git install has: Vibe refuses plugins over 10,000 files or 256 MB,
+        # and a working copy holds build output (node_modules, target).
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z"], capture_output=True, check=True).stdout
+        for rel in filter(None, tracked.decode().split("\0")):
+            if (REPO / rel).is_file():
+                (vibe / "plugins/zdack" / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / rel, vibe / "plugins/zdack" / rel)
 
     def argv(self, prompt: str, resume: bool) -> list[str]:
         return [*(["-c"] if resume else []), "-p", prompt]

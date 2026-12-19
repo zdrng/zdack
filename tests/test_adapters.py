@@ -36,7 +36,9 @@ def json_commands(rel: str, key: str) -> list[str]:
 def vibe_hooks() -> list[dict]:
     """[[hooks]] tables of ai.mistral.vibe/hooks.toml (tomllib is Python 3.11+, the tests run on 3.9)."""
     tables = (ROOT / "ai.mistral.vibe/hooks.toml").read_text().split("[[hooks]]")[1:]
-    return [dict(re.findall(r"^(\w+) = '?\"?(.*?)'?\"?$", table, re.M)) for table in tables]
+    # Values are TOML basic strings (JSON's escapes) or booleans.
+    return [{k: json.loads(v) if v.startswith('"') else v for k, v in re.findall(r"^(\w+) = (.*)$", table, re.M)}
+            for table in tables]
 
 
 def posix_commands() -> dict[str, list[str]]:
@@ -100,6 +102,24 @@ class Shell(unittest.TestCase):
         where = cwd or self.cwd
         return subprocess.run([SH, "-c", command], input='{"cwd": "/x"}', capture_output=True, text=True,
                               env={**os.environ, "PATH": path, "PWD": str(where)}, cwd=where, check=False, timeout=30)
+
+    def test_without_zdack_the_payloads_cwd_finds_the_project(self) -> None:
+        """Mistral Vibe runs hooks in the plugin's directory: the payload's cwd names the project."""
+        outside = self.tmp / "plugin-dir"
+        outside.mkdir()
+        payloads = [
+            json.dumps({"cwd": str(self.cwd)}),
+            # Another "cwd" later in the payload (a tool's argument) does not hide the session's.
+            json.dumps({"cwd": str(self.cwd), "tool_input": {"cwd": str(outside)}}),
+        ]
+        for agent, commands in posix_commands().items():
+            for command in commands:
+                for payload in payloads:
+                    result = subprocess.run([SH, "-c", command], input=payload, capture_output=True, text=True,
+                                            env={**os.environ, "PATH": "/usr/bin:/bin", "PWD": str(outside)},
+                                            cwd=outside, check=False, timeout=30)
+                    self.assertEqual(result.returncode, fail_code(agent, event_of(command)), f"{agent}: {payload}")
+                    self.assertIn("zdack is not installed", result.stderr)
 
     def test_outside_a_zdack_project_a_missing_zdack_blocks_nothing(self) -> None:
         outside = self.tmp / "elsewhere"

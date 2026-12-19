@@ -14,8 +14,8 @@ Source of truth (edit these):
 The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
 downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
 <version> <agent> <event>`, wrapped so that a missing or failing zdack fails visibly (hook_command()).
-Outside a zdack project (no zdack.toml here or above) a hook command exits 0 before it looks for
-zdack, so a missing zdack blocks nothing in other repositories.
+When zdack is missing, a hook command fails visibly only in a zdack project (a zdack.toml in the
+payload's cwd, the working directory, or above), so it blocks nothing in other repositories.
 
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
     cli/Cargo.toml        version = "…"             the zdack command's version (its [package])
@@ -107,14 +107,19 @@ def hook_command(agent: str, event: str) -> str:
     """
     fail = fail_code(agent, event)
     on_purpose = "2" if fail == 2 else "1|2"  # the engine has already said why on stderr
+    run = f"zdack hook --expect-version {META['version']} {agent} {event}"
     return (
-        # Not a zdack project (no zdack.toml here or above): nothing to guard, as in the engine.
-        # Pure parameter expansion: no external program, so it ends whatever the PATH holds.
-        'd=${PWD:-/}; while [ ! -f "$d/zdack.toml" ]; do [ -z "$d" ] || [ "$d" = / ] && exit 0; d=${d%/*}; done; '
-        f'command -v zdack >/dev/null 2>&1 || {{ echo "{NOT_INSTALLED}" >&2; exit {fail}; }}; '
-        f"zdack hook --expect-version {META['version']} {agent} {event}; c=$?; "
+        # zdack decides from the payload's cwd whether this is a zdack project.
+        f"if command -v zdack >/dev/null 2>&1; then {run}; c=$?; "
         f"case $c in 0) exit 0;; {on_purpose}) exit {fail};; esac; "
-        f'echo "{FAILED}" >&2; exit {fail}'
+        f'echo "{FAILED}" >&2; exit {fail}; fi; '
+        # zdack is missing: fail visibly only in a zdack project, found from every cwd in the
+        # payload and the working directory (Mistral Vibe runs hooks in the plugin's directory).
+        # Parameter expansion walks up, so the loops end whatever the PATH holds.
+        'p=$(cat 2>/dev/null); { printf "%s\\n" "$p" | grep -o \'"cwd"[[:space:]]*:[[:space:]]*"[^"]*"\' 2>/dev/null | sed \'s/.*"\\([^"]*\\)"$/\\1/\' 2>/dev/null; '
+        'printf "%s\\n" "$PWD"; } | { r=0; while IFS= read -r d; do while :; do '
+        f'[ -f "$d/zdack.toml" ] && r={fail}; case $d in ""|/) break;; esac; d=${{d%/*}}; done; done; '
+        f'[ $r = 0 ] || echo "{NOT_INSTALLED}" >&2; exit $r; }}'
     )
 
 
@@ -282,7 +287,7 @@ def vibe_hooks() -> str:
             f'name = "{name}"',
             f'type = "{kind}"',
             *([f'match = "{match}"'] if match else []),
-            f"command = '{hook_command('vibe', event)}'",
+            f"command = {json.dumps(hook_command('vibe', event), ensure_ascii=False)}",  # a TOML basic string
             f"timeout = {float(TIMEOUT[event])}",
             # Vibe lets a call through when a non-strict pre_tool hook fails.
             *(["strict = true"] if event == "pre-tool" else []),

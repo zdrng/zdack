@@ -1,6 +1,6 @@
 [package]
 name = "zdack"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 # Let chains and the edition need it; an older rustc fails with this message instead of odd errors.
 rust-version = "1.88"

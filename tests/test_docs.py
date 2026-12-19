@@ -48,7 +48,9 @@ class ProtectedFiles(unittest.TestCase):
 
     def setUp(self) -> None:
         self.dirs = [d.lower() + "/" for d in rust_strings(HOOK, "RULE_DIRS")]
-        names = rust_strings(HOOK, "RULE_NAMES") + rust_strings(HOOK, "VERIFY_SCRIPT")
+        names = rust_strings(HOOK, "RULE_NAMES") + rust_strings(HOOK, "VERIFY_SCRIPT") + rust_strings(HOOK, "WEB_RULES")
+        # Configs matched by stem, with any extension, and tsconfig*.json (rule_name()).
+        names += [stem + "*" for stem in rust_strings(HOOK, "RULE_STEMS")] + ["tsconfig*.json"]
         # The files `violations` treats by name: the spec, and Cargo.toml's lint sections.
         names += re.findall(r'\bnamed\("([^"]+)"\)', HOOK)
         self.engine = {n.lower() for n in names} | set(self.dirs)
@@ -69,7 +71,8 @@ class ProtectedFiles(unittest.TestCase):
         self.assertIsNotNone(pattern)
         assert pattern is not None
         # zdack's own state is not a file the user approves: it is refused outright.
-        entries = [e.replace("\\", "").lower() for e in pattern.group(1).split("|") if e != "zdack-state-"]
+        # Regex syntax aside (character classes, groups, escapes), each entry names a listed file.
+        entries = [re.sub(r"[()\\]", "", re.sub(r"\[[^\]]*\]\*", "*", e)).lower() for e in pattern.group(1).split("|") if e != "zdack-state-"]
         missing = [e for e in entries if not any(e in name for name in self.listed)]
         self.assertEqual(missing, [])
 

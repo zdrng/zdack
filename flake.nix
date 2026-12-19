@@ -88,7 +88,7 @@
                 # Browser tests: Playwright's browsers from nixpkgs, so @playwright/test in
                 # apps/web/package.json must be this version exactly (playwright-driver.version).
                 playwright-driver.browsers
-                # Hook engine, its tests and scripts/build.py (the hooks need python3 >= 3.9).
+                # scripts/build.py and the plugin's tests (the hooks themselves are the zdack command).
                 python3
                 # Runs the hook tests on Python 3.9, the minimum the README promises (nixpkgs no
                 # longer ships 3.9): `uv run --no-project --python 3.9 python -m unittest ...`.
