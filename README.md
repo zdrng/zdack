@@ -76,7 +76,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 
 ### Requirements
 
-You install these and put them on the PATH (or in the project's dev shell); zdack never installs or manages them, and `verify.sh` fails, naming the tool, when one it needs is missing. In this repository `nix develop` has all of them except Kani.
+You install these and put them on the PATH (or in the project's dev shell); zdack never installs or manages them, and `verify.sh` fails, naming the tool, when one it needs is missing. In this repository `nix develop` has all of them except Kani and `zdack` itself (`nix profile install github:zdrng/zdack` installs it from this flake).
 
 - **The hooks:** `zdack`, at the plugin's version (above).
 - **`scripts/verify.sh --quick`** (the stop gate): Rust stable with `rustfmt` and `clippy`.
