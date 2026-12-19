@@ -15,7 +15,7 @@
 //! this crate an event can be read (`kind`) but not made, whatever [`EventKind`] variants exist.
 
 use crate::auth::Authenticated;
-use crate::model::{State, Todo};
+use crate::model::{KeyUse, State, Todo};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -159,7 +159,7 @@ impl Event {
 
 /// What an event says, as plain data. Anyone can write one down (a shell parsing its journal
 /// does), but only the core turns one into an [`Event`], and only an `Event` changes state.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKind {
     /// A todo was created.
     Created {
@@ -198,19 +198,68 @@ pub enum EventKind {
         /// Content.
         message: String,
     },
-    /// An accepted request's key, with the request it was used for. Whose key it is follows from
-    /// the claim (another requester's key is another key). Later, the same request of the same
-    /// requester with this key is a retry and decides nothing; another request with it is refused.
+    /// An accepted request's key, with the request it was used for and what that request was
+    /// told. Whose key it is follows from the claim (another requester's key is another key).
+    /// Later, the same request of the same requester with this key is a retry: it decides nothing
+    /// and is told `told` again; another request with it is refused.
     KeyUsed {
         /// The key.
         key: IdempotencyKey,
         /// The request it was used for, and so whose key it is.
         claim: Claim,
+        /// What the request was told: its other events, in order (none when it had nothing to do).
+        told: Vec<EventKind>,
     },
 }
 
-/// The result of `decide`: the events to commit, or why the request was rejected.
-pub type Outcome = Result<Vec<Event>, DecideError>;
+/// What `decide` accepted a request as. `E` is how its events are held: sealed [`Event`]s in a
+/// decision, plain [`EventKind`]s in a [`Record`](crate::ledger::Record).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Accepted<E = Event> {
+    /// Carried out now: the events to commit, the record of its key ([`EventKind::KeyUsed`]) last.
+    Now(Vec<E>),
+    /// A retry: its requester used its key for exactly this request before. Nothing is committed;
+    /// it is told again what that request was told, whatever happened since.
+    Retry(Vec<EventKind>),
+}
+
+impl Accepted {
+    /// The events to commit: none for a retry.
+    #[must_use]
+    pub fn events(&self) -> &[Event] {
+        match self {
+            Self::Now(events) => events,
+            Self::Retry(_) => &[],
+        }
+    }
+
+    /// What the requester is told: the request's events without the record of its key, or, for
+    /// a retry, what the request it repeats was told. A create is told its new todo either way.
+    #[must_use]
+    pub fn told(&self) -> Vec<EventKind> {
+        match self {
+            Self::Now(events) => events
+                .iter()
+                .map(Event::kind)
+                .filter(|e| !matches!(e, EventKind::KeyUsed { .. }))
+                .cloned()
+                .collect(),
+            Self::Retry(told) => told.clone(),
+        }
+    }
+
+    /// The same, as plain data: what a record holds of it.
+    #[must_use]
+    pub fn kinds(&self) -> Accepted<EventKind> {
+        match self {
+            Self::Now(events) => Accepted::Now(events.iter().map(|e| e.kind().clone()).collect()),
+            Self::Retry(told) => Accepted::Retry(told.clone()),
+        }
+    }
+}
+
+/// The result of `decide`: what the request was accepted as, or why it was rejected.
+pub type Outcome = Result<Accepted, DecideError>;
 
 /// Why a request was rejected. A rejected request does not use up its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -319,20 +368,23 @@ pub(crate) fn reopened(todo: &Todo) -> Todo {
 }
 
 /// What a request's key says before anything else is decided: `None` for a key its requester has
-/// not used, `Some(Ok(()))` for a retry (the same request again, so nothing more to do), and
-/// `Some(Err(KeyReused))` for a key its requester used for a different request. `first` is what
-/// the key was first used for, if it was.
-pub(crate) fn key_check(first: Option<&Claim>, claim: &Claim) -> Option<Result<(), DecideError>> {
+/// not used, `Some(Ok(told))` for a retry (the same request again: nothing more to do, and it is
+/// told `told`, what the first one was told), and `Some(Err(KeyReused))` for a key its requester
+/// used for a different request. `first` is the key's record, if it was used.
+pub(crate) fn key_check(
+    first: Option<&KeyUse>,
+    claim: &Claim,
+) -> Option<Result<Vec<EventKind>, DecideError>> {
     first.map(|earlier| {
-        if earlier == claim {
-            Ok(())
+        if earlier.claim == *claim {
+            Ok(earlier.told.clone())
         } else {
             Err(DecideError::KeyReused)
         }
     })
 }
 
-/// Decides which events an envelope produces. Pure, total and read-only: it sees `&State`.
+/// Decides what an envelope comes to. Pure, total and read-only: it sees `&State`.
 /// Shells reach it only through `Tx::decide`, on the snapshot of their transaction.
 ///
 /// # Errors
@@ -343,14 +395,17 @@ pub(crate) fn decide(s: &State, envelope: &Envelope) -> Outcome {
     let claim = Claim::of(&envelope.request);
     let first = s.key_use(claim.actor(), envelope.key);
     if let Some(retry) = key_check(first, &claim) {
-        return retry.map(|()| vec![]); // a retry decides nothing; another request is refused
+        // A retry decides nothing and is told what the first one was; another request is refused.
+        return retry.map(Accepted::Retry);
     }
     let mut events = decide_request(s, &envelope.request)?;
+    let told = events.iter().map(|e| e.kind().clone()).collect();
     events.push(Event::new(EventKind::KeyUsed {
         key: envelope.key,
         claim,
+        told,
     }));
-    Ok(events)
+    Ok(Accepted::Now(events))
 }
 
 fn decide_request(s: &State, request: &Request) -> Result<Vec<Event>, DecideError> {
@@ -421,8 +476,14 @@ pub(crate) fn apply(mut s: State, e: &Event) -> State {
             s.deleted.insert(*id);
         }
         EventKind::Logged { .. } => {}
-        EventKind::KeyUsed { key, claim } => {
-            s.used_keys.insert((claim.actor(), *key), claim.clone());
+        EventKind::KeyUsed { key, claim, told } => {
+            s.used_keys.insert(
+                (claim.actor(), *key),
+                KeyUse {
+                    claim: claim.clone(),
+                    told: told.clone(),
+                },
+            );
         }
     }
     s

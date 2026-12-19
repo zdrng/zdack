@@ -18,16 +18,16 @@
 //! the world's guests do not send.
 
 use crate::auth::{Actor, Authenticated, Sessions};
-use crate::ledger::{Divergence, Entry, Ledger, Rerun, replay};
+use crate::ledger::{Divergence, Entry, Ledger, Record, Rerun, replay};
 use crate::logic::{
-    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply, apply_all,
-    decide,
+    Accepted, Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Request, UserCmd, apply,
+    apply_all, decide,
 };
-use crate::model::State;
+use crate::model::{KeyUse, State};
 use crate::read::{Query, QueryEnvelope, QueryError, Row, View, answer, query};
 use crate::spec::{
-    self, Act, Answer, Answered, Ask, Asked, Came, Command, Decide, Logged, Outcome, Replay,
-    RerunStep, Step, Verdict,
+    self, Act, Answer, Answered, Ask, Asked, Came, Command, Decide, Outcome, Replay, RerunStep,
+    Step, Verdict,
 };
 use alloc::string::String;
 use alloc::vec;
@@ -55,7 +55,7 @@ const KEYS: [IdempotencyKey; 3] = [
 ];
 pub(crate) const BOUNDS: Bounds = Bounds {
     max_depth: 6,
-    max_states: 200_000,
+    max_states: 400_000,
 };
 
 fn title() -> Title {
@@ -118,10 +118,7 @@ fn check_with(decide: Decide, ask: Ask) -> Result<Stats, Failure<State, Envelope
         State::default(),
         &all_envelopes(),
         BOUNDS,
-        |s, env| match decide(s, env) {
-            Ok(events) => apply_all(s.clone(), &events),
-            Err(_) => s.clone(),
-        },
+        |s, env| decided_by(decide, s, env).1,
         |s, env| {
             for q in &queries {
                 spec::check_query(ask, s, q)?;
@@ -257,9 +254,15 @@ fn survey_with(
 /// only: a second one would double the main world). I1 holds in it; exploring from it as well
 /// over-approximates what is reachable, which only adds states to check.
 pub(crate) fn boundary_start() -> State {
-    let other_message = Claim::Guest(GuestCmd::Log {
-        message: "ho".into(),
-    });
+    let other_message = KeyUse {
+        claim: Claim::Guest(GuestCmd::Log {
+            message: "ho".into(),
+        }),
+        told: vec![EventKind::Logged {
+            actor: None,
+            message: "ho".into(),
+        }],
+    };
     State {
         next_id: u32::MAX - 1,
         used_keys: [((None, KEYS[0]), other_message)].into_iter().collect(),
@@ -383,7 +386,7 @@ fn coverage_has_teeth() {
     reason = "must match the `Decide` signature"
 )]
 fn broken_noop(_: &State, _: &Envelope) -> Outcome {
-    Ok(vec![])
+    Ok(Accepted::Now(vec![]))
 }
 
 /// Does everything that is asked, without checks.
@@ -413,14 +416,16 @@ fn broken_permissive(s: &State, env: &Envelope) -> Outcome {
         Request::User(_, UserCmd::Reopen { id }) => EventKind::Reopened { id: *id, by },
         Request::User(_, UserCmd::Delete { id }) => EventKind::Deleted { id: *id, by },
     };
-    Ok(vec![Event::new(event), key_used(env)])
+    let told = vec![event.clone()];
+    Ok(Accepted::Now(vec![Event::new(event), key_used(env, told)]))
 }
 
-/// The record of `env`'s key, as the real `decide` makes it.
-fn key_used(env: &Envelope) -> Event {
+/// The record of `env`'s key, told `told`, as the real `decide` makes it.
+fn key_used(env: &Envelope, told: Vec<EventKind>) -> Event {
     Event::new(EventKind::KeyUsed {
         key: env.key,
         claim: Claim::of(&env.request),
+        told,
     })
 }
 
@@ -436,8 +441,8 @@ fn broken_no_idempotency(s: &State, env: &Envelope) -> Outcome {
 /// A key table without the requests: a key its requester has used makes any request of theirs a
 /// "retry", whatever it asks for (a store keyed by `(actor, key)` alone).
 fn broken_reused_key_is_a_retry(s: &State, env: &Envelope) -> Outcome {
-    if s.is_key_used(env.request.actor(), env.key) {
-        return Ok(vec![]);
+    if let Some(first) = s.key_use(env.request.actor(), env.key) {
+        return Ok(Accepted::Retry(first.told.clone()));
     }
     decide(s, env)
 }
@@ -448,6 +453,30 @@ fn broken_refuses_a_retry(s: &State, env: &Envelope) -> Outcome {
         return Err(DecideError::KeyReused);
     }
     decide(s, env)
+}
+
+/// A retry decided again on the state as it is now, instead of repeating the original outcome: a
+/// create's retry is told a new ID, a retried complete of a todo deleted since is not found.
+fn broken_retry_recomputes(s: &State, env: &Envelope) -> Outcome {
+    let actor = env.request.actor();
+    let retry = s
+        .key_use(actor, env.key)
+        .is_some_and(|first| first.claim == Claim::of(&env.request));
+    if !retry {
+        return decide(s, env);
+    }
+    let mut forgotten = s.clone();
+    forgotten.used_keys.remove(&(actor, env.key));
+    decide(&forgotten, env).map(|again| Accepted::Retry(again.told()))
+}
+
+/// A retry told nothing of the original outcome: accepted, but a create's retry does not get its
+/// ID back (the template's behaviour before F9 required the original outcome).
+fn broken_retry_tells_nothing(s: &State, env: &Envelope) -> Outcome {
+    match decide(s, env) {
+        Ok(Accepted::Retry(_)) => Ok(Accepted::Retry(vec![])),
+        other @ (Ok(Accepted::Now(_)) | Err(_)) => other,
+    }
 }
 
 /// Rejects everything. Never does harm, never does anything useful.
@@ -517,6 +546,16 @@ fn spec_has_teeth() {
         "F9",
         check_with(broken_refuses_a_retry, query),
     );
+    assert_caught_by(
+        "retry_recomputes: a retry is decided again instead of told the original outcome",
+        "F9",
+        check_with(broken_retry_recomputes, query),
+    );
+    assert_caught_by(
+        "retry_tells_nothing: a create's retry is not told its todo",
+        "F9",
+        check_with(broken_retry_tells_nothing, query),
+    );
     assert_caught("rejects_all", check_with(broken_rejects_all, query));
     assert_caught("query_leaks", check_with(decide, broken_query_leaks));
     assert_caught("query_empty", check_with(decide, broken_query_empty));
@@ -553,38 +592,44 @@ fn decided_and_applied_by(
     env: &Envelope,
 ) -> (Outcome, State) {
     let out = decide(s, env);
-    let after = match &out {
-        Ok(events) => events.iter().fold(s.clone(), apply),
-        Err(_) => s.clone(),
-    };
+    let after = out
+        .as_ref()
+        .map_or(&[][..], Accepted::events)
+        .iter()
+        .fold(s.clone(), apply);
     (out, after)
 }
 
 /// "Complete all": completing a todo also completes the requester's other open todos.
 fn broken_completes_siblings(s: &State, env: &Envelope) -> Outcome {
-    let mut events = decide(s, env)?;
-    if let Request::User(who, UserCmd::Complete { id }) = &env.request {
-        if !events.is_empty() {
-            let siblings = s
-                .todos
-                .iter()
-                .filter(|(other, t)| *other != id && t.owner == who.user() && !t.done);
-            for (other, _) in siblings {
-                events.push(Event::new(EventKind::Completed {
-                    id: *other,
-                    by: who.user(),
-                }));
-            }
-        }
+    let out = decide(s, env)?;
+    let (Request::User(who, UserCmd::Complete { id }), Accepted::Now(mut events)) =
+        (&env.request, out.clone())
+    else {
+        return Ok(out);
+    };
+    // The siblings go before the key's record, which tells them too: a consistent decision.
+    let _key = events.pop();
+    let siblings = s
+        .todos
+        .iter()
+        .filter(|(other, t)| *other != id && t.owner == who.user() && !t.done);
+    for (other, _) in siblings {
+        events.push(Event::new(EventKind::Completed {
+            id: *other,
+            by: who.user(),
+        }));
     }
-    Ok(events)
+    let told = events.iter().map(|e| e.kind().clone()).collect();
+    events.push(key_used(env, told));
+    Ok(Accepted::Now(events))
 }
 
 /// Swallows a refusal: a complete or delete of a foreign or missing todo is "accepted" with
 /// nothing but its key, so a retry later is silently a no-op.
 fn broken_swallows_refusal(s: &State, env: &Envelope) -> Outcome {
     match decide(s, env) {
-        Err(DecideError::NotFound) => Ok(vec![key_used(env)]),
+        Err(DecideError::NotFound) => Ok(Accepted::Now(vec![key_used(env, vec![])])),
         other @ (Ok(_) | Err(DecideError::IdSpaceExhausted | DecideError::KeyReused)) => other,
     }
 }
@@ -625,9 +670,13 @@ fn broken_apply_counts_requests(s: State, e: &Event) -> State {
 fn store_keeps_refused_key(s: &State, env: &Envelope) -> (Outcome, State) {
     let (out, mut after) = decided_and_applied_by(apply, s, env);
     if out.is_err() {
-        after
-            .used_keys
-            .insert((env.request.actor(), env.key), Claim::of(&env.request));
+        after.used_keys.insert(
+            (env.request.actor(), env.key),
+            KeyUse {
+                claim: Claim::of(&env.request),
+                told: vec![],
+            },
+        );
     }
     (out, after)
 }
@@ -703,7 +752,7 @@ fn over_fetching_is_caught_by_the_core() {
 const OBSERVERS: [spec::Observer; 3] = [None, Some(USERS[0]), Some(USERS[1])];
 
 /// With two keys per requester at most six requests are accepted, so depth 6 reaches every state
-/// of the N1 world (2,368; a seventh step adds none).
+/// of the N1 world (9,536; a seventh step adds none: every change uses up a fresh key).
 const NI_BOUNDS: Bounds = Bounds {
     max_depth: 6,
     max_states: 200_000,
@@ -811,10 +860,7 @@ fn ni_envelopes() -> Vec<Envelope> {
 /// An implementation's `decide`, committed with the real `apply`.
 pub(crate) fn decided_by(decide: Decide, s: &State, env: &Envelope) -> (Outcome, State) {
     let out = decide(s, env);
-    let after = match &out {
-        Ok(events) => apply_all(s.clone(), events),
-        Err(_) => s.clone(),
-    };
+    let after = apply_all(s.clone(), out.as_ref().map_or(&[], Accepted::events));
     (out, after)
 }
 
@@ -1036,8 +1082,8 @@ fn broken_apply_ids_count_completions(s: State, e: &Event) -> State {
 
 /// Idempotency keys shared by everyone: a key another user has used makes a request a "retry".
 fn broken_keys_shared(s: &State, env: &Envelope) -> Outcome {
-    if s.used_keys.keys().any(|(_, key)| *key == env.key) {
-        return Ok(vec![]);
+    if let Some((_, first)) = s.used_keys.iter().find(|((_, key), _)| *key == env.key) {
+        return Ok(Accepted::Retry(first.told.clone()));
     }
     decide(s, env)
 }
@@ -1049,7 +1095,7 @@ fn broken_reuse_is_global(s: &State, env: &Envelope) -> Outcome {
     let reused = s
         .used_keys
         .iter()
-        .any(|((_, key), first)| *key == env.key && *first != claim);
+        .any(|((_, key), first)| *key == env.key && first.claim != claim);
     if reused && !s.is_key_used(env.request.actor(), env.key) {
         return Err(DecideError::KeyReused);
     }
@@ -1163,6 +1209,11 @@ fn d1_is_the_only_flow_and_it_is_real() {
 // explored. Each commit is judged by `spec::check_commit` against the state it lands on, and
 // after every step the journal must restore to the state (F6). Whenever nothing is in flight,
 // the request log must rerun to the same outcomes and the same state (F7).
+//
+// Writing a commit's record can fail, as a disk or a log pipe can: the journal entry, or the log
+// line after the entry was written. Every commit step comes in three kinds (the record is
+// written; the journal write fails; the log write fails), and `spec::judge_record` judges what a
+// failed record left (P13, U7).
 
 const CLIENTS: usize = 2;
 
@@ -1195,7 +1246,7 @@ struct World {
     ledger: Ledger,
     journal: Vec<Entry>,
     /// Log lines the store wrote in the current step, until [`absorb`] reruns them.
-    log: Vec<Logged>,
+    log: Vec<Record>,
     /// The state the log written so far reruns to, or `None` once a line reran differently.
     replayed: Option<State>,
     flights: [Flight; CLIENTS],
@@ -1223,79 +1274,219 @@ fn absorb(mut w: World, rerun: RerunStep) -> World {
     w
 }
 
+/// How writing a commit's record goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    /// The journal entry (if any) and the log line are written.
+    Recorded,
+    /// The journal entry cannot be written (a request with no entry does not write the journal).
+    JournalFails,
+    /// The journal entry (if any) is written, the log line cannot be.
+    LogFails,
+}
+
 /// One step of one client.
 #[derive(Clone, Copy, Debug)]
 enum Op {
     /// The client's request arrives at the store.
     Send { client: usize, envelope: usize },
-    /// The store commits the client's request.
-    Commit { client: usize },
+    /// The store commits the client's request, writing its record as `write` says.
+    Commit { client: usize, write: Write },
     /// The store writes the log line of the client's committed request (only a store that logs
     /// after unlocking; the others write it in the commit step, under the lock).
     Log { client: usize },
 }
 
-/// What one commit did, for the spec to judge.
+/// What one commit step did, for the spec to judge: the request, what was decided for it,
+/// whether its record was written, and what the client was told (`None`: nothing, unavailable).
+/// The states and journals before and after are the worlds around the step.
 struct Committed {
-    before: State,
     envelope: Envelope,
     outcome: Outcome,
-    after: State,
+    recorded: bool,
+    told: Option<Outcome>,
 }
 
 /// A store as the model sees it: one step of one client on a world.
 type Store = fn(&World, Op, &[Envelope]) -> (World, Option<Committed>);
 
-/// Commits `envelope` through the real ledger in one `transact`, journaling its entry.
-fn commit_through_ledger(next: &mut World, envelope: &Envelope) -> Outcome {
-    let journal = &mut next.journal;
-    let committed = next.ledger.transact(|tx| {
-        let decision = tx.decide(envelope);
-        tx.commit(decision, |entry| {
-            journal.push(entry.clone());
-            Ok::<(), Infallible>(())
-        })
-    });
-    match committed {
-        Ok(outcome) => outcome,
-        Err(never) => match never {},
+/// A record that was not written.
+#[derive(Debug)]
+struct Unrecorded;
+
+/// How a store writes a commit's record into its journal and its log, as `write` says it goes.
+type Recorder = fn(&mut Vec<Entry>, &mut Vec<Record>, &Record, Write) -> Result<(), Unrecorded>;
+
+/// The template shell's record write (`Store` in `server-shell/src/store.rs`): the journal entry
+/// first, then the log line. A log line that cannot be written takes the entry back, so a failed
+/// record leaves nothing behind.
+fn write_ahead(
+    journal: &mut Vec<Entry>,
+    log: &mut Vec<Record>,
+    record: &Record,
+    write: Write,
+) -> Result<(), Unrecorded> {
+    let entry = record.entry();
+    if let Some(entry) = &entry {
+        if write == Write::JournalFails {
+            return Err(Unrecorded);
+        }
+        journal.push(entry.clone());
     }
+    if write == Write::LogFails {
+        if entry.is_some() {
+            journal.pop();
+        }
+        return Err(Unrecorded);
+    }
+    log.push(record.clone());
+    Ok(())
 }
 
-/// The real ledger, as the template's shell uses it. `decide` and `commit` happen in one
-/// `transact`, whose `Decision` cannot leave it (trybuild cases): no commit of another request
-/// can come in between, so a request is decided on the state its commit lands on. The log line
-/// is written in the same step, while the store is still locked, so the log order is the commit
-/// order. Arrival only queues the envelope.
-fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Committed>) {
+/// Broken: a log line that cannot be written leaves the journal entry written before it.
+fn write_ahead_keeps_the_entry(
+    journal: &mut Vec<Entry>,
+    log: &mut Vec<Record>,
+    record: &Record,
+    write: Write,
+) -> Result<(), Unrecorded> {
+    if write == Write::LogFails {
+        journal.extend(record.entry());
+        return Err(Unrecorded);
+    }
+    write_ahead(journal, log, record, write)
+}
+
+/// Commits `envelope` through the real ledger in one `transact`, its record written by
+/// `recorder`. The client is told the outcome `commit` returns: only once the record is written.
+fn commit_through_ledger(
+    next: &mut World,
+    envelope: &Envelope,
+    recorder: Recorder,
+    write: Write,
+) -> Result<Outcome, Unrecorded> {
+    let (journal, log) = (&mut next.journal, &mut next.log);
+    next.ledger.transact(|tx| {
+        let decision = tx.decide(envelope);
+        tx.commit(decision, |record| recorder(journal, log, record, write))
+    })
+}
+
+/// The arrival of a request: it only queues the envelope.
+fn arrive(w: &World, client: usize, envelope: usize) -> (World, Option<Committed>) {
     let mut next = w.clone();
+    if next.flights[client] == Flight::Idle {
+        next.flights[client] = Flight::Sent(envelope);
+    }
+    (next, None)
+}
+
+/// The real ledger, as the template's shell uses it, with its record written by `recorder`.
+/// `decide` and `commit` happen in one `transact`, whose `Decision` cannot leave it (trybuild
+/// cases): no commit of another request can come in between, so a request is decided on the
+/// state its commit lands on. The record (journal entry and log line) is written in the commit,
+/// before the events are applied, while the store is still locked, so the log order is the
+/// commit order. Arrival only queues the envelope.
+fn ledger_store_with(
+    recorder: Recorder,
+    w: &World,
+    op: Op,
+    envelopes: &[Envelope],
+) -> (World, Option<Committed>) {
     match op {
-        Op::Send { client, envelope } => {
-            if next.flights[client] == Flight::Idle {
-                next.flights[client] = Flight::Sent(envelope);
-            }
-            (next, None)
-        }
-        Op::Commit { client } => {
+        Op::Send { client, envelope } => arrive(w, client, envelope),
+        Op::Commit { client, write } => {
+            let mut next = w.clone();
             let Flight::Sent(index) = next.flights[client] else {
                 return (next, None);
             };
             let envelope = envelopes[index].clone();
-            let before = next.ledger.state.clone();
-            let outcome = commit_through_ledger(&mut next, &envelope);
-            next.log.push(Logged::of(&envelope, &outcome));
+            let outcome = decide(&next.ledger.state, &envelope);
+            let told = commit_through_ledger(&mut next, &envelope, recorder, write).ok();
             next.flights[client] = Flight::Idle;
-            let after = next.ledger.state.clone();
             let done = Committed {
-                before,
                 envelope,
                 outcome,
-                after,
+                recorded: told.is_some(),
+                told,
             };
             (next, Some(done))
         }
-        Op::Log { .. } => (next, None),
+        Op::Log { .. } => (w.clone(), None),
     }
+}
+
+/// The real ledger with the template shell's record write.
+fn ledger_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option<Committed>) {
+    ledger_store_with(write_ahead, w, op, envelopes)
+}
+
+/// Broken: the real ledger, but a failed log line leaves its journal entry in the journal.
+fn store_keeps_unrecorded_entry(
+    w: &World,
+    op: Op,
+    envelopes: &[Envelope],
+) -> (World, Option<Committed>) {
+    ledger_store_with(write_ahead_keeps_the_entry, w, op, envelopes)
+}
+
+/// The request client `client` has in flight, if any.
+fn in_flight(w: &World, client: usize, envelopes: &[Envelope]) -> Option<Envelope> {
+    match w.flights[client] {
+        Flight::Sent(index) => envelopes.get(index).cloned(),
+        Flight::Idle | Flight::Decided(..) | Flight::Unlogged(..) => None,
+    }
+}
+
+/// Broken: applies a decision before writing its record, and leaves it applied when the record
+/// cannot be written (a shell that changes its state, then writes the journal and the log). The
+/// ledger's commit rules this out; the spec must catch it anyway.
+fn store_applies_before_recording(
+    w: &World,
+    op: Op,
+    envelopes: &[Envelope],
+) -> (World, Option<Committed>) {
+    let Op::Commit { client, write } = op else {
+        return ledger_store(w, op, envelopes);
+    };
+    let Some(envelope) = in_flight(w, client, envelopes) else {
+        return (w.clone(), None);
+    };
+    if write == Write::Recorded {
+        return ledger_store(w, op, envelopes);
+    }
+    let mut next = w.clone();
+    let outcome = decide(&next.ledger.state, &envelope);
+    next.ledger.state = decided_by(decide, &next.ledger.state, &envelope).1;
+    next.flights[client] = Flight::Idle;
+    let done = Committed {
+        envelope,
+        outcome,
+        recorded: false,
+        told: None,
+    };
+    (next, Some(done))
+}
+
+/// Broken: when the record cannot be written, nothing is applied, but the client is told the
+/// decided outcome anyway (a shell that answers from the decision instead of the commit).
+fn store_answers_after_failed_record(
+    w: &World,
+    op: Op,
+    envelopes: &[Envelope],
+) -> (World, Option<Committed>) {
+    let (next, done) = ledger_store(w, op, envelopes);
+    let done = done.map(|c| {
+        if c.recorded {
+            c
+        } else {
+            Committed {
+                told: Some(c.outcome.clone()),
+                ..c
+            }
+        }
+    });
+    (next, done)
 }
 
 /// Broken: commits through the real ledger, but writes the log line in a later step, after the
@@ -1308,32 +1499,40 @@ fn store_logs_after_unlock(
 ) -> (World, Option<Committed>) {
     let mut next = w.clone();
     match op {
-        Op::Send { client, envelope } => {
-            if next.flights[client] == Flight::Idle {
-                next.flights[client] = Flight::Sent(envelope);
-            }
-            (next, None)
-        }
-        Op::Commit { client } => {
+        Op::Send { client, envelope } => arrive(w, client, envelope),
+        Op::Commit {
+            client,
+            write: Write::Recorded,
+        } => {
             let Flight::Sent(index) = next.flights[client] else {
                 return (next, None);
             };
             let envelope = envelopes[index].clone();
-            let before = next.ledger.state.clone();
-            let outcome = commit_through_ledger(&mut next, &envelope);
+            let journal = &mut next.journal;
+            let committed = next.ledger.transact(|tx| {
+                let decision = tx.decide(&envelope);
+                tx.commit(decision, |record| {
+                    journal.extend(record.entry());
+                    Ok::<(), Infallible>(())
+                })
+            });
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(never) => match never {},
+            };
             next.flights[client] = Flight::Unlogged(index, outcome.clone());
-            let after = next.ledger.state.clone();
             let done = Committed {
-                before,
                 envelope,
-                outcome,
-                after,
+                outcome: outcome.clone(),
+                recorded: true,
+                told: Some(outcome),
             };
             (next, Some(done))
         }
+        Op::Commit { .. } => (next, None),
         Op::Log { client } => {
             if let Flight::Unlogged(index, outcome) = core::mem::take(&mut next.flights[client]) {
-                next.log.push(Logged::of(&envelopes[index], &outcome));
+                next.log.push(Record::of(&envelopes[index], &outcome));
                 (next, None)
             } else {
                 (w.clone(), None)
@@ -1355,45 +1554,49 @@ fn non_atomic_store(w: &World, op: Op, envelopes: &[Envelope]) -> (World, Option
             }
             (next, None)
         }
-        Op::Commit { client } => {
+        Op::Commit {
+            client,
+            write: Write::Recorded,
+        } => {
             let Flight::Decided(index, outcome) = core::mem::take(&mut next.flights[client]) else {
                 return (w.clone(), None);
             };
             let envelope = envelopes[index].clone();
-            let before = next.ledger.state.clone();
-            if let Ok(events) = &outcome {
-                if !events.is_empty() {
-                    next.journal.push(Entry::of(&envelope, events));
-                    next.ledger.state = apply_all(before.clone(), events);
-                }
+            let record = Record::of(&envelope, &outcome);
+            next.journal.extend(record.entry());
+            next.log.push(record);
+            if let Ok(accepted) = &outcome {
+                next.ledger.state = apply_all(next.ledger.state.clone(), accepted.events());
             }
-            next.log.push(Logged::of(&envelope, &outcome));
-            let after = next.ledger.state.clone();
             let done = Committed {
-                before,
                 envelope,
-                outcome,
-                after,
+                outcome: outcome.clone(),
+                recorded: true,
+                told: Some(outcome),
             };
             (next, Some(done))
         }
-        Op::Log { .. } => (next, None),
+        Op::Commit { .. } | Op::Log { .. } => (w.clone(), None),
     }
 }
 
-/// Every client can send every envelope, so duplicates (a request and its retry) race too.
+const WRITES: [Write; 3] = [Write::Recorded, Write::JournalFails, Write::LogFails];
+
+/// Every client can send every envelope, so duplicates (a request and its retry) race too; every
+/// commit's record may be written or fail.
 fn any_client_any_envelope(envelopes: &[Envelope]) -> Vec<Op> {
     let mut ops = Vec::new();
     for client in 0..CLIENTS {
         for envelope in 0..envelopes.len() {
             ops.push(Op::Send { client, envelope });
         }
-        ops.push(Op::Commit { client });
+        ops.extend(WRITES.map(|write| Op::Commit { client, write }));
     }
     ops
 }
 
-/// Client `i` sends only envelope `i`: two different requests race, no duplicates.
+/// Client `i` sends only envelope `i`: two different requests race, no duplicates, every record
+/// written.
 fn one_envelope_each() -> Vec<Op> {
     (0..CLIENTS)
         .flat_map(|client| {
@@ -1402,7 +1605,10 @@ fn one_envelope_each() -> Vec<Op> {
                     client,
                     envelope: client,
                 },
-                Op::Commit { client },
+                Op::Commit {
+                    client,
+                    write: Write::Recorded,
+                },
             ]
         })
         .collect()
@@ -1444,8 +1650,9 @@ fn check_store(
     survey_store(store, replay, rerun, initial, envelopes, ops).map(|survey| survey.stats)
 }
 
-/// The concurrency world as a survey: every commit judged by `spec::judge_commit`, F6 after every
-/// step, F7 whenever nothing is in flight; records which properties applied.
+/// The concurrency world as a survey: every commit step judged by `spec::judge_record` and, when
+/// its record was written, by `spec::judge_commit`; F6 after every step, F7 whenever nothing is in
+/// flight; records which properties applied.
 fn survey_store(
     store: Store,
     replay: Replay,
@@ -1463,12 +1670,16 @@ fn survey_store(
             let (next, committed) = store(w, *op, envelopes);
             let mut verdicts = Vec::new();
             if let Some(c) = committed {
-                verdicts.extend(spec::judge_commit(
-                    &c.before,
-                    &c.envelope,
-                    &c.outcome,
-                    &c.after,
+                let (before, after) = (&w.ledger.state, &next.ledger.state);
+                verdicts.extend(spec::judge_record(
+                    c.recorded,
+                    c.told.as_ref(),
+                    (before, &w.journal),
+                    (after, &next.journal),
                 ));
+                if c.recorded {
+                    verdicts.extend(spec::judge_commit(before, &c.envelope, &c.outcome, after));
+                }
             }
             verdicts.push((
                 spec::journal_restores(replay, &next.journal, &next.ledger.state),
@@ -1552,7 +1763,15 @@ fn world_after(envelopes: &[Envelope]) -> World {
         )
         .0;
         absorb(
-            ledger_store(&sent, Op::Commit { client: 0 }, envelopes).0,
+            ledger_store(
+                &sent,
+                Op::Commit {
+                    client: 0,
+                    write: Write::Recorded,
+                },
+                envelopes,
+            )
+            .0,
             rerun_step,
         )
     })
@@ -1628,6 +1847,45 @@ fn a_non_atomic_store_is_caught() {
     );
 }
 
+// ───────────── Write-ahead: nothing counts before it is recorded ─────────────
+
+#[test]
+fn nothing_counts_before_it_is_recorded() {
+    let envelopes = concurrent_envelopes();
+    let ops = any_client_any_envelope(&envelopes);
+    let check = |store: Store| {
+        check_store(
+            store,
+            replay,
+            rerun_step,
+            World::default(),
+            &envelopes,
+            &ops,
+        )
+    };
+    // The record fails, and what was applied before it stays: a todo nobody was told of, and
+    // that a restart loses (F6 too).
+    assert_caught_by(
+        "applies_before_recording",
+        "P13",
+        check(store_applies_before_recording),
+    );
+    // The record fails, nothing is applied, and the client is told the outcome anyway: it
+    // believes in a todo that does not exist.
+    assert_caught_by(
+        "answers_after_failed_record",
+        "P13",
+        check(store_answers_after_failed_record),
+    );
+    // The log line fails after the journal entry was written, and the entry stays: the request
+    // did not happen here, but it would after a restart (and its retry would be journaled twice).
+    assert_caught_by(
+        "keeps_unrecorded_entry",
+        "U7",
+        check(store_keeps_unrecorded_entry),
+    );
+}
+
 // ───────────── Replay: the request log reruns ─────────────
 
 #[test]
@@ -1686,14 +1944,22 @@ fn a_whole_log_replays_and_a_changed_one_does_not() {
             &envelopes,
         )
         .0;
-        world = ledger_store(&sent, Op::Commit { client: 0 }, &envelopes).0;
+        world = ledger_store(
+            &sent,
+            Op::Commit {
+                client: 0,
+                write: Write::Recorded,
+            },
+            &envelopes,
+        )
+        .0;
         log.append(&mut world.log);
     }
     let state = &world.ledger.state;
-    let replays = |lines: &[Logged]| spec::log_replays(rerun_step, lines, state);
+    let replays = |lines: &[Record]| spec::log_replays(rerun_step, lines, state);
     assert_eq!(replays(&log), Verdict::Holds, "the log reruns");
     let mut changed = log.clone();
-    changed[2].outcome = Ok(vec![]);
+    changed[2].outcome = Ok(Accepted::Now(vec![]));
     assert!(replays(&changed).is_violated(), "a changed outcome");
     let mut swapped = log.clone();
     swapped.swap(0, 4);
@@ -1711,15 +1977,9 @@ fn a_rerun_reads_like_the_ledger() {
         max_depth: 3,
         ..BOUNDS
     };
-    let worlds = reachable(
-        State::default(),
-        &all_envelopes(),
-        shallow,
-        |s, env| match decide(s, env) {
-            Ok(events) => apply_all(s.clone(), &events),
-            Err(_) => s.clone(),
-        },
-    )
+    let worlds = reachable(State::default(), &all_envelopes(), shallow, |s, env| {
+        decided_by(decide, s, env).1
+    })
     .unwrap();
     for world in worlds {
         let rerun = Ledger {
@@ -1807,6 +2067,7 @@ fn all_entries() -> Vec<Entry> {
                                 .chain([EventKind::KeyUsed {
                                     key: used,
                                     claim: for_claim.clone(),
+                                    told: d.iter().cloned().collect(),
                                 }])
                                 .collect(),
                         );
@@ -1854,8 +2115,8 @@ fn broken_replay_trusts_storage(s: State, entry: &Entry) -> Result<State, Diverg
 /// restored state is valid, but it is not what the journal says happened.
 fn broken_replay_ignores_stored(s: State, entry: &Entry) -> Result<State, Divergence> {
     match decide(&s, &entry.envelope()) {
-        Ok(events) if !events.is_empty() => Ok(apply_all(s, &events)),
-        Ok(_) => Err(Divergence::Retry),
+        Ok(Accepted::Now(events)) => Ok(apply_all(s, &events)),
+        Ok(Accepted::Retry(_)) => Err(Divergence::Retry),
         Err(e) => Err(Divergence::Rejected(e)),
     }
 }
@@ -1933,6 +2194,10 @@ fn restore_names_the_first_divergent_entry() {
             EventKind::KeyUsed {
                 key: KEYS[2],
                 claim: Claim::User(USERS[1], UserCmd::Delete { id: IDS[0] }),
+                told: vec![EventKind::Deleted {
+                    id: IDS[0],
+                    by: USERS[1],
+                }],
             },
         ],
     });

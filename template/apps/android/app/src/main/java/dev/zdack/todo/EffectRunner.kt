@@ -29,7 +29,7 @@ class EffectRunner(private val baseUrl: String, private val token: String) {
                 is Call.CreateTodo -> {
                     val json = JSONObject().put("title", call.title).toString()
                     val (code, _) = request("POST", "/todos", json, call.idempotencyKey)
-                    if (code == 201 || code == 200) CallResult.Created else CallResult.Failed(failureFor(code))
+                    if (code == 201) CallResult.Created else CallResult.Failed(failureFor(code))
                 }
                 is Call.CompleteTodo -> {
                     val (code, _) = request("POST", "/todos/${call.id}/complete", null, call.idempotencyKey)

@@ -8,7 +8,7 @@
 //!    parsers (`wire.rs`), the same functions an HTTP request goes through.
 //! 3. **The core.** It is rerun on a [`Rerun`] through `Ledger::transact`, `Tx::decide` and
 //!    `Tx::commit`, as in production; a line logged as not persisted is rerun with a failing
-//!    journal write, as it happened. A line refused at the border is counted; it holds nothing to
+//!    record write, as it happened (nothing changes). A line refused at the border is counted; it holds nothing to
 //!    replay.
 //! 4. **The outcome.** The rerun outcome, written down as the log writes it, must equal the
 //!    logged one. The first line where it does not stops the replay: its number, the logged and
@@ -22,8 +22,8 @@
 //! (`server-core/src/incident.rs`).
 
 use crate::journal;
-use crate::log::{CommandOutcome, Line, QueryInput, QueryOutcome, Record, Sha};
-use crate::wire::{Reject, key_text};
+use crate::log::{CommandOutcome, Line, Logged, QueryInput, QueryOutcome, Sha};
+use crate::wire::{Reject, StoredEvent, key_text};
 use domain::{IdempotencyKey, UserId};
 use serde::Serialize;
 use server_core::{Claim, DecideError, Entry, EventKind, GuestCmd, Ledger, Query, Rerun, UserCmd};
@@ -159,7 +159,7 @@ pub(crate) fn replay(
     }
 }
 
-/// A journal write that failed, as a line logged `not_persisted` says.
+/// A record write that failed, as a line logged `not_persisted` says.
 #[derive(Debug)]
 struct NotPersisted;
 
@@ -171,12 +171,12 @@ struct Replayer {
 }
 
 impl Replayer {
-    fn step(&mut self, line: usize, record: Record) -> Result<(), ReplayError> {
+    fn step(&mut self, line: usize, record: Logged) -> Result<(), ReplayError> {
         match record {
-            Record::Command { input, outcome } => {
+            Logged::Command { input, outcome } => {
                 let (key, claim) = input.parse().map_err(|r| unreadable(line, r))?;
                 let written = outcome != CommandOutcome::NotPersisted;
-                let committed = self.rerun.command(key, &claim, |_entry| {
+                let committed = self.rerun.command(key, &claim, |_record| {
                     if written { Ok(()) } else { Err(NotPersisted) }
                 });
                 let replayed = CommandOutcome::of(&committed);
@@ -186,20 +186,20 @@ impl Replayer {
                 }
                 self.counts.commands = self.counts.commands.saturating_add(1);
             }
-            Record::Query { input, outcome } => {
+            Logged::Query { input, outcome } => {
                 let (reader, query) = input.parse();
                 let replayed = QueryOutcome::of(&self.rerun.query(reader, query));
                 same(line, &outcome, &replayed)?;
                 self.counts.queries = self.counts.queries.saturating_add(1);
             }
-            Record::Refused { .. } => self.counts.refused = self.counts.refused.saturating_add(1),
+            Logged::Refused { .. } => self.counts.refused = self.counts.refused.saturating_add(1),
         }
         Ok(())
     }
 }
 
 /// The line's record, after its build was checked.
-fn read(line: usize, text: &str, sha: &str) -> Result<Record, ReplayError> {
+fn read(line: usize, text: &str, sha: &str) -> Result<Logged, ReplayError> {
     // A log line is one JSON document on one line: serde's "line 1" would only confuse.
     let unreadable = |e: serde_json::Error| ReplayError::Unreadable {
         line,
@@ -253,19 +253,19 @@ fn emit(
     sha: &str,
     line: usize,
     history: &[(IdempotencyKey, Claim)],
-    record: Record,
+    record: Logged,
 ) -> Result<String, ReplayError> {
     let built: Vec<String> = history
         .iter()
         .map(|(key, claim)| format!("        ({}, {}),", rust_key(*key), rust_claim(claim)))
         .collect();
     let check = match record {
-        Record::Command { input, outcome } => {
+        Logged::Command { input, outcome } => {
             let (key, claim) = input.parse().map_err(|r| unreadable(line, r))?;
             command_check(line, &rust_key(key), &rust_claim(&claim), outcome)?
         }
-        Record::Query { input, outcome } => query_check(input, &outcome),
-        Record::Refused { .. } => return Err(ReplayError::NothingReachedTheCore { line }),
+        Logged::Query { input, outcome } => query_check(input, &outcome),
+        Logged::Refused { .. } => return Err(ReplayError::NothingReachedTheCore { line }),
     };
     let mut text = vec![
         format!(
@@ -288,18 +288,15 @@ fn command_check(
     claim: &str,
     outcome: CommandOutcome,
 ) -> Result<String, ReplayError> {
+    let rendered = |events: Vec<StoredEvent>| rust_events(events).map_err(|r| unreadable(line, r));
+    let accepted = |how: &str, events: String| {
+        format!(
+            "assert_eq!(\n        kinds(&decide(&before, &request)),\n        Ok(Accepted::{how}({events})),\n        \"the outcome the log records\"\n    );"
+        )
+    };
     let expected = match outcome {
-        CommandOutcome::Events(events) => {
-            let kinds = events
-                .into_iter()
-                .map(|e| e.parse().map(|kind| rust_event(&kind)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|r| unreadable(line, r))?;
-            format!(
-                "assert_eq!(\n        kinds(&decide(&before, &request)),\n        Ok(vec![{}]),\n        \"the outcome the log records\"\n    );",
-                kinds.join(", ")
-            )
-        }
+        CommandOutcome::Events(events) => accepted("Now", rendered(events)?),
+        CommandOutcome::Retry(told) => accepted("Retry", rendered(told)?),
         CommandOutcome::Refused(refusal) => {
             let error = match refusal {
                 crate::log::Refusal::NotFound => DecideError::NotFound,
@@ -310,7 +307,7 @@ fn command_check(
                 "assert_eq!(\n        kinds(&decide(&before, &request)),\n        Err(DecideError::{error:?}),\n        \"the outcome the log records\"\n    );"
             )
         }
-        CommandOutcome::NotPersisted => "assert!(\n        decide(&before, &request).is_ok_and(|events| !events.is_empty()),\n        \"accepted, as logged (its journal write failed, so nothing changed)\"\n    );".to_owned(),
+        CommandOutcome::NotPersisted => "assert!(\n        matches!(decide(&before, &request), Ok(Accepted::Now(_))),\n        \"carried out, as logged (its journal write failed, so nothing changed)\"\n    );".to_owned(),
     };
     Ok(format!(
         "    let request = envelope({key}, &{claim});\n    spec::check_step(decide, &before, &request).expect(\"the step obeys the spec\");\n    {expected}"
@@ -406,12 +403,22 @@ fn rust_event(e: &EventKind) -> String {
             "EventKind::Logged {{ actor: {}, message: {message:?}.into() }}",
             rust_actor(*actor)
         ),
-        EventKind::KeyUsed { key, claim } => format!(
-            "EventKind::KeyUsed {{ key: {}, claim: {} }}",
+        EventKind::KeyUsed { key, claim, told } => format!(
+            "EventKind::KeyUsed {{ key: {}, claim: {}, told: vec![{}] }}",
             rust_key(*key),
-            rust_claim(claim)
+            rust_claim(claim),
+            told.iter().map(rust_event).collect::<Vec<_>>().join(", ")
         ),
     }
+}
+
+/// Logged events, read back through the border's parsers and rendered as `vec![…]`.
+fn rust_events(events: Vec<StoredEvent>) -> Result<String, Reject> {
+    let kinds = events
+        .into_iter()
+        .map(|e| e.parse().map(|kind| rust_event(&kind)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!("vec![{}]", kinds.join(", ")))
 }
 
 #[cfg(test)]
@@ -762,7 +769,11 @@ mod tests {
                 return Ok(());
             };
             let envelope = Envelope { key: IdempotencyKey::from_raw(key), request };
-            let line = serde_json::to_string(&crate::log::CommandInput::of(&envelope)).unwrap();
+            let line = serde_json::to_string(&crate::log::CommandInput::of(
+                envelope.key,
+                &Claim::of(&envelope.request),
+            ))
+            .unwrap();
             let back: crate::log::CommandInput = serde_json::from_str(&line).unwrap();
             prop_assert_eq!(back.parse(), Ok((envelope.key, Claim::of(&envelope.request))));
         }

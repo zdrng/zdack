@@ -9,23 +9,46 @@ on:
   push:
   pull_request:
 
+# The jobs run repository code (verify.sh, pnpm install, Playwright): their token can only read.
+permissions:
+  contents: read
+
 jobs:
+  # The plugin side: workflow lint, generated adapters, then the zdack CLI (cli/), which is the
+  # hook engine every adapter calls: formatting, lints, its own tests, a release build, and the
+  # hook tests against that binary on the flake's Python and on Python 3.9 (the tests' minimum).
   hooks:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            cli/target
+          key: cli-${{ runner.os }}-${{ hashFiles('flake.lock', 'cli/Cargo.lock') }}
+          restore-keys: cli-${{ runner.os }}-
       - name: Workflow lint
         run: nix develop -c actionlint
       - name: Generated adapters are up to date
         run: nix develop -c python3 scripts/build.py --check
-      - name: Hook engine (flake Python)
+      - name: CLI format
+        run: nix develop -c cargo fmt --manifest-path cli/Cargo.toml --check
+      - name: CLI lints (warnings = errors)
+        run: nix develop -c cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets
+      - name: CLI tests
+        run: nix develop -c cargo test --manifest-path cli/Cargo.toml --locked
+      - name: CLI build
+        run: nix develop -c cargo build --manifest-path cli/Cargo.toml --locked --release
+      - name: Hook tests (flake Python)
         run: nix develop -c python3 -m unittest discover -s tests
-      # The README promises python3 >= 3.9 for the hooks. nixpkgs no longer ships 3.9, so the
-      # shell's uv fetches a standalone CPython 3.9 (reproducible locally with the same command).
-      - name: Hook engine (Python 3.9, the documented minimum)
+      - name: Hook tests and build.py (Python 3.9)
         run: |
           nix develop -c uv run --no-project --python 3.9 python scripts/build.py --check
           nix develop -c uv run --no-project --python 3.9 python -m unittest discover -s tests
@@ -33,21 +56,24 @@ jobs:
   template:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.local/share/pnpm/store
             template/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock', 'template/apps/web/pnpm-lock.yaml') }}
           restore-keys: cargo-${{ runner.os }}-
       # Normal mode: formatting, lints, core purity, the core as a WebAssembly module with zero
       # imports (the shell's rustc, lld and wasm-tools), tests, docs, bridge and supply chain
-      # (cargo-deny). Kani is not in nixpkgs and not installed here; verify.sh reports it as
+      # (cargo-deny), and the web shell: types, lints, build and browser tests (Node, pnpm,
+      # wasm-bindgen-cli and Playwright's browsers come from the dev shell too).
+      # Kani is not in nixpkgs and not installed here; verify.sh reports it as
       # skipped (it is mandatory only with --full).
       - name: Definition of Done
         working-directory: template

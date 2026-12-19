@@ -2,7 +2,7 @@ zdack project (this repository contains a zdack.toml). Load the `zdack` skill fo
 - Business logic lives only in the core crates listed in zdack.toml: no_std, pure, total, no panics.
 - Shells (HTTP, DB, UI, bindings) parse input, call the core, render output, execute effects. No decisions.
 - Complete mediation: every read and every write goes through the core. Shells never read or change state themselves.
-- Decide and commit are atomic by construction: decide gets only &State/&Facts; state changes only by applying events inside the core; a decision is committed only by the transaction it was made in.
+- Decide and commit are atomic by construction: decide gets only &State/&Facts; state changes only by applying events inside the core; a decision is committed only by the transaction it was made in; nothing counts before it is recorded: a commit applies and answers only after its record (journal entry, log line) is written.
 - No side effect the spec does not name: every command and event declares its frame (footprint in spec.rs); everything outside it stays unchanged.
 - No flow the spec does not name: what one user is told never depends on another user's data (noninterference, N… in spec.rs); every flow that remains is a named declassification (D…) the user approved.
 - No behaviour the spec does not decide: no property may be vacuous (each one applies in the model check), every input kind × outcome kind is reached or ruled out by a named X…, and the catalogue's questions about what the spec allows go to the user, never answered by the agent.

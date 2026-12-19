@@ -13,7 +13,7 @@ Each level catches errors the previous one cannot. Levels 0–4 are standard for
 | 1b | Binary purity | `crates/core-probe` for `wasm32v1-none` + wasm-tools | the compiled core, with every dependency, imports nothing: it has no way to reach a clock, randomness, files, the network or the environment | low, about a second |
 | 2 | Tests | proptest, trybuild, boundary tests | properties for many inputs; type guarantees stay in place | medium |
 | 3 | Model checking | `testkit::explore`, `testkit::noninterference` (`model_check.rs`) + teeth tests | **all** states of a small world, and all pairs of them one user cannot tell apart; the spec rejects broken implementations | medium |
-| 3b | Spec validation | `testkit::survey` (vacuity, outcome coverage) + the catalogue (`catalogue.rs`) | every property applied at least once, every input kind × outcome kind reached or ruled out by an `X…`; what the spec allows that may not be intended is put to the human as questions | low, seconds |
+| 3b | Spec validation | `testkit::survey` (vacuity, outcome coverage) + the catalogue (`catalogue.rs`) | every property applied at least once, every input kind × outcome kind reached or ruled out by an `X…`; what the spec allows that may not be intended is put to the human as questions | medium, like the model check |
 | 4 | Symbolic | Kani | **all** values of a type, bounded loops | medium–high |
 | 4b | Spec completeness | cargo-mutants + cargo-nextest (`verify.sh --full`, `/zdack:gaps`) | every mutant of a core crate is caught by a test or the spec, rejected by its types, or a reviewed equivalence: no behaviour the mutants reach is left unnamed | medium, minutes (before merge) |
 | 5 | Deductive | Verus, Aeneas→Lean, Creusot | unbounded proofs | high, critical cores only |
@@ -52,8 +52,8 @@ Verification answers "does the code meet the spec?". These answer "does the spec
 - **`testkit::survey`** explores like `explore` and records labels per transition, each with its shortest trace (breadth-first: the first sighting is on a shortest trace). `testkit::judged(&verdicts)` turns a step's `(Verdict, name)` list into labels and fails on the first violation, so a survey is also a full model check.
 - **Vacuity:** `never_applied`/`assert_applied` over the sightings of every world of the model check; `assert_vacuous` for the teeth (a world shrunk on purpose). `testkit::noninterference` fails as `Failure::Vacuous` when it compared no two states.
 - **Outcome coverage:** `coverage`/`assert_covered(worlds, universe, ruled_out)`: missing, contradicted (with the shortest trace), unlisted.
-- **Catalogue:** `cargo test --release -p <core> catalogue -- --nocapture`, a test that prints the outcome table and the open questions and fails on a stale `INTENDED` note. About two seconds for the template's server core, a tenth of a second for its app core.
-- **Cost:** the survey keeps one trace per label, not per state; the template's main server world (10,876 states, 641,684 transitions with the queries as inputs) is surveyed in about one and a half seconds in release mode. The catalogue's history variable (what each key was first used for) makes its world larger; it runs one step shallower.
+- **Catalogue:** `cargo test --release -p <core> catalogue -- --nocapture`, a test that prints the outcome table and the open questions and fails on a stale `INTENDED` note. Its world is as large as the model check's: under a minute for the template's server core, a fraction of a second for its app core.
+- **Cost:** the survey keeps one trace per label, not per state; the template's main server world has 142,936 states and 9,862,584 transitions with the queries as inputs (`every_reachable_state_satisfies_the_spec` prints both), and each check that explores it (the model check, the vacuity survey, the catalogue) takes about half a minute to a minute in release mode on an aarch64 Mac. The catalogue's history variable (what each key was first used for) makes its world larger; it runs one step shallower.
 - **Limits:** bounded like the model check. A lens finds only the kind of surprise it looks for; questions are found on shortest traces.
 
 ## C. Boundaries: generate types instead of writing them
@@ -85,14 +85,13 @@ Everything coming from outside is translated **once**, at the boundary, into str
 
 ### Mutation testing in practice
 
-The rule and the way to close a gap are in `patterns.md`, section 18; the command is `/zdack:gaps`.
+The rule is in `patterns.md`, section 18; how to close a gap, and how to write an equivalence, is the `gaps` skill (`/zdack:gaps`).
 
-- **`scripts/verify.sh --full`** (step "Mutation testing of the core crates") runs `cargo mutants --package <core>` for every crate in `zdack.toml` and fails on every `MISSED`, `TIMEOUT` or `UNTESTED` mutant, naming each one (`file:line:col: replace … with …`). `scripts/verify.sh --mutants` runs the step alone; extra arguments go to cargo-mutants (`--in-diff FILE` for the code a diff touches, `--re REGEX` for one mutant), and such a run says it is a selection.
+- **`scripts/verify.sh --full`** (step "Mutation testing of the core crates") runs `cargo mutants --package <core>` for every crate in `zdack.toml` and fails on every `MISSED`, `TIMEOUT` or `UNTESTED` mutant, naming each one (`file:line:col: replace … with …`). Before that it runs its teeth (a throwaway crate with a planted unpinned branch must be reported as missed) and fails on anything left out without a reason: `examine_re`/`examine_globs`, `#[mutants::skip]` in a core crate, an `exclude_globs` entry that is not `spec.rs` or a `#[cfg(test)]`/`#[cfg(kani)]` module, an equivalence without its `# Equivalent:` comment or one that removes no mutant. `scripts/verify.sh --mutants` runs the step alone; extra arguments go to cargo-mutants (`--in-diff FILE` for the code a diff touches, `--re REGEX` for one mutant), and such a run says it is a selection.
 - **Exit codes.** cargo-mutants exits 0 when every mutant was caught or unviable, 2 when one was missed, 3 when one timed out, 4 when the tests fail without a mutation. The step reads the outcome lists (`missed.txt`, `timeout.txt`, `caught.txt`, `unviable.txt` in `target/mutants/<crate>/mutants.out/`) and fails when they and the exit code disagree.
-- **Settings** (`.cargo/mutants.toml`): `profile = "release"` (the model checks that kill most mutants take seconds in release and close to a minute in debug); `cap_lints = true` (a mutant that only a denied lint rejects is still tested; clippy is a separate step); `test_tool = "nextest"` with `--max-fail=1:immediate` (the first failing test ends the run, so a caught mutant never waits for the slowest check, and a timeout means that no test failed in time). Jobs: `CARGO_MUTANTS_JOBS` (default 4 in `verify.sh`).
-- **`no_std` and unviable mutants.** cargo-mutants writes `vec![]`, `Box::new(…)` and `::std::iter::empty()` as replacements. In a `no_std` crate's normal build (which integration tests link) these names do not resolve, and the mutant counts as unviable without being tested. `verify.sh` therefore runs cargo-mutants on a copy of the project whose core crates link `std`; line numbers stay the same. In the template this turned four untested mutants into caught ones.
-- **Equivalences** are `exclude_re` entries, one per line, under `# Equivalent: <why>`. cargo-mutants matches `exclude_re`/`--re` against the name with line and column (`crates/x.rs:12:5: replace …`), so write them as `\d+:\d+`. cargo-mutants 27.1 applies neither `--re` nor `exclude_re` to struct-field deletions (`delete field done from struct Todo expression`): those cannot be excluded and must be caught.
-- **Cost** (the template on an aarch64 Mac, 4 jobs): `domain` 46 mutants in about 1 minute, `server-core` 82 in about 2.5 minutes, `app-core` 53 in about 1 minute; the whole step about 4.5 minutes. In debug mode with one job, `server-core` alone was on course for close to an hour (49 seconds of tests per mutant). While working, `--in-diff` tests only the mutants in changed code.
+- **Settings** (`.cargo/mutants.toml`): `profile = "release"` (the model checks that kill most mutants are many times slower in debug); `cap_lints = true` (a mutant that only a denied lint rejects is still tested; clippy is a separate step); `test_tool = "nextest"` with `--max-fail=1:immediate` (the first failing test ends the run, so a caught mutant never waits for the slowest check, and a timeout means that no test failed in time). Jobs: `CARGO_MUTANTS_JOBS` (default 4 in `verify.sh`).
+- **`no_std` and unviable mutants.** cargo-mutants writes `vec![]`, `Box::new(…)` and `::std::iter::empty()` as replacements. In a `no_std` crate's normal build (which integration tests link) these names do not resolve, and the mutant counts as unviable without being tested. `verify.sh` therefore runs cargo-mutants on a copy of the project whose core crates link `std`; line numbers stay the same.
+- **Cost:** the template has 46 mutants in `domain`, 89 in `server-core` and 53 in `app-core`; the step takes minutes with 4 jobs in release mode, and many times longer in debug mode with one job. While working, `--in-diff` tests only the mutants in changed code.
 - **Limits.** cargo-mutants makes a fixed set of changes (function bodies, binary and unary operators, match arms and guards, struct fields). Code added beside the intended behaviour is the frame properties' job; a value the types forbid is not mutated into existence.
 
 ## E. Formal verification
@@ -124,23 +123,18 @@ The rule and the way to close a gap are in `patterns.md`, section 18; the comman
 | **UniFFI** (0.33) | Generates Kotlin/Swift bindings from Rust types. Used by Mozilla in Firefox for Android/iOS. MPL-2.0. |
 | **cargo-ndk** | Builds the bridge for Android ABIs into `jniLibs`. |
 | **Gobley** / Ubique `uniffi-kotlin-multiplatform-bindings` | UniFFI for Kotlin Multiplatform (Android + iOS from Kotlin). |
-| **wasm-bindgen** + **tsify** | Web shell: `app-core` as WebAssembly with TypeScript types (zdack v2 profile). |
+| **wasm-bindgen** + **tsify** | Web shell: the bridge (`bindings`, feature `web`) as WebAssembly, its types as TypeScript (`references/shell-web.md`). The crate and the CLI must be the same version. |
 | **detekt**, **Konsist** | Kotlin lints and architecture tests (as unit tests). |
-| **typescript-eslint** (`strict-type-checked`), branded types (Zod 4, Valibot, Effect, ArkType) | TypeScript shells (v2 profile). |
+| **TypeScript** (strictest flags) + **typescript-eslint** (`strictTypeChecked`), **Playwright** | Web shell: types and lints with teeth, browser tests against the built page, the real server and both cores (`references/shell-web.md`). |
 
 ## G. Supply chain
 
 | Tool | Purpose |
 |---|---|
-| **cargo-deny** (0.22) | Security advisories (RustSec), licenses, banned crates, wildcard versions, unknown sources. While building zdack it found a real advisory in `serde_json 1.0.154` and an unmaintained transitive dependency of UniFFI's code generator (documented as a scoped `ignore` in the template's `deny.toml`). |
+| **cargo-deny** (0.22) | Security advisories (RustSec), licenses, banned crates, wildcard versions, unknown sources. |
 | cargo-vet (optional) | Track human audits of dependencies. |
 | cargo-semver-checks (optional) | Only for published libraries. |
 
-## Installation (one-time)
+## Installation
 
-```bash
-cargo install --locked cargo-deny cargo-mutants cargo-nextest wasm-tools
-rustup target add wasm32v1-none                              # the core as WebAssembly (the Nix shell's rustc has it)
-cargo install --locked kani-verifier && cargo kani setup     # downloads its own nightly + CBMC; not in nixpkgs
-cargo install --locked sqlx-cli --no-default-features --features postgres   # if using sqlx
-```
+zdack installs none of these tools: the user does. What `verify.sh` needs in which mode is listed in the zdack README, "Requirements" (https://github.com/zdrng/zdack#requirements); `zdack doctor` in a project shows which are there. With sqlx: `sqlx-cli` for `cargo sqlx prepare`.

@@ -7,13 +7,19 @@
 Source of truth (edit these):
     zdack.json            name, version, description, commands
     rules.md              the compact rule set (session context, template AGENTS.md)
-    hooks/zdack_hooks.py  the hook engine for every harness
     skills/               the skills
     template/             the reference project
     opencode/zdack.js     the OpenCode plugin (hand-written, reads the files above at runtime)
 
+The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
+downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
+<version> <agent> <event>`, wrapped so that a missing or failing zdack fails visibly (hook_command()).
+When zdack is missing, a hook command fails visibly only in a zdack project (a zdack.toml in the
+payload's cwd, the working directory, or above), so it blocks nothing in other repositories.
+
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
-    hooks/zdack_hooks.py  VERSION = "…"             the engine's own version (session-start hint)
+    cli/Cargo.toml        version = "…"             the zdack command's version (its [package])
+    cli/Cargo.lock        version = "…"             the same, in the lockfile's zdack entry
     template/zdack.toml   [zdack] version = "…"     the installed version, which /zdack:new copies
                                                     and /zdack:upgrade compares a project against
 
@@ -31,7 +37,7 @@ Generated (never edit by hand; committed so every harness installs straight from
     plugin/.claude-plugin/plugin.json, plugin/hooks/hooks.json             Claude Code
     plugin/.codex-plugin/plugin.json, plugin/hooks/codex-hooks.json        Codex
     plugin/.plugin/plugin.json, plugin/hooks/copilot-hooks.json            Copilot CLI
-    plugin/{hooks/zdack_hooks.py, rules.md, skills/, template/}           copies
+    plugin/{rules.md, skills/, template/}                                  copies
     .claude-plugin/marketplace.json   Claude Code and Copilot CLI marketplace -> ./plugin
     .agents/plugins/marketplace.json  Codex marketplace -> ./plugin
 
@@ -49,18 +55,83 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 META = json.loads((ROOT / "zdack.json").read_text(encoding="utf-8"))
 NAME = META["name"]
-SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_modules", "__pycache__", ".git"}
+SKIP = {"target", "mutants.out", "mutants.out.old", "build", ".gradle", "node_modules", "__pycache__", ".git",
+        "dist", "test-results", "playwright-report"}
+# Generated inside the template (apps/web/.gitignore): never copied, wherever a build left it.
+SKIP_PATHS = {Path("apps/web/src/bridge")}
 GENERATED_DIRS = ["plugin", "commands"]
 
-ENGINE = "hooks/zdack_hooks.py"
 # Source lines that carry zdack's version: file → (pattern of the line, the line it becomes).
 VERSION_LINES = {
-    ENGINE: (r'^VERSION = ".*"$', f'VERSION = "{META["version"]}"'),
+    "cli/Cargo.toml": (r'^version = ".*"$', f'version = "{META["version"]}"'),
+    "cli/Cargo.lock": (r'(?<=^name = "zdack"\n)version = ".*"$', f'version = "{META["version"]}"'),
     "template/zdack.toml": (r'^version = ".*"$', f'version = "{META["version"]}"'),
 }
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 # Seconds a hook may run: clippy after an edit, verify.sh at the end of a turn.
 TIMEOUT = {"session-start": 10, "prompt": 10, "pre-tool": 15, "post-tool": 300, "stop": 900}
+
+# What a hook command prints when zdack is missing or fails before it could answer.
+NOT_INSTALLED = (
+    "zdack is not installed (no zdack command on the PATH); "
+    f"the README explains how to install it: {META['repository']}#install"
+)
+FAILED = f"zdack hook failed with exit code $c, so this check did not run; see {META['repository']}#install"
+
+
+def fail_code(agent: str, event: str) -> int:
+    """The exit code of a hook command whose zdack is missing, of another version, or failed.
+
+    Exit code 2 is the one Claude Code, Codex and Gemini CLI block on, so pre-tool fails closed
+    with it: no check, no edit. Copilot CLI denies on any non-zero code and Mistral Vibe on any
+    failure of its `strict` pre-tool hook. Session start and post-tool exit 2 too: no agent
+    blocks there, and the sentence reaches the user or the agent. At prompt and stop, exit 2
+    would block every prompt (Codex, Gemini CLI) or refuse the end of every turn without limit
+    (Claude Code, Codex, Gemini CLI); there it is 1, a failed hook that the agent reports. Copilot
+    CLI blocks neither on 2 and shows its stderr as a warning, so it keeps 2 there.
+    """
+    return 1 if event in ("prompt", "stop") and agent != "copilot" else 2
+
+
+def hook_command(agent: str, event: str) -> str:
+    """The hook command line, for the POSIX shell every agent runs it in.
+
+    Claude Code and Codex run a hook command through a shell, Gemini CLI through bash
+    (PowerShell on Windows: unsupported), Copilot CLI its `bash` entry through bash (the
+    `powershell` entry is copilot_powershell()), Mistral Vibe through /bin/sh. OpenCode has no
+    shell: opencode/zdack.js spawns zdack and handles a failure itself.
+
+    zdack answers with exit code 0, or 2 on purpose (another version; Copilot's stop warning).
+    Any other code (an engine error, a panic, a signal, a binary that cannot run) means the check
+    did not run, and becomes fail_code() with a sentence, as does a missing zdack.
+    """
+    fail = fail_code(agent, event)
+    on_purpose = "2" if fail == 2 else "1|2"  # the engine has already said why on stderr
+    run = f"zdack hook --expect-version {META['version']} {agent} {event}"
+    return (
+        # zdack decides from the payload's cwd whether this is a zdack project.
+        f"if command -v zdack >/dev/null 2>&1; then {run}; c=$?; "
+        f"case $c in 0) exit 0;; {on_purpose}) exit {fail};; esac; "
+        f'echo "{FAILED}" >&2; exit {fail}; fi; '
+        # zdack is missing: fail visibly only in a zdack project, found from every cwd in the
+        # payload and the working directory (Mistral Vibe runs hooks in the plugin's directory).
+        # Parameter expansion walks up, so the loops end whatever the PATH holds.
+        'p=$(cat 2>/dev/null); { printf "%s\\n" "$p" | grep -o \'"cwd"[[:space:]]*:[[:space:]]*"[^"]*"\' 2>/dev/null | sed \'s/.*"\\([^"]*\\)"$/\\1/\' 2>/dev/null; '
+        'printf "%s\\n" "$PWD"; } | { r=0; while IFS= read -r d; do while :; do '
+        f'[ -f "$d/zdack.toml" ] && r={fail}; case $d in ""|/) break;; esac; d=${{d%/*}}; done; done; '
+        f'[ $r = 0 ] || echo "{NOT_INSTALLED}" >&2; exit $r; }}'
+    )
+
+
+def copilot_powershell(event: str) -> str:
+    run = f"zdack hook --expect-version {META['version']} copilot {event}"
+    return (
+        f"if (-not (Get-Command zdack -ErrorAction SilentlyContinue)) {{ "
+        f'[Console]::Error.WriteLine("{NOT_INSTALLED}"); exit 2 }}; '
+        f"$c = 1; try {{ {run}; $c = $LASTEXITCODE }} catch {{}}; "
+        f"if ($c -eq 0 -or $c -eq 2) {{ exit $c }}; "
+        f'[Console]::Error.WriteLine("{FAILED}"); exit 2'
+    )
 
 
 def dump(obj: object) -> str:
@@ -78,7 +149,7 @@ def claude_hooks() -> dict:
     def entry(event: str, matcher: str | None = None) -> list[dict]:
         hook = {
             "type": "command",
-            "command": f'python3 "${{CLAUDE_PLUGIN_ROOT}}/{ENGINE}" claude {event}',
+            "command": hook_command("claude", event),
             "timeout": TIMEOUT[event],
         }
         return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
@@ -134,7 +205,7 @@ def codex_hooks() -> dict:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f'python3 "$PLUGIN_ROOT/{ENGINE}" codex {event}',
+                        "command": hook_command("codex", event),
                         "timeout": TIMEOUT[event],
                     }
                 ]
@@ -216,8 +287,10 @@ def vibe_hooks() -> str:
             f'name = "{name}"',
             f'type = "{kind}"',
             *([f'match = "{match}"'] if match else []),
-            f"command = 'python3 \"$PLUGIN_ROOT/{ENGINE}\" vibe {event}'",
+            f"command = {json.dumps(hook_command('vibe', event), ensure_ascii=False)}",  # a TOML basic string
             f"timeout = {float(TIMEOUT[event])}",
+            # Vibe lets a call through when a non-strict pre_tool hook fails.
+            *(["strict = true"] if event == "pre-tool" else []),
             f'description = "{description}"',
             "",
         ]
@@ -243,13 +316,13 @@ def copilot_plugin() -> dict:
 
 
 def copilot_hooks() -> dict:
-    # Plugin hooks run in the plugin directory with $PLUGIN_ROOT set; the payload's cwd is the project.
+    # Plugin hooks run in the plugin directory; the payload's cwd is the project.
     def entry(event: str) -> list[dict]:
         return [
             {
                 "type": "command",
-                "bash": f'python3 "$PLUGIN_ROOT/{ENGINE}" copilot {event}',
-                "powershell": f'python3 "$env:PLUGIN_ROOT/{ENGINE}" copilot {event}',
+                "bash": hook_command("copilot", event),
+                "powershell": copilot_powershell(event),
                 "timeoutSec": TIMEOUT[event],
             }
         ]
@@ -278,7 +351,7 @@ def gemini_hooks() -> dict:
         hook = {
             "name": f"zdack-{name}",
             "type": "command",
-            "command": f'python3 "${{extensionPath}}${{/}}hooks${{/}}zdack_hooks.py" gemini {event}',
+            "command": hook_command("gemini", event),
             "timeout": TIMEOUT[event] * 1000,
         }
         return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
@@ -319,9 +392,11 @@ def plugin_readme() -> str:
     return (
         f"# {META['displayName']} for Claude Code, Codex and Copilot CLI\n\n{META['description']}\n\n"
         "This folder is generated by `scripts/build.py` from the repository root. It bundles the skills "
-        f"({skills} and the main `zdack` skill), the hook engine that "
-        "protects `spec.rs` and the rule files, runs clippy after Rust edits and refuses to finish while "
-        "`scripts/verify.sh --quick` is red, and the reference template.\n\n"
+        f"({skills} and the main `zdack` skill), the hooks that "
+        "protect `spec.rs` and the rule files, run clippy after Rust edits and refuse to finish while "
+        "`scripts/verify.sh --quick` is red, and the reference template. The hooks run the `zdack` "
+        "command, which you install yourself, at the plugin's version; without it on the PATH they "
+        "refuse to run and say so.\n\n"
         f"Installation, commands and limits: {META['repository']}\n"
     )
 
@@ -342,7 +417,9 @@ def files_under(directory: Path) -> list[Path]:
     out = []
     for path in sorted(directory.rglob("*")):
         rel = path.relative_to(directory)
-        if any(part in SKIP or part.startswith("mutants.out") for part in rel.parts):
+        if any(part in SKIP or part.startswith("mutants.out") for part in rel.parts) or any(
+            rel == skipped or skipped in rel.parents for skipped in SKIP_PATHS
+        ):
             continue
         if path.is_file():
             out.append(path)
@@ -373,8 +450,9 @@ def outputs() -> dict[str, bytes]:
     for rel in VERSION_LINES:
         out[rel] = stamped(rel)
 
-    # The Claude Code / Codex / Copilot CLI plugin is self-contained: engine, rules, skills and template are copied.
-    copies = [ROOT / ENGINE, ROOT / "rules.md", ROOT / "LICENSE"]
+    # The Claude Code / Codex / Copilot CLI plugin carries everything but the zdack command:
+    # rules, skills and template are copied.
+    copies = [ROOT / "rules.md", ROOT / "LICENSE"]
     copies += files_under(ROOT / "skills") + files_under(ROOT / "template")
     for path in copies:
         rel = path.relative_to(ROOT).as_posix()

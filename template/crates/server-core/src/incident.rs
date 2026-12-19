@@ -14,7 +14,9 @@
 
 use crate::auth::Authenticated;
 use crate::ledger::Ledger;
-use crate::logic::{Claim, DecideError, Envelope, EventKind, GuestCmd, Outcome, UserCmd, decide};
+use crate::logic::{
+    Accepted, Claim, DecideError, Envelope, EventKind, GuestCmd, Outcome, UserCmd, decide,
+};
 use crate::model::State;
 use crate::read::{Query, QueryEnvelope, QueryError, View, query};
 use crate::spec::{self, Answer};
@@ -61,7 +63,7 @@ fn state_after(history: &[(IdempotencyKey, Claim)]) -> State {
     for (key, claim) in history {
         let outcome = rerun.command(*key, claim, |_| Ok::<(), Infallible>(()));
         assert!(
-            matches!(outcome, Ok(Ok(ref events)) if !events.is_empty()),
+            matches!(outcome, Ok(Ok(Accepted::Now(_)))),
             "the history holds accepted requests only: {claim:?} gave {outcome:?}"
         );
     }
@@ -69,10 +71,8 @@ fn state_after(history: &[(IdempotencyKey, Claim)]) -> State {
 }
 
 /// An outcome as the log records it.
-fn kinds(out: &Outcome) -> Result<Vec<EventKind>, DecideError> {
-    out.as_ref()
-        .map(|events| events.iter().map(|e| e.kind().clone()).collect())
-        .map_err(|e| *e)
+fn kinds(out: &Outcome) -> Result<Accepted<EventKind>, DecideError> {
+    out.as_ref().map(Accepted::kinds).map_err(|e| *e)
 }
 
 /// An answer as the log records it: the IDs of the todos in the view.
@@ -133,7 +133,7 @@ fn incident_line_4() {
     spec::check_step(decide, &before, &request).expect("the step obeys the spec");
     assert_eq!(
         kinds(&decide(&before, &request)),
-        Ok(vec![
+        Ok(Accepted::Now(vec![
             EventKind::Logged {
                 actor: None,
                 message: "hello".into()
@@ -142,9 +142,13 @@ fn incident_line_4() {
                 key: key("00000000000000000000000000000003"),
                 claim: Claim::Guest(GuestCmd::Log {
                     message: "hello".into()
-                })
+                }),
+                told: vec![EventKind::Logged {
+                    actor: None,
+                    message: "hello".into()
+                }]
             }
-        ]),
+        ])),
         "the outcome the log records"
     );
 }

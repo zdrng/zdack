@@ -6,11 +6,14 @@
 //! a shell holds a [`Ledger`] and reaches them only through its commit boundary.
 //!
 //! ```text
-//! write: ledger.transact(|tx| { let d = tx.decide(&envelope); tx.commit(d, persist) })
-//! read:  ledger.query(&query_envelope)
+//! write: ledger.transact(|tx| { let d = tx.decide(&envelope); tx.commit(d, record) })
+//! read:  ledger.query(&query_envelope, record)
 //! boot:  Ledger::restore(stored_journal)
-//! replay: ledger.rerun().command(key, &claim, persist)   (a request log, line by line)
+//! replay: ledger.rerun().command(key, &claim, record)   (a request log, line by line)
 //! ```
+//!
+//! Write-ahead: `record` (the shell's log line and journal entry) runs first; only when it
+//! succeeded is a decision applied and its outcome, or a read's answer, returned.
 //!
 //! Complete mediation: every write and every read goes through the core. A shell cannot
 //! construct an `Event`, apply one, change or read a `State` or a `Ledger`, or commit a decision
@@ -39,9 +42,9 @@ mod model_check;
 mod proofs;
 
 pub use auth::{Actor, Authenticated, Sessions};
-pub use ledger::{Decision, Divergence, Entry, Ledger, Rerun, RestoreError, Tx};
+pub use ledger::{Decision, Divergence, Entry, Ledger, Record, Rerun, RestoreError, Tx};
 pub use logic::{
-    Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd,
+    Accepted, Claim, DecideError, Envelope, Event, EventKind, GuestCmd, Outcome, Request, UserCmd,
 };
 pub use model::State;
 pub use read::{Load, Query, QueryEnvelope, QueryError, Row, TodoView, View, answer, needs};

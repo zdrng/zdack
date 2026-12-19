@@ -14,6 +14,35 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      # The zdack command (cli/): `nix profile install github:zdrng/zdack`, or this flake as an
+      # input. The plugin never installs it; this is one way to put it on the PATH.
+      packages = forAllSystems (
+        pkgs:
+        let
+          zdack = pkgs.rustPlatform.buildRustPackage {
+            pname = "zdack";
+            version = (builtins.fromJSON (builtins.readFile ./zdack.json)).version;
+            # The crate embeds rules.md and checks its version against zdack.json.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./cli
+                ./rules.md
+                ./zdack.json
+              ];
+            };
+            buildAndTestSubdir = "cli";
+            cargoLock.lockFile = ./cli/Cargo.lock;
+            postUnpack = "cp $sourceRoot/cli/Cargo.lock $sourceRoot/Cargo.lock";
+            meta.mainProgram = "zdack";
+          };
+        in
+        {
+          inherit zdack;
+          default = zdack;
+        }
+      );
+
       devShells = forAllSystems (
         pkgs:
         let
@@ -50,7 +79,16 @@
                 # module's imports and exports.
                 lld
                 wasm-tools
-                # Hook engine, its tests and scripts/build.py (the hooks need python3 >= 3.9).
+                # Web shell (apps/web): the bridge as WebAssembly with its TypeScript types, and the
+                # TypeScript app. wasm-bindgen-cli must be the exact version of the `wasm-bindgen`
+                # crate (`=0.2.130` in crates/bindings/Cargo.toml); bump both together.
+                wasm-bindgen-cli_0_2_130
+                nodejs_24
+                pnpm
+                # Browser tests: Playwright's browsers from nixpkgs, so @playwright/test in
+                # apps/web/package.json must be this version exactly (playwright-driver.version).
+                playwright-driver.browsers
+                # scripts/build.py and the plugin's tests (the hooks themselves are the zdack command).
                 python3
                 # Runs the hook tests on Python 3.9, the minimum the README promises (nixpkgs no
                 # longer ships 3.9): `uv run --no-project --python 3.9 python -m unittest ...`.
@@ -65,6 +103,9 @@
               ];
 
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
+            PLAYWRIGHT_VERSION = pkgs.playwright-driver.version;
           };
         }
       );

@@ -1,0 +1,9 @@
+# pnpm settings for the web shell (supply chain; references/shell-web.md, "Dependencies").
+# No dependency runs install scripts: pnpm runs none unless listed in onlyBuiltDependencies.
+onlyBuiltDependencies: []
+# A version must have been on the registry for a week before it can be installed, so a
+# compromised release is usually found and pulled before it reaches this project.
+minimumReleaseAge: 10080
+# Exact versions in package.json; the lockfile pins the rest.
+saveExact: true
+engineStrict: true

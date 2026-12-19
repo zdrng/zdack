@@ -2,15 +2,20 @@
 //!
 //! A line that reached the core is a replayable input: what the core received (the actor as
 //! `authenticate` resolved it, never the token; the idempotency key; the parsed command or
-//! query) and what it answered (the events, or why it refused), as plain data. `replay` reads
-//! the input back through the border's parsers (`wire.rs`) and reruns it through the core.
-//! A request refused at the border never reached the core: its line names the route and the
-//! reason, and holds nothing to replay.
+//! query) and what it answered (the events, what a retry was told again, or why it refused), as
+//! plain data. A command's line is its `server_core::Record` written down, and part of that
+//! record: it is written before the request counts (`store.rs`). `replay` reads the input back
+//! through the border's parsers (`wire.rs`) and reruns it through the core. A request refused at
+//! the border never reached the core: its line names the route and the reason, and holds nothing
+//! to replay. No response goes out before its line is written.
 //!
 //! ```json
 //! {"git_sha":"3f9c2ab","logged_at_ms":1796824613088,"record":"command",
 //!  "input":{"actor":2,"key":"0000…0003","command":{"cmd":"complete","id":0}},
 //!  "outcome":{"refused":"not_found"}}
+//! {"git_sha":"3f9c2ab","logged_at_ms":1796824613089,"record":"command",
+//!  "input":{"actor":1,"key":"0000…0001","command":{"cmd":"create","title":"Buy milk"}},
+//!  "outcome":{"retry":[{"event":"created","id":0,"owner":1,"title":"Buy milk"}]}}
 //! {"git_sha":"3f9c2ab","logged_at_ms":1796824613090,"record":"query",
 //!  "input":{"actor":1,"query":{"query":"my_todos"}},"outcome":{"todos":[0,2]}}
 //! {"git_sha":"3f9c2ab","logged_at_ms":1796824613091,"record":"refused",
@@ -29,7 +34,9 @@ use crate::wire::{
 };
 use domain::{IdempotencyKey, UserId};
 use serde::{Deserialize, Serialize};
-use server_core::{Claim, DecideError, Envelope, Outcome, Query, QueryEnvelope, QueryError, View};
+use server_core::{
+    Accepted, Claim, DecideError, EventKind, Outcome, Query, QueryEnvelope, QueryError, View,
+};
 use std::io::{self, Write};
 
 /// One line of the request log.
@@ -41,7 +48,7 @@ pub(crate) struct Line {
     /// not this, is the commit order, and the core never sees it.
     pub(crate) logged_at_ms: u64,
     #[serde(flatten)]
-    pub(crate) record: Record,
+    pub(crate) record: Logged,
 }
 
 /// Only the sha of a line: read first, so a line of another build is reported as that, whatever
@@ -54,7 +61,7 @@ pub(crate) struct Sha {
 /// What a line records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
-pub(crate) enum Record {
+pub(crate) enum Logged {
     /// A request the core decided.
     Command {
         input: CommandInput,
@@ -86,11 +93,14 @@ pub(crate) struct CommandInput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CommandOutcome {
-    /// Accepted: the events, in order (none for a retry).
+    /// Carried out: the events, in order.
     Events(Vec<StoredEvent>),
+    /// A retry: nothing carried out, told again what the request it repeats was told.
+    Retry(Vec<StoredEvent>),
     /// Refused by the core.
     Refused(Refusal),
-    /// Accepted, but its journal entry could not be written: nothing changed.
+    /// Its record could not be written (the journal entry): nothing changed, nothing was
+    /// answered (503). Written after the fact, when the log still works.
     NotPersisted,
 }
 
@@ -131,12 +141,12 @@ pub(crate) enum ReadRefusal {
 }
 
 impl CommandInput {
-    /// What the core received, written down.
-    pub(crate) fn of(envelope: &Envelope) -> Self {
-        let (actor, command) = claim_text(&Claim::of(&envelope.request));
+    /// What the core received, written down: the key and the claim.
+    pub(crate) fn of(key: IdempotencyKey, claim: &Claim) -> Self {
+        let (actor, command) = claim_text(claim);
         Self {
             actor,
-            key: key_text(envelope.key),
+            key: key_text(key),
             command,
         }
     }
@@ -148,16 +158,23 @@ impl CommandInput {
 }
 
 impl CommandOutcome {
-    /// A commit's result written down; `Err` is a journal write that failed.
+    /// A commit's result written down; `Err` is a record that could not be written.
     pub(crate) fn of<E>(committed: &Result<Outcome, E>) -> Self {
         match committed {
-            Ok(Ok(events)) => {
-                Self::Events(events.iter().map(|e| StoredEvent::from(e.kind())).collect())
-            }
-            Ok(Err(DecideError::NotFound)) => Self::Refused(Refusal::NotFound),
-            Ok(Err(DecideError::IdSpaceExhausted)) => Self::Refused(Refusal::IdSpaceExhausted),
-            Ok(Err(DecideError::KeyReused)) => Self::Refused(Refusal::KeyReused),
+            Ok(outcome) => Self::recorded(&outcome.as_ref().map(Accepted::kinds).map_err(|e| *e)),
             Err(_) => Self::NotPersisted,
+        }
+    }
+
+    /// What a record says the core decided, written down.
+    pub(crate) fn recorded(outcome: &Result<Accepted<EventKind>, DecideError>) -> Self {
+        let stored = |events: &[EventKind]| events.iter().map(StoredEvent::from).collect();
+        match outcome {
+            Ok(Accepted::Now(events)) => Self::Events(stored(events)),
+            Ok(Accepted::Retry(told)) => Self::Retry(stored(told)),
+            Err(DecideError::NotFound) => Self::Refused(Refusal::NotFound),
+            Err(DecideError::IdSpaceExhausted) => Self::Refused(Refusal::IdSpaceExhausted),
+            Err(DecideError::KeyReused) => Self::Refused(Refusal::KeyReused),
         }
     }
 
@@ -198,9 +215,9 @@ impl QueryOutcome {
 pub(crate) enum Sink {
     /// Standard output, one line per `write_all` (stdout is line-buffered).
     Stdout,
-    /// Memory, for tests.
+    /// Memory, for tests; while `broken`, every write fails, as a closed pipe or a full disk.
     #[cfg(test)]
-    Memory(Vec<u8>),
+    Memory { bytes: Vec<u8>, broken: bool },
 }
 
 impl Sink {
@@ -211,7 +228,12 @@ impl Sink {
         match self {
             Self::Stdout => io::stdout().lock().write_all(&bytes),
             #[cfg(test)]
-            Self::Memory(buffer) => {
+            Self::Memory { broken: true, .. } => Err(io::Error::other("log sink broken (test)")),
+            #[cfg(test)]
+            Self::Memory {
+                bytes: buffer,
+                broken: false,
+            } => {
                 buffer.extend_from_slice(&bytes);
                 Ok(())
             }

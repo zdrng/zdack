@@ -4,7 +4,14 @@
 # The zdack version this project is aligned with: /zdack:new writes the installed version, and
 # /zdack:upgrade raises it after applying that version's migration notes. Without it, a project
 # counts as 0.2.0, the first published version.
-version = "0.3.0"
+version = "0.4.0"
+# If the toolchain exists only inside a dev shell (Nix, devbox, mise, a container), the command
+# prefix that runs a command inside it. The hooks then run their checks (clippy after an edit,
+# `scripts/verify.sh --quick` at the end of a turn) through it, as one array of words, no shell:
+#   dev-shell = ["nix", "develop", "-c"]       # Nix flake (found in this directory or above)
+#   dev-shell = ["devbox", "run", "--"]
+#   dev-shell = ["mise", "exec", "--"]
+# Without it the checks run in the agent's own environment, where `cargo` must be on the PATH.
 
 [core]
 # Provable crates: no_std, no runtime dependencies except other core crates.

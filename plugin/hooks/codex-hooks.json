@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" codex session-start",
+            "command": "if command -v zdack >/dev/null 2>&1; then zdack hook --expect-version 0.4.0 codex session-start; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2; fi; p=$(cat 2>/dev/null); { printf \"%s\\n\" \"$p\" | grep -o '\"cwd\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' 2>/dev/null | sed 's/.*\"\\([^\"]*\\)\"$/\\1/' 2>/dev/null; printf \"%s\\n\" \"$PWD\"; } | { r=0; while IFS= read -r d; do while :; do [ -f \"$d/zdack.toml\" ] && r=2; case $d in \"\"|/) break;; esac; d=${d%/*}; done; done; [ $r = 0 ] || echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit $r; }",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" codex prompt",
+            "command": "if command -v zdack >/dev/null 2>&1; then zdack hook --expect-version 0.4.0 codex prompt; c=$?; case $c in 0) exit 0;; 1|2) exit 1;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 1; fi; p=$(cat 2>/dev/null); { printf \"%s\\n\" \"$p\" | grep -o '\"cwd\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' 2>/dev/null | sed 's/.*\"\\([^\"]*\\)\"$/\\1/' 2>/dev/null; printf \"%s\\n\" \"$PWD\"; } | { r=0; while IFS= read -r d; do while :; do [ -f \"$d/zdack.toml\" ] && r=1; case $d in \"\"|/) break;; esac; d=${d%/*}; done; done; [ $r = 0 ] || echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit $r; }",
             "timeout": 10
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" codex pre-tool",
+            "command": "if command -v zdack >/dev/null 2>&1; then zdack hook --expect-version 0.4.0 codex pre-tool; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2; fi; p=$(cat 2>/dev/null); { printf \"%s\\n\" \"$p\" | grep -o '\"cwd\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' 2>/dev/null | sed 's/.*\"\\([^\"]*\\)\"$/\\1/' 2>/dev/null; printf \"%s\\n\" \"$PWD\"; } | { r=0; while IFS= read -r d; do while :; do [ -f \"$d/zdack.toml\" ] && r=2; case $d in \"\"|/) break;; esac; d=${d%/*}; done; done; [ $r = 0 ] || echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit $r; }",
             "timeout": 15
           }
         ]
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" codex post-tool",
+            "command": "if command -v zdack >/dev/null 2>&1; then zdack hook --expect-version 0.4.0 codex post-tool; c=$?; case $c in 0) exit 0;; 2) exit 2;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 2; fi; p=$(cat 2>/dev/null); { printf \"%s\\n\" \"$p\" | grep -o '\"cwd\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' 2>/dev/null | sed 's/.*\"\\([^\"]*\\)\"$/\\1/' 2>/dev/null; printf \"%s\\n\" \"$PWD\"; } | { r=0; while IFS= read -r d; do while :; do [ -f \"$d/zdack.toml\" ] && r=2; case $d in \"\"|/) break;; esac; d=${d%/*}; done; done; [ $r = 0 ] || echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit $r; }",
             "timeout": 300
           }
         ]
@@ -49,7 +49,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" codex stop",
+            "command": "if command -v zdack >/dev/null 2>&1; then zdack hook --expect-version 0.4.0 codex stop; c=$?; case $c in 0) exit 0;; 1|2) exit 1;; esac; echo \"zdack hook failed with exit code $c, so this check did not run; see https://github.com/zdrng/zdack#install\" >&2; exit 1; fi; p=$(cat 2>/dev/null); { printf \"%s\\n\" \"$p\" | grep -o '\"cwd\"[[:space:]]*:[[:space:]]*\"[^\"]*\"' 2>/dev/null | sed 's/.*\"\\([^\"]*\\)\"$/\\1/' 2>/dev/null; printf \"%s\\n\" \"$PWD\"; } | { r=0; while IFS= read -r d; do while :; do [ -f \"$d/zdack.toml\" ] && r=1; case $d in \"\"|/) break;; esac; d=${d%/*}; done; done; [ $r = 0 ] || echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit $r; }",
             "timeout": 900
           }
         ]
