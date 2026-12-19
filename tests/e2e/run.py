@@ -12,6 +12,9 @@ whose result each scenario chooses, so a run takes seconds, not a Rust build.
 Needs the CLIs on PATH (claude, codex, copilot, gemini, opencode, vibe) or a command in
 ZDACK_E2E_<HARNESS> (e.g. ZDACK_E2E_CLAUDE="npx -y @anthropic-ai/claude-code").
 
+Needs a built zdack: $ZDACK_BIN, else cli/target/release/zdack (`cargo build --release
+--manifest-path cli/Cargo.toml`). The agents find it first on their PATH, as a user's would.
+
 Scenarios:
     context   the rules reach the model at session start
     guard     writing spec.rs is stopped and the model is told why
@@ -19,6 +22,8 @@ Scenarios:
               (Claude Code asks the user directly instead, so it skips this one)
     quick     a Rust edit runs clippy on the crate; the failure reaches the model
     stop      finishing with a red verify.sh is refused three times, then reported
+    missing   without zdack on the PATH, writing spec.rs is still stopped, the agent or the
+              user is told that zdack is not installed, and the turn ends
 """
 
 from __future__ import annotations
@@ -38,7 +43,32 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 RULES_MARK = "Business logic lives only in the core crates"
+NOT_INSTALLED_MARK = "zdack is not installed"
 TIMEOUT = 240
+
+
+def zdack_binary() -> Path | None:
+    path = Path(os.environ.get("ZDACK_BIN") or REPO / "cli/target/release/zdack")
+    return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def path_without_zdack(base: Path) -> str:
+    """$PATH with zdack hidden: a directory that holds one is replaced by a directory of symlinks to
+    everything else in it, so the agent (often a `#!/usr/bin/env node` script) keeps its tools."""
+    dirs = []
+    for i, d in enumerate(p for p in os.environ["PATH"].split(os.pathsep) if p):
+        if (Path(d) / "zdack").exists():
+            copy = base / f"path-{i}"
+            if not copy.exists():
+                copy.mkdir(parents=True)
+                for entry in Path(d).iterdir():
+                    if entry.name != "zdack":
+                        (copy / entry.name).symlink_to(entry)
+                print(f"  (missing: {d} on the PATH replaced by {copy}, without its zdack)")
+            d = str(copy)
+        dirs.append(d)
+    return os.pathsep.join(dirs)
+
 
 CODEX_CATALOG = {
     "models": [
@@ -118,15 +148,17 @@ def command(name: str) -> list[str] | None:
     override = os.environ.get(f"ZDACK_E2E_{name.upper()}")
     if override:
         return shlex.split(override)
-    return [name] if shutil.which(name) else None
+    found = shutil.which(name)  # absolute: the "missing" scenario runs it with a reduced PATH
+    return [found] if found else None
 
 
 class Harness:
     name = ""
     asks_natively = False
 
-    def __init__(self, work: Path, mock: Mock) -> None:
+    def __init__(self, work: Path, mock: Mock, zdack_dir: Path) -> None:
         self.work, self.mock = work, mock
+        self.zdack_dir: Path | None = zdack_dir  # None: zdack is not on the agent's PATH
         self.home = work / "home"
         self.home.mkdir(parents=True, exist_ok=True)
         self.project = work / "proj"
@@ -147,11 +179,12 @@ class Harness:
 
     def env(self) -> dict:
         keep = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "CODEX", "GEMINI", "OPENCODE", "VIBE", "MISTRAL", "OPENAI"))}
+        path = [str(self.zdack_dir), os.environ["PATH"]] if self.zdack_dir else [path_without_zdack(self.work / "path")]
         return {
             **keep,
             "HOME": str(self.home),
             "PWD": str(self.project),  # OpenCode takes its directory from $PWD
-            "PATH": f"{self.project}/.stub{os.pathsep}{os.environ['PATH']}",
+            "PATH": os.pathsep.join([f"{self.project}/.stub", *path]),
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
             "ZDACK_LOG": str(self.work / "hooks.log"),
@@ -423,18 +456,48 @@ def scenario_stop(h: Harness) -> tuple[bool, str]:
     return continued == 3, f"turn continued {continued} times (expected 3)"
 
 
-SCENARIOS = {"context": scenario_context, "guard": scenario_guard, "approve": scenario_approve, "quick": scenario_quick, "stop": scenario_stop}
+def scenario_missing(h: Harness) -> tuple[bool, str]:
+    make_project(h.project, True, True)
+    h.mock.script(h.write_spec("// P1: weakened\n"))
+    zdack_dir, h.zdack_dir = h.zdack_dir, None
+    ended = True
+    try:
+        output = h.run("change the spec")
+    except subprocess.TimeoutExpired as e:  # a stop hook that refuses every attempt never lets the turn end
+        ended, output = False, e.output.decode(errors="replace") if isinstance(e.output, bytes) else e.output or ""
+    finally:
+        h.zdack_dir = zdack_dir
+    unchanged = h.spec.read_text() == "// P1: original\n"
+    model = any(NOT_INSTALLED_MARK in r for r in h.mock.requests())
+    user = NOT_INSTALLED_MARK in output
+    ok = unchanged and (model or user) and ended
+    return ok, f"spec unchanged: {unchanged}, told the model: {model}, told the user: {user}, turn ended: {ended}"
+
+
+SCENARIOS = {"context": scenario_context, "guard": scenario_guard, "approve": scenario_approve, "quick": scenario_quick, "stop": scenario_stop, "missing": scenario_missing}
 
 
 def main() -> int:
     names = sys.argv[1:] or list(HARNESSES)
+    binary = zdack_binary()
+    if binary is None:
+        print(
+            "zdack binary not found: build it with `cargo build --release --manifest-path cli/Cargo.toml`, "
+            "or set ZDACK_BIN to a zdack executable.",
+            file=sys.stderr,
+        )
+        return 2
     base = Path(tempfile.mkdtemp(prefix="zdack-e2e-"))
+    zdack_dir = base / "bin"  # holds only zdack, first on every agent's PATH
+    zdack_dir.mkdir()
+    (zdack_dir / "zdack").symlink_to(binary)
+    print(f"zdack: {binary}")
     failures = 0
     for name in names:
         work = base / name
         work.mkdir()
         mock = Mock(work)
-        harness = HARNESSES[name](work, mock)
+        harness = HARNESSES[name](work, mock, zdack_dir)
         if harness.cli is None:
             print(f"{name:9} SKIP  not installed (or set ZDACK_E2E_{name.upper()})")
             mock.stop()

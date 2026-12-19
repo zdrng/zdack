@@ -26,7 +26,7 @@ Read-only until the user accepts the plan.
   No `[zdack]` table or no `version`: the project is at **0.2.0**, the first published version (versions are recorded from 0.3.0 on). A value that is not `X.Y.Z`: ask the user which zdack version the project follows (the date it was created and `git log -- zdack.toml` help); never guess.
 - **Installed version:** `[zdack] version` in the template that ships with zdack, `../../template/zdack.toml` relative to this skill's folder. The session-start hint names it too.
 - Compare numerically, part by part (`0.10.0` is newer than `0.9.0`).
-  - **Project newer than installed:** tell the user to update zdack the way they installed it (the zdack README, "Install", has the update command per agent), then stop. Change nothing: older notes and rules could undo what the project already has.
+  - **Project newer than installed:** tell the user to update zdack the way they installed it, the plugin and the `zdack` command to the same version (the zdack README, "Install", has the update command per agent), then stop. Change nothing: older notes and rules could undo what the project already has.
   - **Equal:** say the project is up to date and stop.
   - **Older:** continue. A version to stop at (the arguments) must lie between the two.
 

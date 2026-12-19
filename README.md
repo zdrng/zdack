@@ -6,7 +6,7 @@ zdack makes an AI coding agent build applications whose rules are enforced by th
 
 Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std` (and compiled to WebAssembly it imports nothing, which `verify.sh` checks), a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
 
-It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one hook engine, a thin adapter per agent.
+It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, OpenCode and Mistral Vibe**. One set of skills, one `zdack` command that runs the hooks, a thin adapter per agent.
 
 ## What you get
 
@@ -19,7 +19,13 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 
 ## Install
 
-Every agent needs `python3` (3.9 or newer) on the PATH for the hooks. Projects need Rust (stable); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
+zdack has two parts: the **plugin** for your agent (skills, hook configuration, template), installed below per agent, and the **`zdack` command**, which every hook runs. You install the command yourself and put it on the PATH; the plugin never downloads, builds or installs it.
+
+**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, and `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything.
+
+Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. This holds in every repository, zdack project or not; only the OpenCode plugin looks for a `zdack.toml` first. So put `zdack` where your agent finds it (an agent started from an IDE or the desktop may not see `~/.cargo/bin`), and keep the plugin and `zdack` at the same version.
+
+Projects need Rust (stable) and `python3` (for `verify.sh`); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
 **Claude Code**
 
@@ -122,7 +128,7 @@ One source, generated adapters. Edit the sources, then run `python3 scripts/buil
 ```
 zdack.json              name, version, commands                   (source)
 rules.md                the compact rule set                      (source)
-hooks/zdack_hooks.py    the hook engine for every agent           (source)
+cli/                    the zdack command: hook, verify, doctor   (source, its own Cargo workspace)
 skills/                 the skills                                (source)
 template/               the reference project                     (source)
 opencode/zdack.js       the OpenCode plugin, reads the sources at runtime
@@ -137,9 +143,9 @@ plugin/                 a self-contained Claude Code, Codex and Copilot CLI plug
 .agents/plugins/        Codex marketplace → plugin/
 ```
 
-`scripts/build.py` also stamps the version from `zdack.json` into two sources: the engine's `VERSION` line and `[zdack] version` in `template/zdack.toml`. Bump the version only in `zdack.json`.
+`scripts/build.py` writes the version from `zdack.json` into every hook command (`--expect-version`) and into `[zdack] version` in `template/zdack.toml`. `cli/Cargo.toml` must carry the same version (`build.py` fails otherwise). The generated hook commands contain no paths: they find `zdack` on the PATH.
 
-The engine is called as `zdack_hooks.py <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `create`, `str_replace_editor`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
+The hooks are `zdack hook <agent> <event>`. It reads each agent's own hook payload (tool names such as `Write`, `apply_patch`, `write_file`, `replace`, `edit`, `create`, `str_replace_editor`, `bash`, `run_shell_command`), decides once, and answers in that agent's output format. Set `ZDACK_LOG=/path/to/file` to record every payload an agent sends.
 
 ## Versions and migration notes
 
@@ -158,14 +164,16 @@ Upkeep that only the template itself needed (re-blessed compile-fail fixtures fo
 ## Tests
 
 ```
-python3 -m unittest discover -s tests        # engine, every agent's payloads and outputs (seconds)
+python3 -m unittest discover -s tests        # the hook engine per agent (ZDACK_ENGINE=path/to/zdack: the zdack CLI) and the generated hook commands (seconds)
 python3 tests/e2e/run.py                     # the real agent CLIs against a scripted model
 uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the minimum Python
 ```
 
+`scripts/build.py` and these tests need `python3` 3.9 or newer. The end-to-end suite runs a built `zdack`: `$ZDACK_BIN`, else `cli/target/release/zdack` (`cargo build --release --manifest-path cli/Cargo.toml`); it stops with that hint when there is none.
+
 With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
-The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks five scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, and a red `verify.sh` keeps the turn going three times. It passes against Claude Code 2.1.337, Codex 0.174.0, Gemini CLI 0.72.1, OpenCode 1.19.6 and Mistral Vibe 3.2.1. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. It has not yet been run against the Rust `zdack`. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
 
@@ -184,6 +192,9 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 ## Honest limits
 
 - The hooks are guard rails for a cooperative agent, not a sandbox. They catch direct edits, patches and the common shell writes; a determined process can still find another way.
+- The hooks run whichever `zdack` comes first on the PATH and trust it completely; only that program checks its version. Another program with that name, or a stub an agent writes into a PATH directory, turns every check off. `command -v zdack` shows which one runs.
+- Without a working `zdack`, edits are refused but the end of a turn is not: the stop gate only warns. In Copilot CLI an error inside `zdack hook` itself lets the call through, because it exits 0 there.
+- The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, which cannot parse them; the failed hook only warns there, so on Windows zdack protects nothing in Gemini CLI: edits of `spec.rs` and the rule files go through and the stop gate does not run. Windows is untested.
 - Shells, HTTP/DB/UI libraries, the FFI layer, the compiler and the OS are not proven. zdack keeps shells thin so they can be reviewed by eye.
 - The end-to-end suite runs the agents headless against a scripted model. Interactive surfaces were not exercised: Claude Code's permission dialog, the OpenCode TUI notice when the stop gate gives up, and the Gemini CLI commands (`/zdack:spec` …), whose files follow the documented format. Windows is untested.
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
@@ -197,7 +208,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 
 ## Roadmap
 
-`/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), client event logs that `/zdack:incident` can replay through `app-core`, a Leptos web profile, a `cargo zdack` CLI, and a with/without benchmark.
+`/zdack:prove` (lift a property to Kani), `/zdack:shell` (add a shell with recorded-contract tests), `/zdack:deps` (dependency admission), `/zdack:report` (guarantee report), client event logs that `/zdack:incident` can replay through `app-core`, a Leptos web profile, and a with/without benchmark.
 
 ## License
 
