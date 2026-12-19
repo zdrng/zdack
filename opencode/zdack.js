@@ -122,6 +122,10 @@ export const ZdackPlugin = async ({ client, directory }) => {
       if (!active()) return
       const prompt = output.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n")
       if (sent.delete(prompt)) return
+      // A subagent's prompt is written by the agent, never by the user: it never approves.
+      const session = await client.session.get({ path: { id: input.sessionID } }).catch(() => undefined)
+      if (!session?.data) return warn("zdack could not look up this session: a `zdack approve` in it does not count")
+      if (session.data.parentID) return
       const result = await engine("prompt", { cwd: directory, session_id: input.sessionID, prompt })
       if (result.failed) await warn(result.failed)
     },

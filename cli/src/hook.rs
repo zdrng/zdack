@@ -63,12 +63,12 @@ const VERIFY_SECONDS: u64 = 880;
 const STATE_PREFIX: &str = "zdack-state-";
 
 /// Rule files by name, in any directory of the project (the tools also read per-directory and
-/// dotted configs, and a dotted one wins over the plain one): zdack's own, the Rust tools', the
-/// dev shell's definition (the checks run inside it), and a TypeScript shell's (the compiler's and
-/// the linter's settings, the page's Content Security Policy in vite.config.ts, the browser tests'
-/// settings, the dependency policy, package.json (the dependencies, and the scripts verify.sh runs
-/// by name) and the bridge's build script; references/shell-web.md).
-const RULE_NAMES: [&str; 24] = [
+/// dotted configs, and a dotted one wins over the plain one), and in every directory that holds
+/// the project (clippy, rustfmt and rustup also look there): zdack's own, the Rust tools', the
+/// dev shell's definition (the checks run inside it), and a TypeScript shell's (the dependency
+/// policy, package.json (the dependencies, and the scripts verify.sh runs by name) and the
+/// bridge's build script; references/shell-web.md).
+const RULE_NAMES: [&str; 20] = [
     "zdack.toml",
     "clippy.toml",
     ".clippy.toml",
@@ -86,19 +86,20 @@ const RULE_NAMES: [&str; 24] = [
     "mise.toml",
     ".mise.toml",
     ".tool-versions",
-    "tsconfig.json",
-    "eslint.config.js",
-    "vite.config.ts",
-    "playwright.config.ts",
     "pnpm-workspace.yaml",
     "package.json",
     "bridge.sh",
 ];
+/// The web tools' configs by stem, with any extension, in any directory: the compiler's and the
+/// linter's settings (the linter takes the nearest `eslint.config.*` to each file it lints), the
+/// page's Content Security Policy (Vite takes `vite.config.js` before `vite.config.ts`), and the
+/// test runners'. `tsconfig*.json` too.
+const RULE_STEMS: [&str; 4] = ["eslint.config.", "vite.config.", "vitest.config.", "playwright.config."];
 /// Every file in a directory of these names is a rule file: the rules' teeth, and cargo's
 /// configuration (`.cargo/config.toml` can turn lints off; `.cargo/mutants.toml`).
 const RULE_DIRS: [&str; 2] = ["teeth", ".cargo"];
 const VERIFY_SCRIPT: &str = "scripts/verify.sh";
-const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig[\w.-]*\.json|(eslint|vite|vitest|playwright)\.config\.|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
@@ -111,6 +112,10 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         format!(r"\bgit[{s}]+(checkout|restore|apply|stash|reset)\b[^;|&]*{p}"),
         format!(r"\b(python3?|node|ruby|bun|deno)\b[^;|&]*{p}[^;|&]*(write|open\(|>)"),
         format!(r"\*\*\* (Add|Update|Delete) File:[^\n]*{p}"),
+        // The package managers' commands that rewrite package.json.
+        format!(
+            r"\b(npm|pnpm|yarn|bun)\b[^;|&]*[{s}](pkg[{s}]+(set|delete|fix)|add|remove|rm|uninstall|un|update|up|upgrade|link|unlink)\b"
+        ),
     ]
     .iter()
     .map(|pattern| regex(pattern))
@@ -119,7 +124,20 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static RUST_FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"(\.rs|/Cargo\.toml|^Cargo\.toml)\n?\z"));
 static PATCH_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* (Add|Update|Delete) File: (.+)\z"));
 static PATCH_MOVE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* Move to: (.+)\z"));
-static LINT_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[(workspace\.)?(lints|profile)"));
+/// Running the engine from the shell writes its state: a prompt payload piped to it would approve.
+static ENGINE_RUN: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\bzdack\b[^;|&]*\bhook\b"));
+/// Cargo.toml tables that cannot switch a check off: dependencies and metadata.
+static FREE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"^\[((workspace\.|target\..+\.)?(dev-|build-)?dependencies|(workspace|package)\.metadata|badges)(\.|\])")
+});
+static PACKAGE_TABLE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\[package\]"));
+/// `[package]` keys that cannot switch a check off: its description, and what it inherits from
+/// the workspace (whose manifest is checked).
+static PACKAGE_FREE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(&format!(
+        r"^((name|version|description|license|authors|repository|homepage|documentation|readme|keywords|categories|publish)[{SPACE}]*=|[\w-]+\.workspace[{SPACE}]*=[{SPACE}]*true\z)"
+    ))
+});
 static SPACES: LazyLock<Regex> = LazyLock::new(|| regex(&format!("[{SPACE}]+")));
 static PACKAGE_NAME: LazyLock<Regex> =
     LazyLock::new(|| regex(&format!(r#"(?m)^[{SPACE}]*name[{SPACE}]*=[{SPACE}]*"([^"]+)""#)));
@@ -521,25 +539,38 @@ fn relative(root: &Path, target: &Path) -> Result<Option<String>, Failure> {
     Ok(None)
 }
 
-/// Everything that can weaken the rules in a Cargo.toml: lints and profiles.
-fn lint_section(text: &str) -> String {
+/// Everything in a Cargo.toml that can switch a check off: all but the dependencies and the
+/// package's description (which crates and targets exist and whether their tests run, lints,
+/// profiles, features, build scripts). A multi-line string could hide a table header, so a
+/// manifest with one counts whole.
+fn checked_section(text: &str) -> String {
+    let whole = text.contains("\"\"\"") || text.contains("'''");
+    let (mut free, mut package) = (false, false);
     let mut keep = Vec::new();
-    let mut active = false;
     for line in py::splitlines(text) {
         let stripped = py::strip(line);
-        if stripped.starts_with('[') {
-            active = LINT_HEADER.is_match(stripped);
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
         }
-        if active && !stripped.is_empty() && !stripped.starts_with('#') {
-            keep.push(SPACES.replace_all(stripped, " ").into_owned());
+        if !whole {
+            if stripped.starts_with('[') {
+                free = FREE_TABLE.is_match(stripped);
+                package = PACKAGE_TABLE.is_match(stripped);
+            } else if package && PACKAGE_FREE.is_match(stripped) {
+                continue;
+            }
+            if free {
+                continue;
+            }
         }
+        keep.push(SPACES.replace_all(stripped, " ").into_owned());
     }
     keep.join("\n")
 }
 
-/// The only lint section a new Cargo.toml may have without approval: the workspace's lints (a
+/// All a new Cargo.toml may check without approval: a package with the workspace's lints (a
 /// manifest without `[lints]` gets none of them).
-const INHERIT_LINTS: &str = "[lints]\nworkspace = true";
+const NEW_CRATE: &str = "[package]\n[lints]\nworkspace = true";
 
 fn tail(text: &str) -> String {
     let lines = py::splitlines(py::strip(text));
@@ -692,6 +723,38 @@ fn out_message(harness: &str, text: &str) -> Reply {
 
 // ───────────────────────────── guard ─────────────────────────────
 
+/// A rule file by name (folded): [`RULE_NAMES`], [`RULE_STEMS`] and `tsconfig*.json`.
+fn rule_name(name: &str) -> bool {
+    RULE_NAMES.contains(&name)
+        || RULE_STEMS.iter().any(|stem| name.starts_with(stem))
+        || (name.starts_with("tsconfig") && Path::new(name).extension().is_some_and(|ext| ext == "json"))
+}
+
+/// Whether two paths name the same existing directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A file outside the project that its checks still read: cargo's configuration in any `.cargo`
+/// directory and in `$CARGO_HOME` (cargo reads every parent directory's and `~/.cargo`'s), and a
+/// rule file in a directory that holds the project (clippy, rustfmt and rustup look upwards).
+/// `written` and `target` are the path as written and resolved; `names` their folded names.
+fn rule_outside(root: &Path, written: &Path, target: &Path, names: &[String; 2]) -> bool {
+    let parents = [written.parent(), target.parent()];
+    let cargo_home = env_nonempty("CARGO_HOME").map(PathBuf::from);
+    let in_cargo_dir = parents.iter().flatten().any(|parent| {
+        parent
+            .file_name()
+            .is_some_and(|n| folded(&n.to_string_lossy()) == ".cargo")
+            || cargo_home.as_deref().is_some_and(|home| same_dir(parent, home))
+    });
+    if in_cargo_dir && names.iter().any(|n| n == "config" || n == "config.toml") {
+        return true;
+    }
+    let holds_project = |dir: &Path| root.ancestors().skip(1).any(|ancestor| same_dir(ancestor, dir));
+    names.iter().any(|n| rule_name(n)) && parents.iter().flatten().any(|parent| holds_project(parent))
+}
+
 /// What this call would change that needs approval, and whether it is forbidden outright.
 ///
 /// A file counts by its name as written and by the name of what it resolves to (a symbolic link
@@ -710,6 +773,9 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
             return Ok((vec![format!("zdack's own state ({written})")], true));
         }
         let Some(rel) = relative(root, &target)? else {
+            if rule_outside(root, Path::new(&change.path), &target, &both) {
+                found.push(format!("a RULE file outside the project ({})", target.display()));
+            }
             continue;
         };
         let lower = folded(&rel);
@@ -717,28 +783,31 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
         if named("spec.rs") {
             found.push(format!("the SPECIFICATION ({rel})"));
         } else if lower == VERIFY_SCRIPT
-            || RULE_NAMES.iter().any(|name| named(name))
+            || both.iter().any(|name| rule_name(name))
             || parent_parts.split('/').any(|part| RULE_DIRS.contains(&part))
         {
             found.push(format!("a RULE file ({rel})"));
         } else if named("cargo.toml") {
             let is_new = !Path::new(&change.path).exists();
-            let before = lint_section(&py::read_text(&change.path));
+            let before = checked_section(&py::read_text(&change.path));
             let after = change
                 .after
                 .as_deref()
-                .map(|after| lint_section(if change.deleted { "" } else { after }));
-            if is_new && after.as_deref() == Some(INHERIT_LINTS) {
+                .map(|after| checked_section(if change.deleted { "" } else { after }));
+            if is_new && after.as_deref() == Some(NEW_CRATE) {
                 continue; // a new crate that inherits the workspace lints
             }
             if is_new || after.as_ref() != Some(&before) {
-                found.push(format!("a RULE file ({rel}, lints or profile)"));
+                found.push(format!("a RULE file ({rel}: what it builds, tests or lints)"));
             }
         }
     }
     if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty()) {
         // `(?i)` folds `ſ` and the Kelvin sign, but not `ß` or the ligatures.
         let command = ascii_folded(command);
+        if ENGINE_RUN.is_match(&command) {
+            return Ok((vec!["zdack's own state (through `zdack hook`)".into()], true));
+        }
         if SHELL_WRITES.iter().any(|pattern| pattern.is_match(&command)) {
             if command.to_lowercase().contains(STATE_PREFIX) {
                 return Ok((vec!["zdack's own state".into()], true));
@@ -937,30 +1006,59 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
     }
 }
 
-/// Dependencies and what the tools write; every other file counts.
-const SKIP_DIRS: [&str; 10] = [
-    "target",
-    ".git",
-    "node_modules",
-    "build",
-    ".gradle",
-    "mutants.out",
-    "mutants.out.old",
-    "dist",
-    "test-results",
-    "playwright-report",
+/// Never the project's sources, in any directory: version control, dependencies, cargo-mutants'
+/// output.
+const SKIP_DIRS: [&str; 5] = [".git", "node_modules", ".gradle", "mutants.out", "mutants.out.old"];
+/// What the tools write, skipped only where they write it: at the root and next to a manifest. A
+/// source directory of the same name (a `dist` module) still counts.
+const OUTPUT_DIRS: [&str; 5] = ["target", "build", "dist", "test-results", "playwright-report"];
+const MANIFESTS: [&str; 6] = [
+    "Cargo.toml",
+    "package.json",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
 ];
+const GIT_SECONDS: u64 = 60;
 
-/// The name and content of every file outside [`SKIP_DIRS`], as one hash: the checks read more
-/// than source files (configs without a suffix, test data, snapshots), and a file they do not
-/// read costs at most one extra verify run. Content, not modification time: verify.sh regenerates
-/// the web shell's bridge (the same files) on every run. Only a cache key for "nothing changed
-/// since the last green run", so no cryptographic hash is needed (a new Rust version may hash
-/// differently: that costs one extra verify run).
+/// The name and content of every file the checks may read, as one hash. In a git repository the
+/// files git sees (tracked, and untracked but not ignored): an ignored journal, log or editor
+/// state never reruns the checks. Elsewhere, or when git ignores zdack.toml itself (a home
+/// directory under git), every file outside dependencies and build output. Every file, not only
+/// source files: the checks read configs without a suffix, test data and snapshots. Content, not
+/// modification time: verify.sh regenerates the web shell's bridge (the same files) on every run.
+/// Only a cache key for "nothing changed since the last green run", so no cryptographic hash is
+/// needed (a new Rust version may hash differently: that costs one extra verify run).
 fn fingerprint(root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
-    fingerprint_dir(root, root, &mut hasher);
+    match git_files(root) {
+        Some(files) => {
+            for file in files {
+                hash_entry(root, &root.join(file), &mut hasher);
+            }
+        }
+        None => fingerprint_dir(root, root, &mut hasher),
+    }
     format!("{:016x}", hasher.finish())
+}
+
+/// The files git sees under `root`, in name order; None outside git, when git fails, and when it
+/// does not list zdack.toml.
+fn git_files(root: &Path) -> Option<BTreeSet<String>> {
+    let cmd = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"].map(String::from);
+    let listed = run_captured(&cmd, root, Duration::from_secs(GIT_SECONDS)).ok()?;
+    // A name that is not UTF-8, or holds a line break, would arrive changed: walk instead.
+    if !listed.status.success() || listed.stdout.contains(['\u{fffd}', '\n']) {
+        return None;
+    }
+    let files: BTreeSet<String> = listed
+        .stdout
+        .split('\0')
+        .filter(|file| !file.is_empty())
+        .map(String::from)
+        .collect();
+    files.contains("zdack.toml").then_some(files)
 }
 
 /// One directory of `os.walk(root)`: its files in name order, then its subdirectories (not
@@ -976,29 +1074,46 @@ fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
         }
     }
     files.sort();
-    dirs.retain(|d| !SKIP_DIRS.iter().any(|skip| d == skip));
+    let writes_output = dir == root || MANIFESTS.iter().any(|manifest| dir.join(manifest).is_file());
+    dirs.retain(|d| {
+        !SKIP_DIRS
+            .iter()
+            .chain(if writes_output { &OUTPUT_DIRS[..] } else { &[] })
+            .any(|skip| d == skip)
+    });
     dirs.sort();
     for name in files {
-        let path = dir.join(&name);
-        hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
-        // A file that cannot be read (a dangling link) still counts, so the gate keeps running.
-        // Only regular files are read: opening a named pipe would wait for a writer.
-        let read = fs::metadata(&path).and_then(|meta| {
-            if meta.is_file() {
-                hash_content(&path, hasher)
-            } else {
-                Err(io::Error::other("not a regular file"))
-            }
-        });
-        if let Err(e) = read {
-            hasher.write(e.to_string().as_bytes());
-        }
+        hash_entry(root, &dir.join(&name), hasher);
     }
     for name in dirs {
         let path = dir.join(&name);
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             fingerprint_dir(root, &path, hasher);
         }
+    }
+}
+
+/// One file's name and content. A directory git lists (a submodule) is walked, a symbolic link
+/// to one counts by its target's name.
+fn hash_entry(root: &Path, path: &Path, hasher: &mut DefaultHasher) {
+    hasher.write(path.strip_prefix(root).unwrap_or(path).as_os_str().as_encoded_bytes());
+    let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    // A file that cannot be read (a dangling link) still counts, so the gate keeps running. Only
+    // regular files are read: opening a named pipe would wait for a writer.
+    let read = fs::metadata(path).and_then(|meta| {
+        if meta.is_dir() && link {
+            fs::read_link(path).map(|target| hasher.write(target.as_os_str().as_encoded_bytes()))
+        } else if meta.is_dir() {
+            fingerprint_dir(root, path, hasher);
+            Ok(())
+        } else if meta.is_file() {
+            hash_content(path, hasher)
+        } else {
+            Err(io::Error::other("not a regular file"))
+        }
+    });
+    if let Err(e) = read {
+        hasher.write(e.to_string().as_bytes());
     }
 }
 
@@ -1235,13 +1350,16 @@ mod tests {
             &RUST_FILE,
             &PATCH_HEADER,
             &PATCH_MOVE,
-            &LINT_HEADER,
+            &ENGINE_RUN,
+            &FREE_TABLE,
+            &PACKAGE_TABLE,
+            &PACKAGE_FREE,
             &SPACES,
             &PACKAGE_NAME,
         ] {
             LazyLock::force(pattern);
         }
-        assert_eq!(SHELL_WRITES.len(), 6);
+        assert_eq!(SHELL_WRITES.len(), 7);
     }
 
     #[test]
@@ -1257,6 +1375,10 @@ mod tests {
             "git checkout -- crates/core/src/spec.rs",
             "python3 -c \"open('Cargo.toml','w').write('')\"",
             "echo '{}' > /data/zdack-state-s1.json",
+            "echo x > apps/web/src/eslint.config.mjs",
+            "cp /tmp/x apps/web/tsconfig.app.json",
+            "npm pkg set scripts.typecheck=true --prefix apps/web",
+            "pnpm --dir apps/web add left-pad",
         ] {
             assert!(writes(cmd), "{cmd}");
         }
@@ -1264,6 +1386,8 @@ mod tests {
             "cat crates/core/src/spec.rs && cargo test 2>&1 | tail",
             "bash scripts/verify.sh",
             "ls",
+            "pnpm --dir apps/web install --frozen-lockfile && pnpm -s lint",
+            "pnpm exec playwright test --update-snapshots",
         ] {
             assert!(!writes(cmd), "{cmd}");
         }
@@ -1293,13 +1417,23 @@ mod tests {
     }
 
     #[test]
-    fn lint_sections() {
-        let toml = "[package]\nname = \"x\"\n\n[lints]\nworkspace   =  true\n# note\n[profile.release]\nopt-level = 3\n[dependencies]\na = 1\n";
+    fn checked_sections() {
+        let toml = "[package]\nname = \"x\"\nedition.workspace = true\nautotests = false\n\n[lib]\ntest = false\n[lints]\nworkspace   =  true\n# note\n[profile.release]\nopt-level = 3\n[dependencies]\na = 1\n[target.'cfg(unix)'.dev-dependencies.b]\nversion = \"1\"\n[features]\nx = []\n";
         assert_eq!(
-            lint_section(toml),
-            "[lints]\nworkspace = true\n[profile.release]\nopt-level = 3"
+            checked_section(toml),
+            "[package]\nautotests = false\n[lib]\ntest = false\n[lints]\nworkspace = true\n[profile.release]\nopt-level = 3\n[features]\nx = []"
         );
-        assert_eq!(lint_section("[lints]\nworkspace = true"), INHERIT_LINTS);
+        assert_eq!(
+            checked_section("[package]\nname = \"x\"\n[lints]\nworkspace = true"),
+            NEW_CRATE
+        );
+        // The workspace's members are checked; a header inside a multi-line string hides nothing.
+        assert_eq!(
+            checked_section("[workspace]\nexclude = [\"a\"]"),
+            "[workspace]\nexclude = [\"a\"]"
+        );
+        let hidden = "[lib]\nx = \"\"\"\n[dependencies]\n\"\"\"\ntest = false\n";
+        assert!(checked_section(hidden).ends_with("test = false"));
     }
 
     #[test]
