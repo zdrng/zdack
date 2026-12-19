@@ -117,14 +117,11 @@ static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         format!(r"\bgit[{s}]+(checkout|restore|apply|stash|reset)\b[^;|&]*{p}"),
         format!(r"\b(python3?|node|ruby|bun|deno)\b[^;|&]*{p}[^;|&]*(write|open\(|>)"),
         format!(r"\*\*\* (Add|Update|Delete) File:[^\n]*{p}"),
-        // The package managers' common commands that rewrite package.json: the subcommand right
-        // after the manager and its options, and npm's and bun's install with a package.
-        format!(
-            r"\b(npm|pnpm|yarn|bun){o}[{s}]+((pm[{s}]+)?pkg[{s}]+(set|delete|fix)|add|a|remove|rm|r|uninstall|un|update|up|upgrade|udpate|link|ln|unlink)([{s};&|)]|\z)"
-        ),
-        format!(
-            r"\b(npm|bun){o}[{s}]+(install|i|in|ins|inst|insta|instal|isnt|isnta|isntal|isntall|it|install-test)([{s}]+-\S+)*[{s}]+[^-{s};&|<>]"
-        ),
+        // The package managers' documented commands that rewrite package.json, as the subcommand
+        // right after the manager and its options (a guard rail, not every alias or spelling).
+        format!(r"\b(npm|pnpm|yarn|bun){o}[{s}]+(pkg[{s}]+(set|delete)|add|remove|rm|uninstall|update|upgrade|link|unlink)([{s};&|)]|\z)"),
+        // npm's and bun's install with a package (a bare install only follows the lockfile).
+        format!(r"\b(npm|bun){o}[{s}]+(install|i)([{s}]+-\S+)*[{s}]+[^-{s};&|<>]"),
     ]
     .iter()
     .map(|pattern| regex(pattern))
@@ -1381,7 +1378,7 @@ mod tests {
             "npm install -D typescript@npm:noop",
             "cd apps/web && bun install left-pad",
             "yarn --cwd apps/web remove eslint",
-            "bun pm pkg set scripts.lint=true",
+            "npm pkg set scripts.lint=true",
         ] {
             assert!(writes(cmd), "{cmd}");
         }
