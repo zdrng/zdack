@@ -18,8 +18,7 @@
 // refused with the reason, the other hooks tell the user and, where they can, the model (the tool
 // output, the system prompt). In 1.x the user sees a toast; 2.x has none for server plugins, so
 // the system prompt asks the model to pass the message on. Nothing fails silently. Outside a
-// zdack project this plugin does nothing, also without zdack; the shell-based adapters refuse
-// watched tools everywhere.
+// zdack project this plugin does nothing, also without zdack, like the shell-based adapters.
 
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
