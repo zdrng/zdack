@@ -211,21 +211,31 @@ class Versions(Base):
 
 @unittest.skipUnless(CLI, "--expect-version is a flag of the zdack CLI (set ZDACK_ENGINE)")
 class ExpectVersion(Base):
-    """The adapters pass the plugin's version; a binary of another version refuses every hook."""
+    """The adapters pass the plugin's version; a binary of another version refuses tool calls."""
 
     def test_the_same_version_runs_the_hook(self) -> None:
         result = self.p.run_raw("claude", "session-start", flags=("--expect-version", INSTALLED))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("spec.rs", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
 
-    def test_another_version_fails_closed_for_every_event(self) -> None:
+    def test_another_version_refuses_tool_calls_without_locking_the_session(self) -> None:
+        self.p.green(False)  # a stop that ran would block
         for harness in HARNESSES:
             for event in EVENTS:
-                result = self.p.run_raw(harness, event, tool("Edit", file_path=self.logic), flags=("--expect-version", "0.0.1"))
-                self.assertEqual((result.returncode, result.stdout), (2, ""), (harness, event))
+                payload = {**tool("Edit", file_path=self.logic), "prompt": "zdack approve"}
+                result = self.p.run_raw(harness, event, payload, flags=("--expect-version", "0.0.1"))
+                # pre-tool refuses (exit 2); a refused prompt or stop would repeat every turn.
+                code = 2 if event == "pre-tool" else (0 if harness == "copilot" else 1)
+                self.assertEqual((result.returncode, result.stdout), (code, ""), (harness, event))
                 self.assertIn(f"expects zdack 0.0.1, but the zdack on the PATH is {INSTALLED}", result.stderr)
                 self.assertIn("update the zdack binary or the zdack plugin", result.stderr)
         self.assertEqual(self.p.cargo_calls(), [])  # nothing ran
+
+    def test_another_version_is_silent_outside_a_zdack_project(self) -> None:
+        (self.p.root / "zdack.toml").unlink()
+        for event in EVENTS:
+            result = self.p.run_raw("claude", event, tool("Edit", file_path=self.logic), flags=("--expect-version", "0.0.1"))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), event)
 
     def test_a_missing_version_is_a_usage_error(self) -> None:
         result = self.p.run_raw("claude", "stop", flags=("--expect-version",))
@@ -311,6 +321,10 @@ class Guard(Base):
     def test_shell_patch_heredoc_is_caught(self) -> None:
         cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: crates/server-core/src/spec.rs\n@@\n-// P1\n+// P2\n*** End Patch\nEOF"
         self.assertIsNotNone(self.p.run("codex", "pre-tool", tool("shell", command=["bash", "-lc", cmd])))
+
+    def test_a_command_object_is_read_in_the_order_sent(self) -> None:
+        out = self.p.run("claude", "pre-tool", tool("Bash", command={"z": "rm", "a": "spec.rs"}))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
     def test_the_hook_state_is_never_writable(self) -> None:
         state = str(self.p.data / "zdack-state-s1.json")
@@ -451,6 +465,10 @@ class Stop(Base):
         self.assertIn("still red", self.p.run("vibe", "stop")["system_message"])
         self.assertIn("still red", self.p.run("opencode", "stop", {"session_id": "o"})["message"])
 
+    def test_state_keeps_the_order_written(self) -> None:
+        self.assertIsNone(self.p.run("claude", "stop"))
+        self.assertEqual(list(json.loads((self.p.data / "zdack-state-s1.json").read_text())), ["green", "blocks"])
+
     def test_green_is_remembered_until_a_file_changes(self) -> None:
         self.assertIsNone(self.p.run("claude", "stop"))
         self.p.green(False)
@@ -519,6 +537,7 @@ class Copilot(Base):
         self.assertEqual((result.returncode, result.stdout), (2, ""))  # exit 2: Copilot shows stderr as a warning
         self.assertIn("still red", result.stderr)
 
+    @unittest.skipIf(CLI, "the Python engine fails open; the zdack CLI denies (FailClosed)")
     def test_a_crash_never_denies_a_tool_call(self) -> None:
         # Copilot CLI denies the tool call when a pre-tool hook exits with anything but 0 or 2.
         for session in ("c1", "s1"):
@@ -528,6 +547,85 @@ class Copilot(Base):
         self.assertIn("failed", result.stderr)
         # Other harnesses ignore a failing hook, so they keep the conventional exit code.
         self.assertEqual(self.p.run_raw("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2")).returncode, 1)
+
+
+def decision(harness: str, out: dict) -> str:
+    """The pre-tool decision in each protocol."""
+    if harness in ("claude", "codex"):
+        return out["hookSpecificOutput"]["permissionDecision"]
+    return out["permissionDecision"] if harness == "copilot" else out["decision"]
+
+
+@unittest.skipUnless(CLI, "where the zdack CLI is stricter than the Python engine (set ZDACK_ENGINE)")
+class FailClosed(Base):
+    """What the Python engine lets through (or crashes on), the zdack CLI refuses or still checks."""
+
+    def payload(self, content: str) -> str:
+        """A Write of spec.rs whose content is raw JSON text that serde_json rejects."""
+        return '{"cwd": %s, "session_id": "s1", "tool_name": "Write", "tool_input": {"file_path": %s, "content": "x", "extra": %s}}' % (
+            json.dumps(str(self.p.root)), json.dumps(self.spec), content)
+
+    def test_a_payload_that_cannot_be_read_is_denied(self) -> None:
+        for raw in ('"\\ud800"', "[" * 200 + "]" * 200, "NaN"):
+            for harness in HARNESSES:
+                result = self.p.run_raw(harness, "pre-tool", self.payload(raw))
+                self.assertEqual(result.returncode, 0, (harness, raw, result.stderr))
+                out = json.loads(result.stdout)
+                self.assertEqual(decision(harness, out), "deny", (harness, raw))
+                self.assertIn("could not check this call", json.dumps(out))
+        # The other events read it as an empty payload, as before.
+        self.assertEqual(self.p.run_raw("claude", "post-tool", self.payload("NaN")).returncode, 0)
+
+    def test_copilot_arguments_that_cannot_be_read_are_denied(self) -> None:
+        args = '{"path": %s, "old_str": "P1", "new_str": "P2\\ud800"}' % json.dumps(self.spec)
+        out = self.p.run("copilot", "pre-tool", {"sessionId": "c1", "toolName": "edit", "toolArgs": args})
+        self.assertEqual(out["permissionDecision"], "deny")
+
+    def test_a_crash_denies_the_tool_call(self) -> None:
+        for session in ("c1", "s1"):
+            (self.p.data / f"zdack-state-{session}.json").mkdir(parents=True)  # State.save() will fail
+        out = self.p.run("copilot", "pre-tool", copilot("edit", path=self.spec, old_str="P1", new_str="P2"))
+        self.assertEqual(out["permissionDecision"], "deny")
+        out = self.p.run("codex", "pre-tool", tool("Edit", file_path=self.spec, old_string="P1", new_string="P2"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_a_state_directory_that_is_a_file(self) -> None:
+        self.p.data.write_text("")
+        out = self.p.run("gemini", "pre-tool", tool("write_file", file_path=self.spec, content=""))
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("failed", out["reason"])
+        self.p.green(False)
+        self.assertIn("ended without scripts/verify.sh", self.p.run("claude", "stop")["systemMessage"])
+        result = self.p.run_raw("copilot", "stop", {"sessionId": "c1"})
+        self.assertEqual(result.returncode, 2)  # Copilot shows stderr as a warning
+        self.assertIn("ended without scripts/verify.sh", result.stderr)
+
+    def test_other_spellings_of_protected_files(self) -> None:
+        src = self.p.root / "crates/server-core/src"
+        cases = [
+            tool("Write", file_path=str(src / "Spec.rs"), content=""),
+            tool("Write", file_path=str(self.p.root / "ZDACK.toml"), content=""),
+            tool("Write", file_path=str(self.p.root / "Scripts/Verify.sh"), content=""),
+            tool("Bash", command="rm crates/server-core/src/SPEC.rs"),
+        ]
+        for payload in cases:
+            out = self.p.run("claude", "pre-tool", payload)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", payload)
+
+    def test_links_count_by_their_target_and_loops_resolve(self) -> None:
+        src = self.p.root / "crates/server-core/src"
+        (src / "alias.rs").symlink_to("spec.rs")
+        (self.p.root / "loop").symlink_to("loop")
+        for path in (str(src / "alias.rs"), str(self.p.root / "loop/../crates/server-core/src/spec.rs")):
+            out = self.p.run("claude", "pre-tool", tool("Write", file_path=path, content=""))
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask", path)
+
+    def test_stop_still_checks_with_a_dangling_link_or_bytes_that_are_not_utf8(self) -> None:
+        (self.p.root / "crates/server-core/src/gone.rs").symlink_to("missing.rs")
+        (self.p.root / "scripts/verify.sh").write_text("printf 'bad \\377 byte\\n'; exit 1\n")
+        out = self.p.run("claude", "stop")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("bad \ufffd byte", out["reason"])
 
 
 if __name__ == "__main__":

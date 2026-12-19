@@ -2,6 +2,8 @@
 name = "zdack"
 version = "0.3.0"
 edition = "2024"
+# Let chains and the edition need it; an older rustc fails with this message instead of odd errors.
+rust-version = "1.88"
 description = "zdack's command line: the hook engine for every agent, verify and doctor"
 license = "MIT"
 repository = "https://github.com/zdrng/zdack"
@@ -11,9 +13,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# Hook payloads and state. arbitrary_precision keeps every number a payload can hold, as Python's
-# json does (1e400, big integers): without it such a payload would not parse at all.
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+# Hook payloads and state. preserve_order keeps an object's keys in the order the agent sent them
+# (as Python's dicts do): str() of a value, the state files and ZDACK_LOG depend on it.
+serde_json = { version = "1", features = ["preserve_order"] }
 # The engine's patterns (protected files, shell writes, zdack.toml lines).
 regex = "1"
 

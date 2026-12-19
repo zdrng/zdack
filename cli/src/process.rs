@@ -15,8 +15,7 @@ pub struct Captured {
     pub stderr: String,
 }
 
-/// Run `cmd` in `cwd`. `Err` is the reason it could not run or finish, worded as Python's
-/// `OSError` and `TimeoutExpired`. On time-out the command is killed; like Python, the run ends
+/// Run `cmd` in `cwd`. `Err` is the reason it could not run or finish. On time-out the command is killed; like Python, the run ends
 /// only when the command has exited and both of its output streams are closed.
 pub fn run_captured(cmd: &[String], cwd: &Path, timeout: Duration) -> Result<Captured, String> {
     let Some((program, args)) = cmd.split_first() else {
@@ -29,7 +28,7 @@ pub fn run_captured(cmd: &[String], cwd: &Path, timeout: Duration) -> Result<Cap
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| py::os_error(&e, program))?;
+        .map_err(|e| format!("{program}: {e}"))?;
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
         (true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
@@ -49,10 +48,9 @@ pub fn run_captured(cmd: &[String], cwd: &Path, timeout: Duration) -> Result<Cap
     let timed_out = |mut child: std::process::Child| {
         let _ = child.kill();
         let _ = child.wait();
-        let words: Vec<String> = cmd.iter().map(|w| py::str_repr(w)).collect();
         Err(format!(
-            "Command '[{}]' timed out after {} seconds",
-            words.join(", "),
+            "`{}` timed out after {} seconds",
+            cmd.join(" "),
             timeout.as_secs()
         ))
     };
@@ -69,7 +67,7 @@ pub fn run_captured(cmd: &[String], cwd: &Path, timeout: Duration) -> Result<Cap
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => return timed_out(child),
             Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(py::os_error(&e, program)),
+            Err(e) => return Err(format!("{program}: {e}")),
         }
     };
     let text = |buf: Option<Vec<u8>>| py::universal_newlines(&String::from_utf8_lossy(&buf.unwrap_or_default()));
@@ -103,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_program_reads_as_python_oserror() {
+    fn a_missing_program_is_named() {
         let err = run_captured(
             &words(&["no-such-zdack-program"]),
             Path::new("/"),
@@ -111,7 +109,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert_eq!(err, "[Errno 2] No such file or directory: 'no-such-zdack-program'");
+        assert!(err.starts_with("no-such-zdack-program: "), "{err}");
     }
 
     #[test]
@@ -120,7 +118,7 @@ mod tests {
         let err = run_captured(&words(&["sleep", "30"]), Path::new("/"), Duration::from_secs(1))
             .err()
             .unwrap();
-        assert_eq!(err, "Command '['sleep', '30']' timed out after 1 seconds");
+        assert_eq!(err, "`sleep 30` timed out after 1 seconds");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

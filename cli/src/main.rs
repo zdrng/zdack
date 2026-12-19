@@ -11,7 +11,6 @@ mod hook;
 mod process;
 mod project;
 mod py;
-mod sha256;
 
 use project::{VERSION, Version};
 use std::cmp::Ordering;
@@ -152,6 +151,9 @@ const TOOLS: [(&str, &str, Need); 12] = [
     ("kani", "cargo kani --version", Need::Full),
 ];
 
+/// The dev shell is code from the repository, and doctor and verify run it.
+const TRUST: &str = "doctor and verify run it: use them only in projects you trust";
+
 /// One bash script that tries every tool and prints `name<TAB>ok|missing<TAB>first line`.
 fn tool_script(tools: &[(&str, &str, Need)]) -> String {
     let mut script = String::from(
@@ -164,7 +166,8 @@ fn tool_script(tools: &[(&str, &str, Need)]) -> String {
     script
 }
 
-/// `zdack doctor`: a read-only report; exit 1 when something verify.sh needs is missing or wrong.
+/// `zdack doctor`: a report that installs and changes nothing; exit 1 when something verify.sh needs
+/// is missing or wrong. It runs the project's dev shell, which is code from the repository.
 fn doctor() -> u8 {
     say(&format!("zdack {VERSION}"));
     let root = match current_root() {
@@ -220,7 +223,8 @@ fn doctor() -> u8 {
     if shell.is_empty() {
         report(true, "dev shell  none: the checks run in this environment".into());
     } else {
-        report(true, format!("dev shell  {}", shell.join(" ")));
+        let shell = shell.join(" ");
+        report(true, format!("dev shell  {shell} (from zdack.toml; {TRUST})"));
     }
 
     let web = root.join("apps/web").is_dir();

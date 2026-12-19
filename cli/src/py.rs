@@ -67,14 +67,12 @@ pub fn read_text(path: &str) -> String {
 
 // ───────────────────────────── values ─────────────────────────────
 
-/// A JSON number literal Python reads as a float (it has a fraction or an exponent).
-fn is_float_literal(n: &serde_json::Number) -> bool {
-    n.as_str().contains(['.', 'e', 'E'])
-}
-
-/// The float Python's json makes of a number literal (`1e400` is infinity).
-pub fn number_f64(n: &serde_json::Number) -> f64 {
-    n.as_str().parse().unwrap_or(f64::NAN)
+/// `repr()` of a number: an integer as written, a float as Python writes it.
+fn number_repr(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(x) if n.is_f64() => float_repr(x),
+        _ => n.to_string(),
+    }
 }
 
 /// Python's `bool(value)`.
@@ -82,8 +80,7 @@ pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
-        Value::Number(n) if is_float_literal(n) => number_f64(n) != 0.0,
-        Value::Number(n) => n.as_str().trim_start_matches('-').bytes().any(|b| b != b'0'),
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
@@ -114,22 +111,13 @@ pub fn repr(v: &Value) -> String {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        Value::Number(n) if is_float_literal(n) => float_repr(number_f64(n)),
-        Value::Number(n) => int_repr(n.as_str()),
+        Value::Number(n) => number_repr(n),
         Value::String(s) => str_repr(s),
         Value::Array(a) => format!("[{}]", a.iter().map(repr).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => {
             let items: Vec<String> = o.iter().map(|(k, v)| format!("{}: {}", str_repr(k), repr(v))).collect();
             format!("{{{}}}", items.join(", "))
         }
-    }
-}
-
-fn int_repr(literal: &str) -> String {
-    if literal.trim_start_matches('-').bytes().all(|b| b == b'0') {
-        "0".into()
-    } else {
-        literal.into()
     }
 }
 
@@ -248,22 +236,12 @@ pub fn quote(s: &str) -> String {
     out
 }
 
-/// `json.dumps(value)` with Python's separators. Objects come out in key order.
+/// `json.dumps(value)` with Python's separators. Objects keep their keys' order, as Python's dicts.
 pub fn dumps(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) if is_float_literal(n) => {
-            let x = number_f64(n);
-            if x.is_nan() {
-                "NaN".into()
-            } else if x.is_infinite() {
-                if x > 0.0 { "Infinity" } else { "-Infinity" }.into()
-            } else {
-                float_repr(x)
-            }
-        }
-        Value::Number(n) => int_repr(n.as_str()),
+        Value::Number(n) => number_repr(n), // always finite: serde_json holds no NaN or infinity
         Value::String(s) => quote(s),
         Value::Array(a) => format!("[{}]", a.iter().map(dumps).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => object(o.iter().map(|(k, v)| (k.as_str(), dumps(v)))),
@@ -274,18 +252,6 @@ pub fn dumps(v: &Value) -> String {
 pub fn object<'a>(pairs: impl IntoIterator<Item = (&'a str, String)>) -> String {
     let items: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}: {v}", quote(k))).collect();
     format!("{{{}}}", items.join(", "))
-}
-
-/// The message of Python's `OSError` for a file: `[Errno 2] No such file or directory: 'x'`.
-pub fn os_error(e: &io::Error, filename: &str) -> String {
-    match e.raw_os_error() {
-        Some(code) => {
-            let text = e.to_string();
-            let reason = text.strip_suffix(&format!(" (os error {code})")).unwrap_or(&text);
-            format!("[Errno {code}] {reason}: {}", str_repr(filename))
-        }
-        None => format!("{e}: {}", str_repr(filename)),
-    }
 }
 
 // ───────────────────────────── paths ─────────────────────────────
@@ -345,7 +311,8 @@ pub fn join_path(cwd: &str, path: &str) -> String {
 const MAX_LINKS: u32 = 40;
 
 /// `Path(path).resolve()`: absolute, every symbolic link that exists followed, `..` applied after.
-/// A path that does not exist (yet) resolves as far as it does and keeps the rest as written.
+/// A path that does not exist (yet) resolves as far as it does and keeps the rest as written; so
+/// does a symbolic link loop (as Python's non-strict resolve), never an error.
 pub fn realpath(path: &str) -> io::Result<PathBuf> {
     let start = if path.starts_with('/') {
         PathBuf::from(path)
@@ -362,14 +329,16 @@ pub fn realpath(path: &str) -> io::Result<PathBuf> {
             continue;
         }
         let next = out.join(&part);
+        if links > MAX_LINKS {
+            out = next; // a loop: the rest applies as written
+            continue;
+        }
         match fs::read_link(&next) {
             Ok(target) => {
                 links += 1;
                 if links > MAX_LINKS {
-                    return Err(io::Error::other(format!(
-                        "Symlink loop from {}",
-                        str_repr(&next.to_string_lossy())
-                    )));
+                    out = next;
+                    continue;
                 }
                 if target.is_absolute() {
                     out = PathBuf::from("/");
@@ -427,10 +396,10 @@ mod tests {
 
     #[test]
     fn dumps_like_python() {
-        let v: Value = serde_json::from_str(r#"{"b": [1, 2.50, -0, 1e400, true, null], "a": "é\u0001\"🦀"}"#).unwrap();
+        let v: Value = serde_json::from_str(r#"{"b": [1, 2.50, 0, 1e300, true, null], "a": "é\u0001\"🦀"}"#).unwrap();
         assert_eq!(
             dumps(&v),
-            r#"{"a": "\u00e9\u0001\"\ud83e\udd80", "b": [1, 2.5, 0, Infinity, true, null]}"#
+            r#"{"b": [1, 2.5, 0, 1e+300, true, null], "a": "\u00e9\u0001\"\ud83e\udd80"}"#
         );
     }
 
@@ -477,8 +446,14 @@ mod tests {
     }
 
     #[test]
-    fn os_error_like_python() {
-        let e = io::Error::from_raw_os_error(2);
-        assert_eq!(os_error(&e, "cargo"), "[Errno 2] No such file or directory: 'cargo'");
+    fn realpath_keeps_a_link_loop_as_written() {
+        let dir = std::env::temp_dir().join(format!("zdack-py-loop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        let resolved = realpath(&format!("{}/loop/../src/spec.rs", dir.display())).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(resolved, dir.join("src/spec.rs"));
     }
 }

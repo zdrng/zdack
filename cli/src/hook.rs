@@ -14,26 +14,32 @@
 //!
 //! The engine reads each agent's own payload, decides once, and answers in that agent's own
 //! output protocol. Active only inside repositories that contain a `zdack.toml`; everywhere else
-//! every hook exits without output. A failure of the engine itself never blocks the session: it is
-//! reported on stderr and ignored (Copilot CLI denies a tool call whose pre-tool hook exits
-//! non-zero, so for Copilot a failure exits 0).
+//! every hook exits without output.
+//!
+//! A failure of the engine itself fails closed where it guards: pre-tool denies the call with the
+//! reason (so does a payload that cannot be read). At stop the user is told that the turn ended
+//! unchecked (blocking would never end while the failure lasts). The other events report it on
+//! stderr and exit 1, a non-blocking error (Copilot: 0).
 //!
 //! These hooks are guard rails for a cooperative agent, not a sandbox.
 //!
 //! Environment: `ZDACK_DATA` overrides where per-session state is kept (default: the plugin data
 //! directory the agent provides, else ~/.cache/zdack). `ZDACK_LOG=<file>` records every payload.
 //!
-//! This is a port of `hooks/zdack_hooks.py` and behaves exactly like it: the same decisions, the
-//! same messages, the same state files.
+//! This is a port of `hooks/zdack_hooks.py` with the same decisions, messages and state files,
+//! except where it is stricter: the failures above; names compared case-insensitively (a
+//! case-insensitive file system writes `Spec.rs` to `spec.rs`); a symbolic link checked by its
+//! own name and by its target's; a link loop resolved like Python's non-strict resolve. Where
+//! the Python engine crashes (a dangling `*.rs` link, output that is not UTF-8), this one goes on.
 
 use crate::process::run_captured;
 use crate::project::{self, VERSION, regex};
 use crate::py::{self, SPACE, first, get_truthy, object, quote, to_str, truthy};
-use crate::sha256;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -47,7 +53,7 @@ pub const EVENTS: [&str; 5] = ["session-start", "prompt", "pre-tool", "post-tool
 /// flow like the others.
 const ASKS_NATIVELY: [&str; 1] = ["claude"];
 
-const MAX_STOP_BLOCKS: i128 = 3;
+const MAX_STOP_BLOCKS: i64 = 3;
 const OUTPUT_LINES: usize = 60;
 const APPROVAL_SECONDS: f64 = 30.0 * 60.0;
 const CLIPPY_SECONDS: u64 = 280;
@@ -74,7 +80,7 @@ const WEB_RULE_NAMES: [&str; 5] = [
     "pnpm-workspace.yaml",
 ];
 const TEETH_DIR: &str = "teeth";
-const PROTECTED: &str = r"(spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain\.toml|mutants\.toml|verify\.sh|Cargo\.toml|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain\.toml|mutants\.toml|verify\.sh|Cargo\.toml|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
@@ -118,7 +124,7 @@ const OLD_KEYS: [&str; 3] = ["old_string", "oldString", "old_str"];
 const NEW_KEYS: [&str; 3] = ["new_string", "newString", "new_str"];
 const ALL_KEYS: [&str; 3] = ["replace_all", "replaceAll", "allow_multiple"];
 
-/// A failure of the engine itself: reported on stderr, never blocks the session.
+/// A failure of the engine itself (see the module docs for what each event does with it).
 type Failure = String;
 
 // ───────────────────────────── input ─────────────────────────────
@@ -126,6 +132,9 @@ type Failure = String;
 struct Hook<'a> {
     harness: &'a str,
     data: Map<String, Value>,
+    /// Why the payload could not be read (then `data` is empty); pre-tool denies such a call
+    /// wherever it runs, because the payload names the project.
+    unreadable: Option<String>,
     cwd: String,
     session: String,
 }
@@ -140,9 +149,16 @@ impl<'a> Hook<'a> {
     fn read(harness: &'a str, event: &str) -> Result<Self, Failure> {
         let mut input = Vec::new();
         io::stdin().read_to_end(&mut input).map_err(|e| e.to_string())?;
-        let data = match serde_json::from_slice(&input) {
-            Ok(Value::Object(map)) => map,
-            _ => Map::new(),
+        // An empty payload is an empty object. Anything else that is not one (JSON that Python
+        // would read but serde_json rejects: a lone surrogate, deep nesting, NaN) is unreadable.
+        let (data, unreadable) = if input.iter().all(u8::is_ascii_whitespace) {
+            (Map::new(), None)
+        } else {
+            match serde_json::from_slice(&input) {
+                Ok(Value::Object(map)) => (map, None),
+                Ok(_) => (Map::new(), Some("the hook payload is not a JSON object".to_string())),
+                Err(e) => (Map::new(), Some(format!("the hook payload cannot be read: {e}"))),
+            }
         };
         if let Some(log) = env_nonempty("ZDACK_LOG") {
             // A debugging aid: record every payload the agent sends.
@@ -156,7 +172,7 @@ impl<'a> Hook<'a> {
                 .create(true)
                 .open(&log)
                 .and_then(|mut file| writeln!(file, "{line}"))
-                .map_err(|e| py::os_error(&e, &log))?;
+                .map_err(|e| format!("{log}: {e}"))?;
         }
         let cwd = match get_truthy(&data, &["cwd"]) {
             Some(cwd) => to_str(cwd),
@@ -184,6 +200,7 @@ impl<'a> Hook<'a> {
         Ok(Self {
             harness,
             data,
+            unreadable,
             cwd,
             session,
         })
@@ -324,9 +341,12 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
     let ti = match get_truthy(data, &["tool_input", "args", "toolArgs"]) {
         None => Map::new(),
         Some(Value::Object(ti)) => ti.clone(),
-        // Copilot CLI passes the model's arguments as a JSON string.
+        // Copilot CLI passes the model's arguments as a JSON string (a patch tool: the patch).
         Some(Value::String(raw)) => match serde_json::from_str(raw) {
             Ok(Value::Object(parsed)) => parsed,
+            Err(e) if py::strip(raw).starts_with('{') => {
+                return Err(format!("the tool's arguments cannot be read: {e}"));
+            }
             _ => Map::from_iter([("command".to_string(), Value::String(raw.clone()))]),
         },
         Some(_) => return Ok(None),
@@ -413,13 +433,26 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
 
 // ───────────────────────────── project ─────────────────────────────
 
-/// The path of `file_path` (symbolic links resolved) inside `root`, `/`-separated; None if outside.
-fn relative(root: &Path, file_path: &str) -> Result<Option<String>, Failure> {
-    let resolved = py::realpath(file_path).map_err(|e| e.to_string())?;
-    Ok(resolved.strip_prefix(root).ok().map(|rel| {
-        let parts: Vec<String> = rel.iter().map(|part| part.to_string_lossy().into_owned()).collect();
-        if parts.is_empty() { ".".into() } else { parts.join("/") }
-    }))
+fn resolved(file_path: &str) -> Result<PathBuf, Failure> {
+    py::realpath(file_path).map_err(|e| format!("{file_path} cannot be resolved: {e}"))
+}
+
+/// Lower case, for names on file systems that ignore case (macOS, Windows by default).
+fn folded(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// The path of `resolved` inside `root`, `/`-separated; None if outside. Case-insensitive: on a
+/// case-sensitive file system that only treats a few more paths as inside.
+fn relative(root: &Path, resolved: &Path) -> Option<String> {
+    let mut parts = resolved.iter();
+    for part in root {
+        if folded(parts.next()?) != folded(part) {
+            return None;
+        }
+    }
+    let rest: Vec<String> = parts.map(|part| part.to_string_lossy().into_owned()).collect();
+    Some(if rest.is_empty() { ".".into() } else { rest.join("/") })
 }
 
 /// Everything that can weaken the rules in a Cargo.toml: lints and profiles.
@@ -457,8 +490,8 @@ fn data_dir() -> Result<PathBuf, Failure> {
         .find_map(|key| env_nonempty(key))
         .map(PathBuf::from)
         .or_else(|| py::home().map(|home| PathBuf::from(py::normpath(&home)).join(".cache").join("zdack")))
-        .ok_or("Could not determine home directory.")?;
-    fs::create_dir_all(&base).map_err(|e| py::os_error(&e, &base.to_string_lossy()))?;
+        .ok_or("no home directory for the state (set ZDACK_DATA)")?;
+    fs::create_dir_all(&base).map_err(|e| format!("the state directory {}: {e}", base.display()))?;
     Ok(base)
 }
 
@@ -466,53 +499,6 @@ fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// Python's `float(value)` of a state entry (absent: 0).
-fn to_float(value: Option<&Value>) -> Result<f64, Failure> {
-    match value {
-        None => Ok(0.0),
-        Some(Value::Number(n)) => Ok(py::number_f64(n)),
-        Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
-        Some(Value::String(s)) => py::strip(s)
-            .parse()
-            .map_err(|_| format!("could not convert string to float: {}", py::str_repr(s))),
-        Some(other) => Err(format!(
-            "float() argument must be a string or a real number, not {}",
-            py::repr(other)
-        )),
-    }
-}
-
-/// Python's `int(value)` of a state entry (absent: 0), saturating where Python's ints are unbounded.
-fn to_int(value: Option<&Value>) -> Result<i128, Failure> {
-    match value {
-        None => Ok(0),
-        Some(Value::Bool(b)) => Ok(i128::from(*b)),
-        Some(Value::Number(n)) if n.as_str().contains(['.', 'e', 'E']) => {
-            let x = py::number_f64(n).trunc();
-            if !x.is_finite() {
-                return Err(format!("cannot convert float {} to integer", py::float_repr(x)));
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "saturating, as an unbounded int would not overflow"
-            )]
-            Ok(x as i128)
-        }
-        Some(Value::Number(n)) => Ok(n.as_str().parse().unwrap_or(if n.as_str().starts_with('-') {
-            i128::MIN
-        } else {
-            i128::MAX
-        })),
-        Some(Value::String(s)) => py::strip(s)
-            .parse()
-            .map_err(|_| format!("invalid literal for int() with base 10: {}", py::str_repr(s))),
-        Some(other) => Err(format!(
-            "int() argument must be a string or a real number, not {}",
-            py::repr(other)
-        )),
-    }
 }
 
 /// Per-session state: stop attempts, last green fingerprint, pending and granted approvals.
@@ -540,11 +526,16 @@ impl State {
 
     fn save(&self) -> Result<(), Failure> {
         fs::write(&self.file, py::dumps(&Value::Object(self.data.clone())))
-            .map_err(|e| py::os_error(&e, &self.file.to_string_lossy()))
+            .map_err(|e| format!("{}: {e}", self.file.display()))
     }
 
-    fn approved(&self) -> Result<bool, Failure> {
-        Ok(to_float(self.data.get("approved_until"))? > now())
+    fn approved(&self) -> bool {
+        self.data.get("approved_until").and_then(Value::as_f64).unwrap_or(0.0) > now()
+    }
+
+    /// Remove `key`, keeping the order of the others (as Python's `dict.pop`).
+    fn take(&mut self, key: &str) -> Option<Value> {
+        self.data.shift_remove(key)
     }
 
     fn set(&mut self, key: &str, value: Value) {
@@ -588,9 +579,9 @@ fn out_context(hook: &Hook, text: &str, event_name: &str) -> Reply {
     })
 }
 
-fn out_deny(hook: &Hook, reason: &str) -> Reply {
+fn out_deny(harness: &str, reason: &str) -> Reply {
     let (deny, reason) = (quote("deny"), quote(reason));
-    Reply::json(match hook.harness {
+    Reply::json(match harness {
         "claude" | "codex" => hook_specific(
             "PreToolUse",
             vec![("permissionDecision", deny), ("permissionDecisionReason", reason)],
@@ -630,8 +621,8 @@ fn out_continue(hook: &Hook, text: &str) -> Reply {
     })
 }
 
-fn out_message(hook: &Hook, text: &str) -> Reply {
-    match hook.harness {
+fn out_message(harness: &str, text: &str) -> Reply {
+    match harness {
         "vibe" => Reply::json(object([("system_message", quote(text))])),
         "opencode" => Reply::json(object([("message", quote(text))])),
         // No message field: exit code 2 shows stderr to the user as a warning.
@@ -647,25 +638,35 @@ fn out_message(hook: &Hook, text: &str) -> Reply {
 // ───────────────────────────── guard ─────────────────────────────
 
 /// What this call would change that needs approval, and whether it is forbidden outright.
+///
+/// A file counts by its name as written and by the name of what it resolves to (a symbolic link
+/// to spec.rs is the spec), compared case-insensitively.
 fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failure> {
     let mut found = Vec::new();
     for change in &action.files {
-        let name = py::path_name(&change.path);
-        if name.starts_with(STATE_PREFIX) {
-            return Ok((vec![format!("zdack's own state ({name})")], true));
+        let target = resolved(&change.path)?;
+        let written = py::path_name(&change.path);
+        let both = [
+            written.to_lowercase(),
+            target.file_name().map(folded).unwrap_or_default(),
+        ];
+        let named = |name: &str| both.iter().any(|n| n == name);
+        if both.iter().any(|n| n.starts_with(STATE_PREFIX)) {
+            return Ok((vec![format!("zdack's own state ({written})")], true));
         }
-        let Some(rel) = relative(root, &change.path)? else {
+        let Some(rel) = relative(root, &target) else {
             continue;
         };
-        let parent_parts = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if name == "spec.rs" {
+        let lower = rel.to_lowercase();
+        let parent_parts = lower.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if named("spec.rs") {
             found.push(format!("the SPECIFICATION ({rel})"));
-        } else if RULE_FILES.contains(&rel.as_str())
-            || WEB_RULE_NAMES.contains(&name)
+        } else if RULE_FILES.contains(&lower.as_str())
+            || WEB_RULE_NAMES.iter().any(|name| named(name))
             || parent_parts.split('/').any(|part| part == TEETH_DIR)
         {
             found.push(format!("a RULE file ({rel})"));
-        } else if name == "Cargo.toml" {
+        } else if named("cargo.toml") {
             let is_new = !Path::new(&change.path).exists();
             let before = lint_section(&py::read_text(&change.path));
             let after = change
@@ -687,7 +688,7 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
     if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty())
         && SHELL_WRITES.iter().any(|pattern| pattern.is_match(command))
     {
-        if command.contains(STATE_PREFIX) {
+        if command.to_lowercase().contains(STATE_PREFIX) {
             return Ok((vec!["zdack's own state".into()], true));
         }
         found.push("a protected file (spec.rs, a rule file or Cargo.toml) through the shell".into());
@@ -744,7 +745,7 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
     let mut state = State::load(&hook.session)?;
     let until = serde_json::Number::from_f64(now() + APPROVAL_SECONDS).map_or(Value::Null, Value::Number);
     state.set("approved_until", until);
-    state.data.remove("pending");
+    state.take("pending");
     state.save()?;
     Ok(out_context(
         hook,
@@ -759,6 +760,10 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
 }
 
 fn pre_tool(hook: &Hook) -> Result<Reply, Failure> {
+    if let Some(why) = &hook.unreadable {
+        // Not even the project is known (its `cwd` is in the payload): deny, as every failure.
+        return Err(why.clone());
+    }
     let Some(root) = hook.root()? else {
         return Ok(Reply::default());
     };
@@ -768,7 +773,7 @@ fn pre_tool(hook: &Hook) -> Result<Reply, Failure> {
     let (targets, forbidden) = violations(&root, &action)?;
     if let (true, Some(target)) = (forbidden, targets.first()) {
         return Ok(out_deny(
-            hook,
+            hook.harness,
             &format!("zdack: {target} is managed by the zdack hooks and must not be changed by the agent."),
         ));
     }
@@ -779,12 +784,12 @@ fn pre_tool(hook: &Hook) -> Result<Reply, Failure> {
         return Ok(out_ask(&ask_reason(&targets)));
     }
     let mut state = State::load(&hook.session)?;
-    if state.approved()? {
+    if state.approved() {
         return Ok(Reply::default());
     }
     state.set("pending", Value::Bool(true));
     state.save()?;
-    Ok(out_deny(hook, &approval_reason(&targets)))
+    Ok(out_deny(hook.harness, &approval_reason(&targets)))
 }
 
 /// The package of the nearest Cargo.toml above `file`, up to the project root.
@@ -792,7 +797,7 @@ fn package_of(root: &Path, file: &Path) -> Result<Option<String>, Failure> {
     for directory in file.ancestors().skip(1) {
         let manifest = directory.join("Cargo.toml");
         if manifest.is_file() {
-            let text = py::read_text_strict(&manifest).map_err(|e| py::os_error(&e, &manifest.to_string_lossy()))?;
+            let text = py::read_text_strict(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
             let name = PACKAGE_NAME
                 .captures(&text)
                 .and_then(|c| c.get(1))
@@ -815,8 +820,9 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
     };
     let mut touched = Vec::new();
     for change in action.files.iter().filter(|c| !c.deleted) {
-        if relative(&root, &change.path)?.is_some() && RUST_FILE.is_match(&change.path) {
-            touched.push(py::realpath(&change.path).map_err(|e| e.to_string())?);
+        let real = resolved(&change.path)?;
+        if relative(&root, &real).is_some() && RUST_FILE.is_match(&change.path) {
+            touched.push(real);
         }
     }
     if touched.is_empty() {
@@ -884,11 +890,15 @@ const SKIP_DIRS: [&str; 7] = [
 ];
 const FINGERPRINT_SUFFIXES: [&str; 5] = [".rs", ".toml", ".sh", ".stderr", ".lock"];
 
-/// Size and modification time of every file the checks read, as one digest.
+/// Size and modification time of every file the checks read, as one hash. Only a cache key for
+/// "nothing changed since the last green run", so no cryptographic hash is needed (a new Rust
+/// version may hash differently: that costs one extra verify run).
 fn fingerprint(root: &Path) -> String {
     let mut lines = String::new();
     fingerprint_dir(root, root, &mut lines);
-    sha256::hex_digest(lines.as_bytes())
+    let mut hasher = DefaultHasher::new();
+    hasher.write(lines.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 /// One directory of `os.walk(root)`: its files in name order, then its subdirectories (not
@@ -948,8 +958,8 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
         return Ok(Reply::default());
     }
     let mut state = State::load(&hook.session)?;
-    let waiting = state.data.remove("pending").is_some_and(|v| truthy(&v));
-    state.data.remove("approved_until"); // an approval lasts one turn
+    let waiting = state.take("pending").is_some_and(|v| truthy(&v));
+    state.take("approved_until"); // an approval lasts one turn
     if waiting {
         state.save()?;
         return Ok(Reply::default()); // the agent is waiting for `zdack approve`: let the turn end
@@ -986,22 +996,24 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
         return Ok(Reply::default());
     }
 
-    let blocks = to_int(state.data.get("blocks"))?.saturating_add(1);
+    let blocks = state
+        .data
+        .get("blocks")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .saturating_add(1);
     if blocks > MAX_STOP_BLOCKS {
         state.set("blocks", Value::from(0));
         state.save()?;
         return Ok(out_message(
-            hook,
+            hook.harness,
             &format!(
                 "zdack: scripts/verify.sh --quick is still red after {MAX_STOP_BLOCKS} attempts. \
                  Review the failures before relying on this change."
             ),
         ));
     }
-    state.set(
-        "blocks",
-        serde_json::from_str(&blocks.to_string()).unwrap_or(Value::Null),
-    );
+    state.set("blocks", Value::from(blocks));
     state.save()?;
     Ok(out_continue(
         hook,
@@ -1030,8 +1042,51 @@ fn usage() -> String {
     )
 }
 
-fn handle(harness: &str, event: &str) -> Result<Reply, Failure> {
+/// The exit code of a failure that is only reported (Copilot CLI denies a tool call whose
+/// pre-tool hook exits non-zero, and every other event treats 1 as a non-blocking error).
+fn report_code(harness: &str) -> u8 {
+    u8::from(harness != "copilot")
+}
+
+/// What a failure of the engine answers: pre-tool denies the call (fail closed), stop tells the
+/// user that the turn ended unchecked, the other events report it on stderr.
+fn failed(harness: &str, event: &str, error: &str) -> Reply {
+    let text = format!("zdack hook '{harness} {event}' failed: {error}");
+    match event {
+        "pre-tool" => out_deny(
+            harness,
+            &format!("{text}. zdack could not check this call, so it is not applied; tell the user if this persists."),
+        ),
+        "stop" => out_message(
+            harness,
+            &format!("{text}. The turn ended without scripts/verify.sh --quick: run it, and fix the cause."),
+        ),
+        _ => Reply {
+            stdout: None,
+            stderr: Some(text),
+            code: report_code(harness),
+        },
+    }
+}
+
+fn handle(harness: &str, event: &str, expected: Option<&str>) -> Result<Reply, Failure> {
     let hook = Hook::read(harness, event)?;
+    if let Some(expected) = expected.filter(|v| *v != VERSION) {
+        // The plugin and the binary disagree on the rules they enforce. Nothing to guard outside a
+        // zdack project; inside one, refuse tool calls (the protection) but never lock the session:
+        // a refused prompt or stop would repeat on every turn, and the agent cannot fix this.
+        if hook.root()?.is_none() {
+            return Ok(Reply::default());
+        }
+        return Ok(Reply {
+            stdout: None,
+            stderr: Some(format!(
+                "zdack: the zdack plugin expects zdack {expected}, but the zdack on the PATH is {VERSION}: \
+                 update the zdack binary or the zdack plugin so that both have the same version."
+            )),
+            code: if event == "pre-tool" { 2 } else { report_code(harness) },
+        });
+    }
     match event {
         "session-start" => session_start(&hook),
         "prompt" => prompt(&hook),
@@ -1041,10 +1096,20 @@ fn handle(harness: &str, event: &str) -> Result<Reply, Failure> {
     }
 }
 
+fn emit(reply: &Reply) -> io::Result<u8> {
+    if let Some(line) = &reply.stdout {
+        say(&mut io::stdout(), line)?;
+    }
+    if let Some(text) = &reply.stderr {
+        say(&mut io::stderr(), text)?;
+    }
+    Ok(reply.code)
+}
+
 /// `zdack hook [--expect-version <v>] <agent> <event>`; returns the exit code.
 pub fn main(args: &[String]) -> u8 {
     let (expected, rest) = match args {
-        [flag, version, rest @ ..] if flag == "--expect-version" => (Some(version), rest),
+        [flag, version, rest @ ..] if flag == "--expect-version" => (Some(version.as_str()), rest),
         _ => (None, args),
     };
     let [harness, event] = rest else {
@@ -1055,33 +1120,14 @@ pub fn main(args: &[String]) -> u8 {
         let _ = say(&mut io::stderr(), &usage());
         return 2;
     }
-    if let Some(expected) = expected.filter(|v| *v != VERSION) {
-        // The plugin and the binary disagree on the rules they enforce: refuse instead of guessing.
-        let _ = say(
-            &mut io::stderr(),
-            &format!(
-                "zdack: the zdack plugin expects zdack {expected}, but the zdack on the PATH is {VERSION}: \
-                 update the zdack binary or the zdack plugin so that both have the same version."
-            ),
-        );
-        return 2;
-    }
-    let answered = handle(harness, event).and_then(|reply| {
-        if let Some(line) = &reply.stdout {
-            say(&mut io::stdout(), line).map_err(|e| e.to_string())?;
-        }
-        if let Some(text) = &reply.stderr {
-            say(&mut io::stderr(), text).map_err(|e| e.to_string())?;
-        }
-        Ok(reply.code)
-    });
-    answered.unwrap_or_else(|e| {
-        // A hook bug must never block the session.
+    let reply = handle(harness, event, expected).unwrap_or_else(|e| failed(harness, event, &e));
+    emit(&reply).unwrap_or_else(|e| {
         let _ = say(
             &mut io::stderr(),
             &format!("zdack hook '{harness} {event}' failed: {e}"),
         );
-        u8::from(harness != "copilot")
+        // The answer did not get out: a pre-tool hook still refuses through its exit code.
+        if event == "pre-tool" { 2 } else { report_code(harness) }
     })
 }
 
