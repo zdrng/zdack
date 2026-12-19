@@ -82,6 +82,8 @@ export const ZdackPlugin = async ({ client, directory }) => {
   /** @type {string | undefined} */
   let rules
   const running = new Set()
+  /** The prompts this plugin sent: never the user's `zdack approve` (they quote verify.sh's output). */
+  const sent = new Set()
 
   const active = () => projectRoot(directory) !== undefined
   /** @param {string} message */
@@ -119,6 +121,7 @@ export const ZdackPlugin = async ({ client, directory }) => {
     "chat.message": async (input, output) => {
       if (!active()) return
       const prompt = output.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n")
+      if (sent.delete(prompt)) return
       const result = await engine("prompt", { cwd: directory, session_id: input.sessionID, prompt })
       if (result.failed) await warn(result.failed)
     },
@@ -159,6 +162,7 @@ export const ZdackPlugin = async ({ client, directory }) => {
         if (result.failed) {
           await warn(result.failed)
         } else if (result.continue) {
+          sent.add(result.continue)
           // Not awaited: the prompt resolves only when the agent's next turn ends.
           client.session.prompt({ path: { id }, body: { parts: [{ type: "text", text: result.continue }] } }).catch(() => {})
         } else if (result.message) {

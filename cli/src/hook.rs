@@ -27,16 +27,12 @@
 //! Environment: `ZDACK_DATA` overrides where per-session state is kept (default: the plugin data
 //! directory the agent provides, else ~/.cache/zdack). `ZDACK_LOG=<file>` records every payload.
 //!
-//! This is a port of `hooks/zdack_hooks.py` with the same decisions, messages and state files,
-//! except where it is stricter: the failures above; more rule files (the dev shell's definition,
-//! dotted and per-directory tool configs, `.cargo/`); names compared as a case-insensitive file
-//! system does (`Spec.rs` and `ſpec.rs` are `spec.rs` on macOS); a path inside the project by
-//! identity, not spelling (a firmlink or bind mount of the project counts); a symbolic link checked
-//! by its own name and by its target's; a link loop resolved like Python's non-strict resolve; a
-//! new Cargo.toml must inherit the workspace lints; the stop gate also covers the web shell's
-//! files, still runs while an approval is pending, and says so when scripts/verify.sh is missing.
-//! Where the Python engine crashes (a dangling `*.rs` link, output that is not UTF-8), this one
-//! goes on.
+//! The guard compares names as a case-insensitive file system does (`Spec.rs` and `ſpec.rs` are
+//! `spec.rs` on macOS), decides whether a path is inside the project by identity, not spelling (a
+//! firmlink or bind mount of the project counts), and checks a symbolic link by its own name and
+//! by its target's. A path that starts with `~` is checked both as written and in the home
+//! directory: some agents expand it, others write a directory named `~`. A `zdack approve` in
+//! text the engine wrote itself (the stop gate's message, fed back as a prompt) never counts.
 
 use crate::process::run_captured;
 use crate::project::{self, VERSION, regex};
@@ -70,8 +66,9 @@ const STATE_PREFIX: &str = "zdack-state-";
 /// dotted configs, and a dotted one wins over the plain one): zdack's own, the Rust tools', the
 /// dev shell's definition (the checks run inside it), and a TypeScript shell's (the compiler's and
 /// the linter's settings, the page's Content Security Policy in vite.config.ts, the browser tests'
-/// settings and the dependency policy; references/shell-web.md).
-const RULE_NAMES: [&str; 22] = [
+/// settings, the dependency policy, package.json (the dependencies, and the scripts verify.sh runs
+/// by name) and the bridge's build script; references/shell-web.md).
+const RULE_NAMES: [&str; 24] = [
     "zdack.toml",
     "clippy.toml",
     ".clippy.toml",
@@ -94,12 +91,14 @@ const RULE_NAMES: [&str; 22] = [
     "vite.config.ts",
     "playwright.config.ts",
     "pnpm-workspace.yaml",
+    "package.json",
+    "bridge.sh",
 ];
 /// Every file in a directory of these names is a rule file: the rules' teeth, and cargo's
 /// configuration (`.cargo/config.toml` can turn lints off; `.cargo/mutants.toml`).
 const RULE_DIRS: [&str; 2] = ["teeth", ".cargo"];
 const VERIFY_SCRIPT: &str = "scripts/verify.sh";
-const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
@@ -259,8 +258,8 @@ fn apply_replacements(mut text: String, edits: &[Value]) -> Result<Option<String
     for edit in edits {
         let edit = match edit {
             Value::Object(edit) => edit,
-            // Python looks the keys up in whatever the edit is: a string or a list without them
-            // changes nothing, anything else (or one that has them) is an error.
+            // A string or a list without the keys changes nothing; anything else (or one that
+            // has them) is an error.
             Value::String(s) if !keys().any(|k| s.contains(k)) => continue,
             Value::Array(a) if !keys().any(|k| a.iter().any(|item| item.as_str() == Some(k))) => continue,
             other => return Err(format!("an edit is not an object: {other}")),
@@ -312,7 +311,9 @@ fn apply_patch_text(patch: &str, cwd: &str) -> Vec<FileChange> {
         if let Some(header) = PATCH_HEADER.captures(line) {
             finish(current.take(), &mode, &hunks, &mut changes);
             let kind = header.get(1).map(|m| m.as_str().to_lowercase()).unwrap_or_default();
-            let file = py::join_path(cwd, py::strip(header.get(2).map(|m| m.as_str()).unwrap_or_default()));
+            let raw = py::strip(header.get(2).map(|m| m.as_str()).unwrap_or_default());
+            let file = py::join_path(cwd, raw);
+            changes.extend(py::expand_home(raw).map(FileChange::unknown));
             current = Some(FileChange {
                 path: file,
                 after: (kind == "add").then(String::new),
@@ -329,7 +330,9 @@ fn apply_patch_text(patch: &str, cwd: &str) -> Vec<FileChange> {
                 after: None,
                 deleted: true,
             });
-            change.path = py::join_path(cwd, py::strip(target.as_str()));
+            let raw = py::strip(target.as_str());
+            change.path = py::join_path(cwd, raw);
+            changes.extend(py::expand_home(raw).map(FileChange::unknown));
         } else if line.starts_with("*** ") {
         } else if mode == "add" && line.starts_with('+') {
             let added = line.get(1..).unwrap_or_default();
@@ -367,7 +370,15 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         Some(_) => return Ok(None),
     };
     let mut tool = short_tool(&name);
-    let resolve = |raw: &Value| py::join_path(&hook.cwd, &to_str(raw));
+    // The path as written, and in the home directory when it starts with `~` (agents that expand
+    // it write there).
+    let locations = |raw: &Value| {
+        let raw = to_str(raw);
+        let written = py::join_path(&hook.cwd, &raw);
+        std::iter::once(written)
+            .chain(py::expand_home(&raw))
+            .collect::<Vec<_>>()
+    };
 
     if tool == "str_replace_editor" {
         // str_replace_editor (Copilot CLI) names its operation in `command`.
@@ -379,7 +390,7 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
             // insert, undo_edit: the result is unknown
             let raw = first(&ti, &["path", "file_path"]).filter(|v| truthy(v));
             return Ok(raw.map(|raw| Action {
-                files: vec![FileChange::unknown(resolve(raw))],
+                files: locations(raw).into_iter().map(FileChange::unknown).collect(),
                 command: None,
             }));
         }
@@ -393,18 +404,6 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         let Some(raw) = first(&ti, &["file_path", "filePath", "path", "absolute_path"]).filter(|v| truthy(v)) else {
             return Ok(None);
         };
-        let path = resolve(raw);
-        if is_write {
-            let after = first(&ti, &["content", "file_text"]).map(to_str).unwrap_or_default();
-            return Ok(Some(Action {
-                files: vec![FileChange {
-                    path,
-                    after: Some(after),
-                    deleted: false,
-                }],
-                command: None,
-            }));
-        }
         let edits = if is_multi {
             match ti.get("edits") {
                 Some(Value::Array(edits)) => edits.clone(),
@@ -413,15 +412,20 @@ fn action_of(hook: &Hook) -> Result<Option<Action>, Failure> {
         } else {
             vec![Value::Object(ti.clone())]
         };
-        let after = apply_replacements(py::read_text(&path), &edits)?;
-        return Ok(Some(Action {
-            files: vec![FileChange {
+        let mut files = Vec::new();
+        for path in locations(raw) {
+            let after = if is_write {
+                Some(first(&ti, &["content", "file_text"]).map(to_str).unwrap_or_default())
+            } else {
+                apply_replacements(py::read_text(&path), &edits)?
+            };
+            files.push(FileChange {
                 path,
                 after,
                 deleted: false,
-            }],
-            command: None,
-        }));
+            });
+        }
+        return Ok(Some(Action { files, command: None }));
     }
 
     let command = match first(&ti, &["command", "cmd", "patch", "patchText", "input"]) {
@@ -792,6 +796,12 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
         return Ok(Reply::default());
     }
     let mut state = State::load(&hook.session)?;
+    // Text zdack wrote never approves: the stop gate's message quotes verify.sh's output, which
+    // the agent controls, and some agents feed it back as a prompt (OpenCode, maybe others).
+    let continued = state.data.get("continued").and_then(Value::as_str).map(py::strip);
+    if py::strip(&text).starts_with("zdack:") || continued.is_some_and(|c| !c.is_empty() && text.contains(c)) {
+        return Ok(Reply::default());
+    }
     let until = serde_json::Number::from_f64(now() + APPROVAL_SECONDS).map_or(Value::Null, Value::Number);
     state.set("approved_until", until);
     state.take("pending");
@@ -927,7 +937,8 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
     }
 }
 
-const SKIP_DIRS: [&str; 7] = [
+/// Dependencies and what the tools write; every other file counts.
+const SKIP_DIRS: [&str; 10] = [
     "target",
     ".git",
     "node_modules",
@@ -935,36 +946,17 @@ const SKIP_DIRS: [&str; 7] = [
     ".gradle",
     "mutants.out",
     "mutants.out.old",
-];
-/// The files the checks read: the Rust workspace's, the dev shell's, and the web shell's
-/// (`verify.sh --quick` also type-checks and lints apps/web).
-const FINGERPRINT_SUFFIXES: [&str; 20] = [
-    ".rs",
-    ".toml",
-    ".sh",
-    ".stderr",
-    ".lock",
-    ".nix",
-    ".tool-versions",
-    ".json",
-    ".yaml",
-    ".yml",
-    ".ts",
-    ".tsx",
-    ".mts",
-    ".cts",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".html",
-    ".css",
+    "dist",
+    "test-results",
+    "playwright-report",
 ];
 
-/// The name and content of every file the checks read, as one hash. Content, not modification
-/// time: verify.sh regenerates the web shell's bridge (the same files) on every run. Only a cache
-/// key for "nothing changed since the last green run", so no cryptographic hash is needed (a new
-/// Rust version may hash differently: that costs one extra verify run).
+/// The name and content of every file outside [`SKIP_DIRS`], as one hash: the checks read more
+/// than source files (configs without a suffix, test data, snapshots), and a file they do not
+/// read costs at most one extra verify run. Content, not modification time: verify.sh regenerates
+/// the web shell's bridge (the same files) on every run. Only a cache key for "nothing changed
+/// since the last green run", so no cryptographic hash is needed (a new Rust version may hash
+/// differently: that costs one extra verify run).
 fn fingerprint(root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     fingerprint_dir(root, root, &mut hasher);
@@ -987,21 +979,19 @@ fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
     dirs.retain(|d| !SKIP_DIRS.iter().any(|skip| d == skip));
     dirs.sort();
     for name in files {
-        if !FINGERPRINT_SUFFIXES
-            .iter()
-            .any(|suffix| name.to_string_lossy().ends_with(suffix))
-        {
-            continue;
-        }
         let path = dir.join(&name);
         hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
         // A file that cannot be read (a dangling link) still counts, so the gate keeps running.
-        match fs::read(&path) {
-            Ok(content) => {
-                hasher.write_usize(content.len());
-                hasher.write(&content);
+        // Only regular files are read: opening a named pipe would wait for a writer.
+        let read = fs::metadata(&path).and_then(|meta| {
+            if meta.is_file() {
+                hash_content(&path, hasher)
+            } else {
+                Err(io::Error::other("not a regular file"))
             }
-            Err(e) => hasher.write(e.to_string().as_bytes()),
+        });
+        if let Err(e) = read {
+            hasher.write(e.to_string().as_bytes());
         }
     }
     for name in dirs {
@@ -1010,6 +1000,23 @@ fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
             fingerprint_dir(root, &path, hasher);
         }
     }
+}
+
+/// The file's content and length, read in blocks (a large file is never held in memory).
+fn hash_content(path: &Path, hasher: &mut DefaultHasher) -> io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let mut block = vec![0; 1 << 16];
+    let mut length = 0;
+    loop {
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        hasher.write(block.get(..n).unwrap_or_default());
+        length += n;
+    }
+    hasher.write_usize(length);
+    Ok(())
 }
 
 fn stop(hook: &Hook) -> Result<Reply, Failure> {
@@ -1084,18 +1091,17 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
             ),
         ));
     }
+    let text = format!(
+        "zdack: scripts/verify.sh --quick is red (attempt {blocks}/{MAX_STOP_BLOCKS}). \
+         You may not finish while it is red.\n\n{}\n\n\
+         Fix the cause. Never weaken lints, tests, the spec or verify.sh to get green. \
+         If the fix needs a spec change, stop and ask the user.",
+        tail(&output)
+    );
     state.set("blocks", Value::from(blocks));
+    state.set("continued", Value::String(text.clone())); // never an approval (see prompt)
     state.save()?;
-    Ok(out_continue(
-        hook,
-        &format!(
-            "zdack: scripts/verify.sh --quick is red (attempt {blocks}/{MAX_STOP_BLOCKS}). \
-             You may not finish while it is red.\n\n{}\n\n\
-             Fix the cause. Never weaken lints, tests, the spec or verify.sh to get green. \
-             If the fix needs a spec change, stop and ask the user.",
-            tail(&output)
-        ),
-    ))
+    Ok(out_continue(hook, &text))
 }
 
 // ───────────────────────────── main ─────────────────────────────

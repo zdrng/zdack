@@ -11,33 +11,34 @@ Installing it is up to you; the plugin only needs `zdack` on the PATH. Today:
 | `zdack doctor` | A report that installs and changes nothing: the project, its `[zdack] version` against this binary's, the dev shell, and whether each tool `scripts/verify.sh` needs is there (checked inside the dev shell). Like `verify`, it runs the project's dev shell (`nix develop` evaluates the repository's flake), which is code from the repository: run it only in projects you trust. Exit code 1 when something the everyday checks need is missing or wrong; missing `--full` tools (cargo-mutants, cargo-nextest, Kani) are listed but do not count. |
 | `zdack --version` | Prints `zdack <version>`. |
 
-`zdack hook` is a port of `hooks/zdack_hooks.py <agent> <event>`: the same decisions, messages and
-state files (`ZDACK_DATA`, else the agent's plugin data directory, else `~/.cache/zdack`;
-`ZDACK_LOG=<file>` records every payload). The rule set it injects at session start is `rules.md`,
-built into the binary. Where it differs, it is stricter:
+`zdack hook` keeps its per-session state in `ZDACK_DATA`, else the agent's plugin data directory,
+else `~/.cache/zdack` (`ZDACK_LOG=<file>` records every payload). The rule set it injects at
+session start is `rules.md`, built into the binary. How it decides:
 
 - A failure of the engine (a panic included) fails closed at pre-tool: the call is denied with
   the reason. So is a payload that cannot be read (a lone surrogate escape, nesting deeper than
   128, `NaN`) inside a zdack project, found from the agent's working directory since the payload
   cannot name it; elsewhere the hook stays silent. At stop the user is told the turn ended
   unchecked; the other events report the failure on stderr (exit code 1, Copilot 0).
-- More files are rule files: the dev shell's definition (`flake.nix`, `flake.lock`, `shell.nix`,
-  `devbox.json`/`.lock`, `mise.toml`, `.mise.toml`, `.tool-versions`), the tools' configs in any
-  directory and with a leading dot (`clippy.toml`, `rustfmt.toml`, `deny.toml`,
-  `rust-toolchain`), and every file under a `.cargo/` directory. A new `Cargo.toml` passes
-  without approval only if its lints are exactly `[lints] workspace = true`.
+- Changes to `spec.rs` and the rule files need the user's approval: `zdack.toml`,
+  `scripts/verify.sh`, the dev shell's definition, the Rust tools' configs (in any directory, also
+  with a leading dot), the web shell's configs, `package.json` and `bridge.sh` (the web shell's
+  dependencies, the scripts verify.sh runs by name, and the bridge's build), and every file under
+  a `.cargo/` or `teeth/` directory; the full list is `RULE_NAMES` in `src/hook.rs`. A
+  `Cargo.toml` needs approval when its lints or profiles change; a new one passes only if its
+  lints are exactly `[lints] workspace = true`. The hook's own state files are never writable.
 - Names are compared as a case-insensitive file system compares them (on macOS `Spec.rs` and
   `ſpec.rs` are `spec.rs`), and a symbolic link counts by its own name and by its target's.
   Whether a path is inside the project is decided by identity, not spelling, so a firmlink or bind
-  mount of the project counts. A symbolic link loop resolves like Python's non-strict `resolve()`
-  instead of failing.
-- The stop gate also runs while an approval is pending (a red tree is then reported to the user
-  instead of blocking), says so when `scripts/verify.sh` is missing, and its fingerprint covers
-  the web shell's files too (`.ts`, `.json`, `.yaml`, ...). The fingerprint is a plain hash of the
-  files' names and contents, not SHA-256 of sizes and times: a state file from the Python engine
-  costs one extra verify run.
-- Where the Python engine crashes (a dangling `*.rs` link, verify or clippy output that is not
-  UTF-8, which skips the gate there), this one goes on.
+  mount of the project counts. A path that starts with `~` is checked both as written and in the
+  home directory, since agents differ in whether they expand it.
+- `zdack approve` counts only in the user's prompt, never in text zdack wrote: the stop gate's
+  message quotes verify.sh's output, and an agent may feed it back as a prompt.
+- The stop gate reruns `scripts/verify.sh --quick` when any file changed since its last green run
+  (a hash of names and contents), except under `target`, `.git`, `node_modules`, `build`,
+  `.gradle`, `mutants.out*`, `dist`, `test-results` and `playwright-report`. It also runs while an
+  approval is pending (a red tree is then reported to the user instead of blocking), and says so
+  when `scripts/verify.sh` is missing.
 
 Development (from the repository root):
 
