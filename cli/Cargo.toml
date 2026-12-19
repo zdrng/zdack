@@ -13,8 +13,8 @@ publish = false
 [workspace]
 
 [dependencies]
-# Hook payloads and state. preserve_order keeps an object's keys in the order the agent sent them
-# (as Python's dicts do): str() of a value, the state files and ZDACK_LOG depend on it.
+# Hook payloads, answers and state. preserve_order keeps an object's keys in the order the agent
+# sent them (as Python's dicts do): a command given as an object reads in that order.
 serde_json = { version = "1", features = ["preserve_order"] }
 # The engine's patterns (protected files, shell writes, zdack.toml lines).
 regex = "1"

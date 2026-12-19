@@ -179,7 +179,7 @@ pub fn version_hint(harness: &str, root: &Path) -> Option<String> {
         return Some(format!(
             "zdack {VERSION} is installed, but the version in this project's zdack.toml ({}) \
              is not a version (`[zdack] version = \"X.Y.Z\"`): tell the user; {upgrade} asks which one it is.",
-            py::quote(shown)
+            serde_json::Value::from(shown)
         ));
     };
     match project.cmp(&installed) {

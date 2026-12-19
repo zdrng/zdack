@@ -209,7 +209,10 @@ fn doctor() -> u8 {
         },
         _ => report(
             false,
-            format!("version    {} in zdack.toml is not a version (X.Y.Z)", py::quote(shown)),
+            format!(
+                "version    {} in zdack.toml is not a version (X.Y.Z)",
+                serde_json::Value::from(shown)
+            ),
         ),
     }
 

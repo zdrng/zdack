@@ -1,9 +1,8 @@
-//! The Python semantics the hook engine depends on, so that `zdack hook` decides exactly as
-//! `hooks/zdack_hooks.py` does: truthiness, `str()` and `repr()`, `json.dumps`, `str.strip` and
-//! `str.splitlines`, text files read with universal newlines, and pathlib's paths.
+//! The Python semantics the hook engine's decisions depend on, so that `zdack hook` decides as
+//! `hooks/zdack_hooks.py` does: truthiness, `str.strip` and `str.splitlines`, text files read
+//! with universal newlines, and pathlib's paths. Its answers are plain JSON (`serde_json`).
 
 use serde_json::{Map, Value};
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -67,14 +66,6 @@ pub fn read_text(path: &str) -> String {
 
 // ───────────────────────────── values ─────────────────────────────
 
-/// `repr()` of a number: an integer as written, a float as Python writes it.
-fn number_repr(n: &serde_json::Number) -> String {
-    match n.as_f64() {
-        Some(x) if n.is_f64() => float_repr(x),
-        _ => n.to_string(),
-    }
-}
-
 /// Python's `bool(value)`.
 pub fn truthy(v: &Value) -> bool {
     match v {
@@ -97,161 +88,12 @@ pub fn first<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value
     keys.iter().filter_map(|k| map.get(*k)).find(|v| !v.is_null())
 }
 
-/// Python's `str(value)`.
+/// A value as text: a string as it is, anything else as JSON.
 pub fn to_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        other => repr(other),
+        other => other.to_string(),
     }
-}
-
-/// Python's `repr(value)` of what `json.loads` returns.
-pub fn repr(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::Number(n) => number_repr(n),
-        Value::String(s) => str_repr(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(repr).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => {
-            let items: Vec<String> = o.iter().map(|(k, v)| format!("{}: {}", str_repr(k), repr(v))).collect();
-            format!("{{{}}}", items.join(", "))
-        }
-    }
-}
-
-/// `repr(float)`: the shortest digits that read back, scientific below 1e-4 and from 1e16.
-pub fn float_repr(x: f64) -> String {
-    if x.is_nan() {
-        return "nan".into();
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { "inf" } else { "-inf" }.into();
-    }
-    let sci = format!("{x:e}"); // e.g. "-1.2345e3": shortest round-trip digits
-    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exponent: i64 = exponent.parse().unwrap_or(0);
-    let negative = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let sign = if negative { "-" } else { "" };
-    if (-4..16).contains(&exponent) {
-        let point = exponent + 1; // digits before the decimal point
-        let len = i64::try_from(digits.len()).unwrap_or(i64::MAX);
-        let zeros = |n: i64| "0".repeat(usize::try_from(n).unwrap_or(0));
-        if point <= 0 {
-            format!("{sign}0.{}{digits}", zeros(-point))
-        } else if point >= len {
-            format!("{sign}{digits}{}.0", zeros(point - len))
-        } else {
-            let (int, frac) = digits.split_at(usize::try_from(point).unwrap_or(0));
-            format!("{sign}{int}.{frac}")
-        }
-    } else {
-        let mut chars = digits.chars();
-        let lead: String = chars.next().into_iter().collect();
-        let rest: String = chars.collect();
-        let rest = if rest.is_empty() {
-            String::new()
-        } else {
-            format!(".{rest}")
-        };
-        let exp_sign = if exponent < 0 { '-' } else { '+' };
-        format!("{sign}{lead}{rest}e{exp_sign}{:02}", exponent.unsigned_abs())
-    }
-}
-
-/// Whether `repr()` shows the character as is. Python asks the Unicode database; this covers the
-/// control, format, separator and private-use characters a payload can plausibly contain.
-fn printable(c: char) -> bool {
-    let n = u32::from(c);
-    !(n < 0x20
-        || (0x7f..=0xa0).contains(&n)
-        || n == 0xad
-        || n == 0x1680
-        || (0x2000..=0x200f).contains(&n)
-        || (0x2028..=0x202f).contains(&n)
-        || (0x205f..=0x206f).contains(&n)
-        || n == 0x3000
-        || (0xd800..=0xf8ff).contains(&n)
-        || (0xfdd0..=0xfdef).contains(&n)
-        || n == 0xfeff
-        || (0xfff9..=0xfffb).contains(&n)
-        || n & 0xfffe == 0xfffe
-        || n >= 0xf0000)
-}
-
-/// `repr(str)`.
-pub fn str_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if printable(c) => out.push(c),
-            c if u32::from(c) <= 0xff => _ = write!(out, "\\x{:02x}", u32::from(c)),
-            c if u32::from(c) <= 0xffff => _ = write!(out, "\\u{:04x}", u32::from(c)),
-            c => _ = write!(out, "\\U{:08x}", u32::from(c)),
-        }
-    }
-    out.push(quote);
-    out
-}
-
-/// `json.dumps(str)`: ASCII only, as Python writes it.
-pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            ' '..='~' => out.push(c),
-            c => {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    _ = write!(out, "\\u{unit:04x}");
-                }
-            }
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// `json.dumps(value)` with Python's separators. Objects keep their keys' order, as Python's dicts.
-pub fn dumps(v: &Value) -> String {
-    match v {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => number_repr(n), // always finite: serde_json holds no NaN or infinity
-        Value::String(s) => quote(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(dumps).collect::<Vec<_>>().join(", ")),
-        Value::Object(o) => object(o.iter().map(|(k, v)| (k.as_str(), dumps(v)))),
-    }
-}
-
-/// A JSON object from already encoded values, in the order given (Python's dicts keep it).
-pub fn object<'a>(pairs: impl IntoIterator<Item = (&'a str, String)>) -> String {
-    let items: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{}: {v}", quote(k))).collect();
-    format!("{{{}}}", items.join(", "))
 }
 
 // ───────────────────────────── paths ─────────────────────────────
@@ -376,37 +218,9 @@ mod tests {
     }
 
     #[test]
-    fn float_repr_like_python() {
-        let cases = [
-            (0.0, "0.0"),
-            (-0.0, "-0.0"),
-            (1.0, "1.0"),
-            (1.5, "1.5"),
-            (0.0001, "0.0001"),
-            (0.00001, "1e-05"),
-            (1e16, "1e+16"),
-            (1_234_567_890_123_456.0, "1234567890123456.0"),
-            (1_766_160_000.123_456, "1766160000.123456"),
-            (1.5e300, "1.5e+300"),
-        ];
-        for (x, want) in cases {
-            assert_eq!(float_repr(x), want, "{x}");
-        }
-    }
-
-    #[test]
-    fn dumps_like_python() {
-        let v: Value = serde_json::from_str(r#"{"b": [1, 2.50, 0, 1e300, true, null], "a": "é\u0001\"🦀"}"#).unwrap();
-        assert_eq!(
-            dumps(&v),
-            r#"{"b": [1, 2.5, 0, 1e+300, true, null], "a": "\u00e9\u0001\"\ud83e\udd80"}"#
-        );
-    }
-
-    #[test]
-    fn str_and_repr_like_python() {
-        let v: Value = serde_json::from_str(r#"["it's", "a\nb", 3, 0.5, null, false, {"k": "v"}]"#).unwrap();
-        assert_eq!(to_str(&v), r#"["it's", 'a\nb', 3, 0.5, None, False, {'k': 'v'}]"#);
+    fn values_as_text() {
+        let v: Value = serde_json::from_str(r#"{"z": "rm", "a": ["spec.rs", 3]}"#).unwrap();
+        assert_eq!(to_str(&v), r#"{"z":"rm","a":["spec.rs",3]}"#); // in the order sent
         assert_eq!(to_str(&Value::String("x".into())), "x");
     }
 

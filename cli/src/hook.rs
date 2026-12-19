@@ -16,10 +16,11 @@
 //! output protocol. Active only inside repositories that contain a `zdack.toml`; everywhere else
 //! every hook exits without output.
 //!
-//! A failure of the engine itself fails closed where it guards: pre-tool denies the call with the
-//! reason (so does a payload that cannot be read). At stop the user is told that the turn ended
-//! unchecked (blocking would never end while the failure lasts). The other events report it on
-//! stderr and exit 1, a non-blocking error (Copilot: 0).
+//! A failure of the engine itself (a panic included) fails closed where it guards: pre-tool denies
+//! the call with the reason. So does a payload that cannot be read, inside a zdack project (found
+//! from the agent's working directory, as the payload cannot name it). At stop the user is told
+//! that the turn ended unchecked (blocking would never end while the failure lasts). The other
+//! events report it on stderr and exit 1, a non-blocking error (Copilot: 0).
 //!
 //! These hooks are guard rails for a cooperative agent, not a sandbox.
 //!
@@ -27,16 +28,21 @@
 //! directory the agent provides, else ~/.cache/zdack). `ZDACK_LOG=<file>` records every payload.
 //!
 //! This is a port of `hooks/zdack_hooks.py` with the same decisions, messages and state files,
-//! except where it is stricter: the failures above; names compared case-insensitively (a
-//! case-insensitive file system writes `Spec.rs` to `spec.rs`); a symbolic link checked by its
-//! own name and by its target's; a link loop resolved like Python's non-strict resolve. Where
-//! the Python engine crashes (a dangling `*.rs` link, output that is not UTF-8), this one goes on.
+//! except where it is stricter: the failures above; more rule files (the dev shell's definition,
+//! dotted and per-directory tool configs, `.cargo/`); names compared as a case-insensitive file
+//! system does (`Spec.rs` and `ſpec.rs` are `spec.rs` on macOS); a path inside the project by
+//! identity, not spelling (a firmlink or bind mount of the project counts); a symbolic link checked
+//! by its own name and by its target's; a link loop resolved like Python's non-strict resolve; a
+//! new Cargo.toml must inherit the workspace lints; the stop gate also covers the web shell's
+//! files, still runs while an approval is pending, and says so when scripts/verify.sh is missing.
+//! Where the Python engine crashes (a dangling `*.rs` link, output that is not UTF-8), this one
+//! goes on.
 
 use crate::process::run_captured;
 use crate::project::{self, VERSION, regex};
-use crate::py::{self, SPACE, first, get_truthy, object, quote, to_str, truthy};
+use crate::py::{self, SPACE, first, get_truthy, to_str, truthy};
 use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
@@ -60,27 +66,40 @@ const CLIPPY_SECONDS: u64 = 280;
 const VERIFY_SECONDS: u64 = 880;
 const STATE_PREFIX: &str = "zdack-state-";
 
-const RULE_FILES: [&str; 7] = [
+/// Rule files by name, in any directory of the project (the tools also read per-directory and
+/// dotted configs, and a dotted one wins over the plain one): zdack's own, the Rust tools', the
+/// dev shell's definition (the checks run inside it), and a TypeScript shell's (the compiler's and
+/// the linter's settings, the page's Content Security Policy in vite.config.ts, the browser tests'
+/// settings and the dependency policy; references/shell-web.md).
+const RULE_NAMES: [&str; 22] = [
     "zdack.toml",
     "clippy.toml",
+    ".clippy.toml",
     "deny.toml",
+    ".deny.toml",
     "rustfmt.toml",
+    ".rustfmt.toml",
+    "rust-toolchain",
     "rust-toolchain.toml",
-    ".cargo/mutants.toml",
-    "scripts/verify.sh",
-];
-/// A TypeScript shell's rules, wherever the shell lives: the compiler's and the linter's settings,
-/// the rules' teeth, the page's Content Security Policy (vite.config.ts), the browser tests'
-/// settings and the dependency policy (references/shell-web.md).
-const WEB_RULE_NAMES: [&str; 5] = [
+    "flake.nix",
+    "flake.lock",
+    "shell.nix",
+    "devbox.json",
+    "devbox.lock",
+    "mise.toml",
+    ".mise.toml",
+    ".tool-versions",
     "tsconfig.json",
     "eslint.config.js",
     "vite.config.ts",
     "playwright.config.ts",
     "pnpm-workspace.yaml",
 ];
-const TEETH_DIR: &str = "teeth";
-const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain\.toml|mutants\.toml|verify\.sh|Cargo\.toml|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
+/// Every file in a directory of these names is a rule file: the rules' teeth, and cargo's
+/// configuration (`.cargo/config.toml` can turn lints off; `.cargo/mutants.toml`).
+const RULE_DIRS: [&str; 2] = ["teeth", ".cargo"];
+const VERIFY_SCRIPT: &str = "scripts/verify.sh";
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig\.json|eslint\.config\.js|vite\.config\.ts|playwright\.config\.ts|pnpm-workspace\.yaml|teeth/|zdack-state-)";
 
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
 /// Shell commands that WRITE to a protected file. Reading or running them is fine.
@@ -132,8 +151,8 @@ type Failure = String;
 struct Hook<'a> {
     harness: &'a str,
     data: Map<String, Value>,
-    /// Why the payload could not be read (then `data` is empty); pre-tool denies such a call
-    /// wherever it runs, because the payload names the project.
+    /// Why the payload could not be read (then `data` is empty, and `cwd` the agent's working
+    /// directory); pre-tool denies such a call inside a zdack project.
     unreadable: Option<String>,
     cwd: String,
     session: String,
@@ -162,11 +181,7 @@ impl<'a> Hook<'a> {
         };
         if let Some(log) = env_nonempty("ZDACK_LOG") {
             // A debugging aid: record every payload the agent sends.
-            let line = object([
-                ("harness", quote(harness)),
-                ("event", quote(event)),
-                ("data", py::dumps(&Value::Object(data.clone()))),
-            ]);
+            let line = json!({"harness": harness, "event": event, "data": data});
             OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -248,7 +263,7 @@ fn apply_replacements(mut text: String, edits: &[Value]) -> Result<Option<String
             // changes nothing, anything else (or one that has them) is an error.
             Value::String(s) if !keys().any(|k| s.contains(k)) => continue,
             Value::Array(a) if !keys().any(|k| a.iter().any(|item| item.as_str() == Some(k))) => continue,
-            other => return Err(format!("an edit is not an object: {}", py::repr(other))),
+            other => return Err(format!("an edit is not an object: {other}")),
         };
         let old = first(edit, &OLD_KEYS).map(to_str).unwrap_or_default();
         let new = first(edit, &NEW_KEYS).map(to_str).unwrap_or_default();
@@ -437,22 +452,69 @@ fn resolved(file_path: &str) -> Result<PathBuf, Failure> {
     py::realpath(file_path).map_err(|e| format!("{file_path} cannot be resolved: {e}"))
 }
 
-/// Lower case, for names on file systems that ignore case (macOS, Windows by default).
-fn folded(name: &std::ffi::OsStr) -> String {
-    name.to_string_lossy().to_lowercase()
-}
+/// Every character whose Unicode full case folding is ASCII, with that fold. A case-insensitive
+/// file system (APFS) compares names folded, so `ſpec.rs` and `ruﬆfmt.toml` open `spec.rs` and
+/// `rustfmt.toml`; the protected names are ASCII, so no other character can make one of them.
+const ASCII_FOLDS: [(char, &str); 11] = [
+    ('\u{df}', "ss"),
+    ('\u{17f}', "s"),
+    ('\u{1e9e}', "ss"),
+    ('\u{212a}', "k"),
+    ('\u{fb00}', "ff"),
+    ('\u{fb01}', "fi"),
+    ('\u{fb02}', "fl"),
+    ('\u{fb03}', "ffi"),
+    ('\u{fb04}', "ffl"),
+    ('\u{fb05}', "st"),
+    ('\u{fb06}', "st"),
+];
 
-/// The path of `resolved` inside `root`, `/`-separated; None if outside. Case-insensitive: on a
-/// case-sensitive file system that only treats a few more paths as inside.
-fn relative(root: &Path, resolved: &Path) -> Option<String> {
-    let mut parts = resolved.iter();
-    for part in root {
-        if folded(parts.next()?) != folded(part) {
-            return None;
+/// `text` with every character of [`ASCII_FOLDS`] replaced by its fold.
+fn ascii_folded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match ASCII_FOLDS.iter().find(|(from, _)| *from == c) {
+            Some((_, to)) => out.push_str(to),
+            None => out.push(c),
         }
     }
-    let rest: Vec<String> = parts.map(|part| part.to_string_lossy().into_owned()).collect();
-    Some(if rest.is_empty() { ".".into() } else { rest.join("/") })
+    out
+}
+
+/// A name as a case-insensitive file system compares it with an ASCII name.
+fn folded(name: &str) -> String {
+    ascii_folded(name).to_lowercase()
+}
+
+/// A directory's identity: two paths that name the same directory (a firmlink, a bind mount,
+/// another spelling on a case-insensitive file system) have the same one.
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
+}
+
+/// The path of `target` (resolved) inside `root`, `/`-separated; None if outside. Decided by
+/// identity, not by spelling: the nearest existing ancestor of `target` that is `root` itself.
+fn relative(root: &Path, target: &Path) -> Result<Option<String>, Failure> {
+    let root_id = identity(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for ancestor in target.ancestors() {
+        if identity(ancestor).is_ok_and(|id| id == root_id) {
+            let rest: Vec<String> = target
+                .strip_prefix(ancestor)
+                .unwrap_or(target)
+                .iter()
+                .map(|part| part.to_string_lossy().into_owned())
+                .collect();
+            return Ok(Some(if rest.is_empty() { ".".into() } else { rest.join("/") }));
+        }
+    }
+    Ok(None)
 }
 
 /// Everything that can weaken the rules in a Cargo.toml: lints and profiles.
@@ -471,7 +533,8 @@ fn lint_section(text: &str) -> String {
     keep.join("\n")
 }
 
-/// A new crate's Cargo.toml that inherits the workspace lints.
+/// The only lint section a new Cargo.toml may have without approval: the workspace's lints (a
+/// manifest without `[lints]` gets none of them).
 const INHERIT_LINTS: &str = "[lints]\nworkspace = true";
 
 fn tail(text: &str) -> String {
@@ -513,11 +576,7 @@ impl State {
         let data = match py::read_text_strict(&file).map(|text| serde_json::from_str(&text)) {
             Ok(Ok(Value::Object(data))) => data,
             Ok(Ok(other)) => {
-                return Err(format!(
-                    "the state {} is not an object: {}",
-                    file.display(),
-                    py::repr(&other)
-                ));
+                return Err(format!("the state {} is not an object: {other}", file.display()));
             }
             Ok(Err(_)) | Err(_) => Map::new(),
         };
@@ -525,7 +584,7 @@ impl State {
     }
 
     fn save(&self) -> Result<(), Failure> {
-        fs::write(&self.file, py::dumps(&Value::Object(self.data.clone())))
+        fs::write(&self.file, Value::Object(self.data.clone()).to_string())
             .map_err(|e| format!("{}: {e}", self.file.display()))
     }
 
@@ -554,84 +613,76 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn json(line: String) -> Self {
+    fn json(answer: &Value) -> Self {
         Self {
-            stdout: Some(line),
+            stdout: Some(answer.to_string()),
             ..Self::default()
         }
     }
 }
 
-fn hook_specific(event_name: &str, entries: Vec<(&str, String)>) -> String {
-    object([(
-        "hookSpecificOutput",
-        object([("hookEventName", quote(event_name))].into_iter().chain(entries)),
-    )])
+fn hook_specific(event_name: &str, entries: Value) -> Value {
+    let mut output = Map::from_iter([("hookEventName".to_string(), Value::from(event_name))]);
+    if let Value::Object(entries) = entries {
+        output.extend(entries);
+    }
+    json!({"hookSpecificOutput": output})
 }
 
 fn out_context(hook: &Hook, text: &str, event_name: &str) -> Reply {
-    let text = quote(text);
-    Reply::json(match hook.harness {
-        "vibe" => object([("hook_specific_output", object([("additional_context", text)]))]),
-        "opencode" => object([("context", text)]),
-        "copilot" => object([("additionalContext", text)]),
-        _ => hook_specific(event_name, vec![("additionalContext", text)]),
+    Reply::json(&match hook.harness {
+        "vibe" => json!({"hook_specific_output": {"additional_context": text}}),
+        "opencode" => json!({"context": text}),
+        "copilot" => json!({"additionalContext": text}),
+        _ => hook_specific(event_name, json!({"additionalContext": text})),
     })
 }
 
 fn out_deny(harness: &str, reason: &str) -> Reply {
-    let (deny, reason) = (quote("deny"), quote(reason));
-    Reply::json(match harness {
-        "claude" | "codex" => hook_specific(
-            "PreToolUse",
-            vec![("permissionDecision", deny), ("permissionDecisionReason", reason)],
-        ),
-        "copilot" => object([("permissionDecision", deny), ("permissionDecisionReason", reason)]),
-        _ => object([("decision", deny), ("reason", reason)]),
+    let decision = json!({"permissionDecision": "deny", "permissionDecisionReason": reason});
+    Reply::json(&match harness {
+        "claude" | "codex" => hook_specific("PreToolUse", decision),
+        "copilot" => decision,
+        _ => json!({"decision": "deny", "reason": reason}),
     })
 }
 
 fn out_ask(reason: &str) -> Reply {
-    Reply::json(hook_specific(
+    Reply::json(&hook_specific(
         "PreToolUse",
-        vec![
-            ("permissionDecision", quote("ask")),
-            ("permissionDecisionReason", quote(reason)),
-        ],
+        json!({"permissionDecision": "ask", "permissionDecisionReason": reason}),
     ))
 }
 
 fn out_feedback(hook: &Hook, text: &str) -> Reply {
-    let text = quote(text);
-    Reply::json(match hook.harness {
-        "claude" | "codex" => object([("decision", quote("block")), ("reason", text)]),
-        "gemini" => hook_specific("AfterTool", vec![("additionalContext", text)]),
-        "copilot" => object([("additionalContext", text)]),
-        "vibe" => object([("hook_specific_output", object([("additional_context", text)]))]),
-        _ => object([("feedback", text)]),
+    Reply::json(&match hook.harness {
+        "claude" | "codex" => json!({"decision": "block", "reason": text}),
+        "gemini" => hook_specific("AfterTool", json!({"additionalContext": text})),
+        "copilot" => json!({"additionalContext": text}),
+        "vibe" => json!({"hook_specific_output": {"additional_context": text}}),
+        _ => json!({"feedback": text}),
     })
 }
 
 fn out_continue(hook: &Hook, text: &str) -> Reply {
-    let text = quote(text);
-    Reply::json(match hook.harness {
-        "claude" | "codex" | "copilot" => object([("decision", quote("block")), ("reason", text)]),
-        "gemini" | "vibe" => object([("decision", quote("deny")), ("reason", text)]),
-        _ => object([("continue", text)]),
+    Reply::json(&match hook.harness {
+        "claude" | "codex" | "copilot" => json!({"decision": "block", "reason": text}),
+        "gemini" | "vibe" => json!({"decision": "deny", "reason": text}),
+        _ => json!({"continue": text}),
     })
 }
 
 fn out_message(harness: &str, text: &str) -> Reply {
     match harness {
-        "vibe" => Reply::json(object([("system_message", quote(text))])),
-        "opencode" => Reply::json(object([("message", quote(text))])),
+        "vibe" => Reply::json(&json!({"system_message": text})),
+        "opencode" => Reply::json(&json!({"message": text})),
         // No message field: exit code 2 shows stderr to the user as a warning.
         "copilot" => Reply {
             stdout: None,
             stderr: Some(text.into()),
             code: 2,
         },
-        _ => Reply::json(object([("systemMessage", quote(text))])),
+        _ => Reply::json(&json!({"systemMessage": text})),
     }
 }
 
@@ -640,30 +691,30 @@ fn out_message(harness: &str, text: &str) -> Reply {
 /// What this call would change that needs approval, and whether it is forbidden outright.
 ///
 /// A file counts by its name as written and by the name of what it resolves to (a symbolic link
-/// to spec.rs is the spec), compared case-insensitively.
+/// to spec.rs is the spec), compared as a case-insensitive file system compares them.
 fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failure> {
     let mut found = Vec::new();
     for change in &action.files {
         let target = resolved(&change.path)?;
         let written = py::path_name(&change.path);
         let both = [
-            written.to_lowercase(),
-            target.file_name().map(folded).unwrap_or_default(),
+            folded(written),
+            folded(&target.file_name().unwrap_or_default().to_string_lossy()),
         ];
         let named = |name: &str| both.iter().any(|n| n == name);
         if both.iter().any(|n| n.starts_with(STATE_PREFIX)) {
             return Ok((vec![format!("zdack's own state ({written})")], true));
         }
-        let Some(rel) = relative(root, &target) else {
+        let Some(rel) = relative(root, &target)? else {
             continue;
         };
-        let lower = rel.to_lowercase();
+        let lower = folded(&rel);
         let parent_parts = lower.rsplit_once('/').map_or("", |(parent, _)| parent);
         if named("spec.rs") {
             found.push(format!("the SPECIFICATION ({rel})"));
-        } else if RULE_FILES.contains(&lower.as_str())
-            || WEB_RULE_NAMES.iter().any(|name| named(name))
-            || parent_parts.split('/').any(|part| part == TEETH_DIR)
+        } else if lower == VERIFY_SCRIPT
+            || RULE_NAMES.iter().any(|name| named(name))
+            || parent_parts.split('/').any(|part| RULE_DIRS.contains(&part))
         {
             found.push(format!("a RULE file ({rel})"));
         } else if named("cargo.toml") {
@@ -673,25 +724,23 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
                 .after
                 .as_deref()
                 .map(|after| lint_section(if change.deleted { "" } else { after }));
-            if is_new
-                && after
-                    .as_deref()
-                    .is_some_and(|after| after.is_empty() || after == INHERIT_LINTS)
-            {
+            if is_new && after.as_deref() == Some(INHERIT_LINTS) {
                 continue; // a new crate that inherits the workspace lints
             }
-            if after.as_ref() != Some(&before) {
+            if is_new || after.as_ref() != Some(&before) {
                 found.push(format!("a RULE file ({rel}, lints or profile)"));
             }
         }
     }
-    if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty())
-        && SHELL_WRITES.iter().any(|pattern| pattern.is_match(command))
-    {
-        if command.to_lowercase().contains(STATE_PREFIX) {
-            return Ok((vec!["zdack's own state".into()], true));
+    if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty()) {
+        // `(?i)` folds `ſ` and the Kelvin sign, but not `ß` or the ligatures.
+        let command = ascii_folded(command);
+        if SHELL_WRITES.iter().any(|pattern| pattern.is_match(&command)) {
+            if command.to_lowercase().contains(STATE_PREFIX) {
+                return Ok((vec!["zdack's own state".into()], true));
+            }
+            found.push("a protected file (spec.rs, a rule file or Cargo.toml) through the shell".into());
         }
-        found.push("a protected file (spec.rs, a rule file or Cargo.toml) through the shell".into());
     }
     Ok((found, false))
 }
@@ -760,13 +809,12 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
 }
 
 fn pre_tool(hook: &Hook) -> Result<Reply, Failure> {
-    if let Some(why) = &hook.unreadable {
-        // Not even the project is known (its `cwd` is in the payload): deny, as every failure.
-        return Err(why.clone());
-    }
     let Some(root) = hook.root()? else {
         return Ok(Reply::default());
     };
+    if let Some(why) = &hook.unreadable {
+        return Err(why.clone()); // the call cannot be checked: deny, as every failure
+    }
     let Some(action) = action_of(hook)? else {
         return Ok(Reply::default());
     };
@@ -821,7 +869,7 @@ fn post_tool(hook: &Hook) -> Result<Reply, Failure> {
     let mut touched = Vec::new();
     for change in action.files.iter().filter(|c| !c.deleted) {
         let real = resolved(&change.path)?;
-        if relative(&root, &real).is_some() && RUST_FILE.is_match(&change.path) {
+        if RUST_FILE.is_match(&change.path) && relative(&root, &real)?.is_some() {
             touched.push(real);
         }
     }
@@ -888,22 +936,44 @@ const SKIP_DIRS: [&str; 7] = [
     "mutants.out",
     "mutants.out.old",
 ];
-const FINGERPRINT_SUFFIXES: [&str; 5] = [".rs", ".toml", ".sh", ".stderr", ".lock"];
+/// The files the checks read: the Rust workspace's, the dev shell's, and the web shell's
+/// (`verify.sh --quick` also type-checks and lints apps/web).
+const FINGERPRINT_SUFFIXES: [&str; 20] = [
+    ".rs",
+    ".toml",
+    ".sh",
+    ".stderr",
+    ".lock",
+    ".nix",
+    ".tool-versions",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".html",
+    ".css",
+];
 
-/// Size and modification time of every file the checks read, as one hash. Only a cache key for
-/// "nothing changed since the last green run", so no cryptographic hash is needed (a new Rust
-/// version may hash differently: that costs one extra verify run).
+/// The name and content of every file the checks read, as one hash. Content, not modification
+/// time: verify.sh regenerates the web shell's bridge (the same files) on every run. Only a cache
+/// key for "nothing changed since the last green run", so no cryptographic hash is needed (a new
+/// Rust version may hash differently: that costs one extra verify run).
 fn fingerprint(root: &Path) -> String {
-    let mut lines = String::new();
-    fingerprint_dir(root, root, &mut lines);
     let mut hasher = DefaultHasher::new();
-    hasher.write(lines.as_bytes());
+    fingerprint_dir(root, root, &mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
 /// One directory of `os.walk(root)`: its files in name order, then its subdirectories (not
 /// symbolic links to directories) in name order.
-fn fingerprint_dir(root: &Path, dir: &Path, lines: &mut String) {
+fn fingerprint_dir(root: &Path, dir: &Path, hasher: &mut DefaultHasher) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
     for entry in entries.flatten() {
@@ -924,28 +994,21 @@ fn fingerprint_dir(root: &Path, dir: &Path, lines: &mut String) {
             continue;
         }
         let path = dir.join(&name);
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        hasher.write(path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
         // A file that cannot be read (a dangling link) still counts, so the gate keeps running.
-        let line = match fs::metadata(&path) {
-            Ok(meta) => format!("{rel}:{}:{}\n", meta.len(), mtime_ns(&meta)),
-            Err(e) => format!("{rel}:{e}\n"),
-        };
-        lines.push_str(&line);
+        match fs::read(&path) {
+            Ok(content) => {
+                hasher.write_usize(content.len());
+                hasher.write(&content);
+            }
+            Err(e) => hasher.write(e.to_string().as_bytes()),
+        }
     }
     for name in dirs {
         let path = dir.join(&name);
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            fingerprint_dir(root, &path, lines);
+            fingerprint_dir(root, &path, hasher);
         }
-    }
-}
-
-/// `st_mtime_ns`: nanoseconds since the epoch, negative before it.
-fn mtime_ns(meta: &fs::Metadata) -> i128 {
-    match meta.modified().map(|t| t.duration_since(UNIX_EPOCH)) {
-        Ok(Ok(after)) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
-        Ok(Err(before)) => -i128::try_from(before.duration().as_nanos()).unwrap_or(i128::MAX),
-        Err(_) => 0,
     }
 }
 
@@ -953,17 +1016,17 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
     let Some(root) = hook.root()? else {
         return Ok(Reply::default());
     };
-    let script = root.join("scripts").join("verify.sh");
+    let script = root.join(VERIFY_SCRIPT);
     if !script.is_file() {
-        return Ok(Reply::default());
+        return Ok(out_message(
+            hook.harness,
+            "zdack: the turn ended unchecked: scripts/verify.sh is missing. Restore it (the zdack template has it).",
+        ));
     }
     let mut state = State::load(&hook.session)?;
+    // The agent waits for `zdack approve`: the turn may end, but a red tree is not hidden.
     let waiting = state.take("pending").is_some_and(|v| truthy(&v));
     state.take("approved_until"); // an approval lasts one turn
-    if waiting {
-        state.save()?;
-        return Ok(Reply::default()); // the agent is waiting for `zdack approve`: let the turn end
-    }
 
     let fp = fingerprint(&root);
     if state.data.get("green").and_then(Value::as_str) == Some(fp.as_str()) {
@@ -994,6 +1057,14 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
         state.set("blocks", Value::from(0));
         state.save()?;
         return Ok(Reply::default());
+    }
+    if waiting {
+        state.save()?;
+        return Ok(out_message(
+            hook.harness,
+            "zdack: scripts/verify.sh --quick is red. The turn ends because a change waits for your \
+             approval (`zdack approve`); the failures still need fixing.",
+        ));
     }
 
     let blocks = state
@@ -1078,13 +1149,23 @@ fn handle(harness: &str, event: &str, expected: Option<&str>) -> Result<Reply, F
         if hook.root()?.is_none() {
             return Ok(Reply::default());
         }
+        let message = format!(
+            "zdack: the zdack plugin expects zdack {expected}, but the zdack on the PATH is {VERSION}: \
+             update the zdack binary or the zdack plugin so that both have the same version."
+        );
+        // pre-tool denies in the agent's protocol (exit 0): OpenCode and others read an exit code
+        // other than 0 as "no objection".
+        let reply = if event == "pre-tool" {
+            out_deny(harness, &message)
+        } else {
+            Reply {
+                code: report_code(harness),
+                ..Reply::default()
+            }
+        };
         return Ok(Reply {
-            stdout: None,
-            stderr: Some(format!(
-                "zdack: the zdack plugin expects zdack {expected}, but the zdack on the PATH is {VERSION}: \
-                 update the zdack binary or the zdack plugin so that both have the same version."
-            )),
-            code: if event == "pre-tool" { 2 } else { report_code(harness) },
+            stderr: Some(message),
+            ..reply
         });
     }
     match event {
@@ -1094,6 +1175,12 @@ fn handle(harness: &str, event: &str, expected: Option<&str>) -> Result<Reply, F
         "post-tool" => post_tool(&hook),
         _ => stop(&hook),
     }
+}
+
+/// `run()`, with a panic as a failure like any other (pre-tool denies): an agent ignores a hook
+/// that exits with 101 and no answer, and lets the call through.
+fn guarded(run: impl FnOnce() -> Result<Reply, Failure> + std::panic::UnwindSafe) -> Result<Reply, Failure> {
+    std::panic::catch_unwind(run).unwrap_or_else(|_| Err("the engine panicked".into()))
 }
 
 fn emit(reply: &Reply) -> io::Result<u8> {
@@ -1120,7 +1207,7 @@ pub fn main(args: &[String]) -> u8 {
         let _ = say(&mut io::stderr(), &usage());
         return 2;
     }
-    let reply = handle(harness, event, expected).unwrap_or_else(|e| failed(harness, event, &e));
+    let reply = guarded(|| handle(harness, event, expected)).unwrap_or_else(|e| failed(harness, event, &e));
     emit(&reply).unwrap_or_else(|e| {
         let _ = say(
             &mut io::stderr(),
@@ -1153,9 +1240,12 @@ mod tests {
 
     #[test]
     fn shell_writes() {
-        let writes = |cmd: &str| SHELL_WRITES.iter().any(|p| p.is_match(cmd));
+        let writes = |cmd: &str| SHELL_WRITES.iter().any(|p| p.is_match(&ascii_folded(cmd)));
         for cmd in [
             "echo x >> clippy.toml",
+            "echo x > ru\u{fb06}fmt.toml",
+            "cp /tmp/x flake.nix",
+            "echo '[build]' > .cargo/config.toml",
             "sed -i s/a/b/ crates/core/src/spec.rs",
             "cp /tmp/x scripts/verify.sh",
             "git checkout -- crates/core/src/spec.rs",
@@ -1170,6 +1260,29 @@ mod tests {
             "ls",
         ] {
             assert!(!writes(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn names_fold_as_a_case_insensitive_file_system_does() {
+        assert_eq!(folded("crates/x/\u{17f}pec.RS"), "crates/x/spec.rs");
+        assert_eq!(folded("RU\u{fb06}FMT.toml"), "rustfmt.toml");
+        assert_eq!(folded("\u{fb02}a\u{212a}e.nix"), "flake.nix");
+        assert_eq!(folded("Stra\u{df}e.rs"), "strasse.rs");
+    }
+
+    #[test]
+    fn a_failure_or_a_panic_denies_at_pre_tool() {
+        let panicked = guarded(|| panic!("a bug"));
+        assert_eq!(panicked.as_ref().err().map(String::as_str), Some("the engine panicked"));
+        for harness in HARNESSES {
+            let reply = failed(harness, "pre-tool", "the engine panicked");
+            let answer: Value = serde_json::from_str(reply.stdout.as_deref().unwrap()).unwrap();
+            let decision = answer
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .or_else(|| answer.get("permissionDecision"))
+                .or_else(|| answer.get("decision"));
+            assert_eq!((reply.code, decision), (0, Some(&Value::from("deny"))), "{harness}");
         }
     }
 
