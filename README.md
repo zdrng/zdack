@@ -21,11 +21,9 @@ It works in six agents: **Claude Code, Codex, GitHub Copilot CLI, Gemini CLI, Op
 
 zdack has two parts: the **plugin** for your agent (skills, hook configuration, template), installed below per agent, and the **`zdack` command**, which every hook runs. You install the command yourself and put it on the PATH; the plugin never downloads, builds or installs it.
 
-**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, and `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything.
+**The `zdack` command.** Put it on your PATH; how is your choice (package managers may follow). From source, with Rust: `cargo install --locked --path cli` in a clone of this repository (into `~/.cargo/bin`). `zdack --version` shows its version, `zdack doctor` in a project reports what it finds (its `zdack.toml`, the dev shell, the tools `verify.sh` needs) without installing anything, and `zdack verify [--quick|--full]` runs the project's `scripts/verify.sh` in its dev shell.
 
 Every hook runs `zdack hook --expect-version <plugin version> <agent> <event>`. Without `zdack` on the PATH, at another version, or when it fails, the hook says so in one sentence: edits and shell commands the hooks watch are refused, the other hooks only warn. This holds in every repository, zdack project or not; only the OpenCode plugin looks for a `zdack.toml` first. So put `zdack` where your agent finds it (an agent started from an IDE or the desktop may not see `~/.cargo/bin`), and keep the plugin and `zdack` at the same version.
-
-Projects need Rust (stable) and `python3` (for `verify.sh`); the web shell also Node 24, pnpm, `wasm-bindgen-cli` (the bridge crate's exact version) and Playwright's Chromium (the Nix dev shell has them all). Optional: `cargo install --locked cargo-deny cargo-mutants cargo-nextest kani-verifier && cargo kani setup`.
 
 **Claude Code**
 
@@ -76,6 +74,16 @@ git clone https://github.com/zdrng/zdack ~/.vibe/plugins/zdack
 
 Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 
+### Requirements
+
+You install these and put them on the PATH (or in the project's dev shell); zdack never installs or manages them, and `verify.sh` fails, naming the tool, when one it needs is missing. In this repository `nix develop` has all of them except Kani.
+
+- **The hooks:** `zdack`, at the plugin's version (above).
+- **`scripts/verify.sh --quick`** (the stop gate): Rust stable with `rustfmt` and `clippy`.
+- **`scripts/verify.sh`** (normal mode, the Definition of Done): also the `wasm32v1-none` target with a linker for it (`lld`), `wasm-tools`, and `cargo-deny`. Kani runs when it is installed and is reported as skipped otherwise.
+- **`scripts/verify.sh --full`** (before merge): also `cargo-mutants`, `cargo-nextest` and Kani (with `cargo kani setup`).
+- **A web shell** (`apps/web`), in every mode: Node 24, pnpm, `python3`, the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` at the bridge crate's exact version; outside `--quick` also Playwright's Chromium.
+
 ## Commands
 
 | Step | Claude Code, Copilot CLI, Gemini CLI, Vibe | OpenCode | Codex |
@@ -84,7 +92,7 @@ Update with `git -C ~/.vibe/plugins/zdack pull`, then `/reload-plugins`.
 | Specification first: I/P/F/U/N properties you approve, the catalogue's questions answered, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
-| Find behaviour the spec does not pin down: mutation testing of the core, every surviving mutant becomes a property you approve or a justified equivalence | `/zdack:gaps [crate \| --in-diff base]` | `/zdack-gaps` | skill `gaps` |
+| Find behaviour the spec does not pin down: mutation testing of the core, every surviving mutant becomes a property you approve or a justified equivalence | `/zdack:gaps [--in-diff base]` | `/zdack-gaps` | skill `gaps` |
 | Turn a production log line into a core test, replayed with the build that wrote it; the verdict says code bug, missing property or not a bug | `/zdack:incident <log> [line \| what happened]` | `/zdack-incident` | skill `incident` |
 | Score an existing project and write a phased migration plan; every phase ends green | `/zdack:review [focus]` | `/zdack-review` | skill `review` |
 | Bring a zdack project up to the installed zdack version, one migration note at a time; every change ends green | `/zdack:upgrade [version]` | `/zdack-upgrade` | skill `upgrade` |
@@ -99,7 +107,7 @@ All hooks are silent outside repositories with a `zdack.toml`.
 |---|---|
 | Session start | Injects the compact rule set, and one line when the project's zdack version differs from the installed one (older: run `/zdack:upgrade`; newer: update zdack) |
 | Spec protection | Any edit to a `spec.rs` needs your approval, including edits through shell commands and patches |
-| Rule protection | Edits to `zdack.toml`, `clippy.toml`, `deny.toml`, `.cargo/mutants.toml`, `scripts/verify.sh` or the lint/profile sections of any `Cargo.toml` need your approval, and in a web shell edits to `tsconfig.json`, `eslint.config.js`, `vite.config.ts` (its Content Security Policy), `playwright.config.ts`, `pnpm-workspace.yaml` and the lint teeth in `teeth/` |
+| Rule protection | Edits to the rule files need your approval: `zdack.toml`, the Rust tools' configuration, the dev shell's definition, `scripts/verify.sh`, the lint/profile sections of any `Cargo.toml`, and a web shell's compiler, lint, page and browser-test settings. The full list is in the `zdack` skill (`skills/zdack/SKILL.md`, "The zdack hooks") |
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
 | Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
 
@@ -171,7 +179,7 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the
 
 `scripts/build.py` and these tests need `python3` 3.9 or newer. The end-to-end suite runs a built `zdack`: `$ZDACK_BIN`, else `cli/target/release/zdack` (`cargo build --release --manifest-path cli/Cargo.toml`); it stops with that hint when there is none.
 
-With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed (`cargo install --locked kani-verifier && cargo kani setup`) it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
+With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
 The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. It has not yet been run against the Rust `zdack`. The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
@@ -200,7 +208,7 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 - `opencode run` exits as soon as the session is idle, before the stop gate can send the agent back. In the TUI and in `opencode serve` the gate works.
 - The Kotlin/Compose sample is a starting point. `verify.sh` builds the bridge and generates the Kotlin bindings, but it does not compile the Android app.
 - The web shell is compiled, linted and tested in a browser by `verify.sh`, but React, the browser and the page's layout and accessibility are not proven. Its Content Security Policy comes as a meta tag on the built page; the server that serves the page in production has to send it as a header (with `frame-ancestors`), which the template does not do. The browser tests run Chromium only.
-- The Kani harnesses are part of the template: the `Cents` arithmetic in `domain`, the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim and the completed todo in `server-core`, and the request counter in `app-core`, fourteen harnesses that finish in seconds. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. They ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell; not yet on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
+- The Kani harnesses are part of the template, seventeen value-level lemmas: the `Cents` arithmetic in `domain`; the ID counter, the authority rules (only the owner can mutate a todo, a guest can only log, a view never contains a foreign todo), a foreign todo telling nothing, the journal claim, the completed and the reopened todo, and the key-reuse rule in `server-core`; the request counter and the request order in `app-core`. They run in `verify.sh` when Kani is installed and are mandatory with `--full`. The first fourteen ran green with Kani 0.68.0 on macOS (aarch64) in the dev shell, on an earlier version of the core; the three added later (the reopened todo, the key-reuse rule, the request order) have not run under Kani yet. None has run on Linux, and CI does not install Kani. Kani proves value-level lemmas only: whole state-machine steps over `BTreeMap` state took 20 minutes or more and over 6 GB per harness under Kani, so they stay with the model checker.
 - "The core imports nothing" is a fact about one WebAssembly build of the core, covering the code its probe's exports reach (every entry point the shells use, kept in step by hand; the core crates themselves are checked against `zdack.toml`). It shows that this code has no way to call the outside; it says nothing about the native build the shells link, about the shells, or about what the core computes.
 - The model checker is exhaustive only within its bounds. Boundary tests and Kani cover what the small world cannot reach. Vacuity and coverage are bounded the same way, and the catalogue's lenses find only the kinds of surprise they look for.
 - Mutation testing shows that the tests and the spec notice the changes cargo-mutants makes (operators, conditions, return values, match arms, struct fields), not every possible change: code added beside the intended one is found by the frame properties, not by mutants. An equivalence in `.cargo/mutants.toml` is a reviewed claim, not a proof.

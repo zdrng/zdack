@@ -65,7 +65,7 @@ exclude_re = [
 ```
 
 - A TOML literal string (`'…'`), anchored with `^…$`, naming one mutant: the file, the replacement and the function, with `\d+:\d+` for the line and column so a moved line does not stale it.
-- `scripts/verify.sh --full` fails on an entry without an `# Equivalent:` comment and on an entry that removes no mutant (stale: the code changed, so the reason must be reviewed again), and prints how many mutants each entry removes. cargo-mutants does not apply `exclude_re` to struct-field deletions (`delete field … from struct … expression`): those cannot be excluded and must be caught.
+- `scripts/verify.sh --full` fails on an entry without an `# Equivalent:` comment and on an entry that removes no mutant (stale: the code changed, so the reason must be reviewed again), and prints how many mutants each entry removes. cargo-mutants applies neither `exclude_re` nor `--re` to struct-field deletions (`delete field … from struct … expression`): those cannot be excluded and must be caught.
 - Never a glob in `exclude_globs` for a production file, `examine_re`/`examine_globs`, or `#[mutants::skip]` in a core crate: `verify.sh` fails on each, because they hide mutants without a reason.
 
 ## 5. Timeouts

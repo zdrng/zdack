@@ -61,7 +61,7 @@ If the UI needs information the `Screen` does not have, add it to `ViewModel` in
 
 ## Tools
 
-The zdack dev shell (`nix develop`) has Node, pnpm, `wasm-bindgen-cli` of the right version and Playwright's browsers (`PLAYWRIGHT_BROWSERS_PATH`). Without Nix: Node 24, pnpm, `cargo install --locked wasm-bindgen-cli --version <the crate's version>`, `rustup target add wasm32-unknown-unknown`, and `pnpm exec playwright install chromium`.
+Node 24, pnpm, `python3`, the `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at exactly the `wasm-bindgen` crate's version, and Playwright's Chromium (`PLAYWRIGHT_BROWSERS_PATH` in the zdack dev shell). The user installs them (the zdack README, "Requirements").
 
 ## Checks
 
