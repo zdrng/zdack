@@ -318,8 +318,8 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
 
 
-def project_version(root: Path) -> str | None:
-    """The `version` of the `[zdack]` table in the project's zdack.toml, as written; None if absent."""
+def zdack_entry(root: Path, key: str) -> str | None:
+    """The raw value of `key` in the `[zdack]` table of the project's zdack.toml; None if absent."""
     table = ""
     for line in read_text(str(root / "zdack.toml")).splitlines():
         stripped = line.strip()
@@ -327,14 +327,51 @@ def project_version(root: Path) -> str | None:
             header = re.fullmatch(r"\[\s*([^\[\]]*?)\s*\](\s*#.*)?", stripped)
             table = header.group(1) if header else stripped
             continue
-        entry = re.fullmatch(r"version\s*=\s*(.*)", stripped)
+        entry = re.fullmatch(re.escape(key) + r"\s*=\s*(.*)", stripped)
         if table == "zdack" and entry:
-            value = entry.group(1).strip()
-            quoted = re.fullmatch(r"\"([^\"]*)\"(\s*#.*)?|'([^']*)'(\s*#.*)?", value)
-            if not quoted:
-                return value
-            return quoted.group(1) if quoted.group(1) is not None else quoted.group(3)
+            return entry.group(1).strip()
     return None
+
+
+def project_version(root: Path) -> str | None:
+    """The `version` of the `[zdack]` table in the project's zdack.toml, as written; None if absent."""
+    value = zdack_entry(root, "version")
+    if value is None:
+        return None
+    quoted = re.fullmatch(r"\"([^\"]*)\"(\s*#.*)?|'([^']*)'(\s*#.*)?", value)
+    if not quoted:
+        return value
+    return quoted.group(1) if quoted.group(1) is not None else quoted.group(3)
+
+
+TOML_STRING = r'"(?:[^"\\\n]|\\.)*"'
+STRING_ARRAY = re.compile(r"\[\s*((?:" + TOML_STRING + r"\s*,\s*)*(?:" + TOML_STRING + r")?)\s*,?\s*\](\s*#.*)?")
+
+
+class DevShellError(Exception):
+    """`dev-shell` in zdack.toml is not a one-line array of double-quoted strings."""
+
+
+def dev_shell(root: Path) -> list[str]:
+    """The command prefix the checks run through (`[zdack] dev-shell`), e.g. `["nix", "develop", "-c"]`.
+
+    Empty when the project sets none: the checks run in the agent's own environment. A value that
+    is set but cannot be read is an error, never ignored: running the checks without the shell the
+    project asked for would report tools as missing, or check with the wrong ones.
+    """
+    value = zdack_entry(root, "dev-shell")
+    if value is None:
+        return []
+    match = STRING_ARRAY.fullmatch(value)
+    if not match:
+        raise DevShellError(f"`dev-shell = {value}` in zdack.toml is not a one-line array of double-quoted strings")
+    try:
+        words = json.loads("[" + match.group(1).rstrip().rstrip(",") + "]")
+    except ValueError as e:
+        raise DevShellError(f"`dev-shell = {value}` in zdack.toml cannot be read: {e}") from e
+    if not words or not all(isinstance(w, str) and w for w in words):
+        raise DevShellError(f"`dev-shell = {value}` in zdack.toml must name a command (non-empty strings)")
+    return words
 
 
 def command_name(harness: str, skill: str) -> str:
@@ -621,7 +658,10 @@ def post_tool(hook: Hook) -> None:
     target = ["-p", packages.pop()] if len(packages) == 1 and None not in packages else ["--workspace"]
     cmd = ["cargo", "clippy", *target, "--all-targets", "--quiet", "--message-format=short", "--", "-D", "warnings"]
     try:
-        result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=280)
+        result = subprocess.run([*dev_shell(root), *cmd], cwd=root, capture_output=True, text=True, timeout=280)
+    except DevShellError as e:
+        out_feedback(hook, f"zdack: the quick check could not run: {e}. Ask the user to fix it (zdack.toml is theirs).")
+        return
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"zdack: quick check skipped ({e})", file=sys.stderr)
         return
@@ -666,8 +706,11 @@ def stop(hook: Hook) -> None:
         return  # nothing changed since the last green run
 
     try:
-        result = subprocess.run(["bash", str(script), "--quick"], cwd=root, capture_output=True, text=True, timeout=880)
+        cmd = [*dev_shell(root), "bash", str(script), "--quick"]
+        result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=880)
         ok, output = result.returncode == 0, result.stdout + result.stderr
+    except DevShellError as e:
+        ok, output = False, f"verify could not run: {e}. Ask the user to fix it (zdack.toml is theirs)."
     except (OSError, subprocess.TimeoutExpired) as e:
         ok, output = False, f"verify could not run: {e}"
 

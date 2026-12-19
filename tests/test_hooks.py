@@ -350,6 +350,48 @@ class PostTool(Base):
         self.assertEqual(self.p.cargo_calls(), [])
 
 
+class DevShell(Base):
+    """`[zdack] dev-shell`: the checks run through the project's dev shell (Nix, devbox, a container)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        shell = self.p.bin / "devshell"
+        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\nexec "$@"\n')
+        shell.chmod(0o755)
+
+    def use(self, value: str) -> None:
+        (self.p.root / "zdack.toml").write_text(f'[zdack]\nversion = "0.3.0"\ndev-shell = {value}\n\n[core]\ncrates = ["server-core"]\n')
+
+    def test_clippy_and_verify_run_inside_it(self) -> None:
+        self.use('["devshell", "--"]  # like ["nix", "develop", "-c"]')
+        self.p.run("claude", "post-tool", tool("Edit", file_path=self.logic))
+        self.p.green(False)
+        self.assertIn("verify-output", self.p.run("claude", "stop")["reason"])
+        calls = self.p.cargo_calls()
+        self.assertTrue(calls[0].startswith("devshell -- cargo clippy -p server-core"), calls)
+        self.assertIn("cargo clippy -p server-core", calls[1])
+        self.assertTrue(calls[2].startswith("devshell -- bash ") and calls[2].endswith("verify.sh --quick"), calls)
+
+    def test_without_it_the_checks_run_directly(self) -> None:
+        self.p.run("claude", "post-tool", tool("Edit", file_path=self.logic))
+        self.assertTrue(self.p.cargo_calls()[0].startswith("cargo clippy"), self.p.cargo_calls())
+
+    def test_an_unreadable_value_is_reported_never_ignored(self) -> None:
+        self.use('"nix develop"')
+        out = self.p.run("claude", "post-tool", tool("Edit", file_path=self.logic))
+        self.assertIn("not a one-line array", out["reason"])
+        self.assertEqual(self.p.cargo_calls(), [])
+        out = self.p.run("claude", "stop")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("not a one-line array", out["reason"])
+
+    def test_a_shell_that_cannot_start_blocks_the_stop(self) -> None:
+        self.use('["no-such-dev-shell", "-c"]')
+        out = self.p.run("claude", "stop")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("verify could not run", out["reason"])
+
+
 class Stop(Base):
     def test_red_blocks_three_times_then_reports(self) -> None:
         self.p.green(False)

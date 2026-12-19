@@ -97,6 +97,15 @@ All hooks are silent outside repositories with a `zdack.toml`.
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
 | Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
 
+**Toolchain in a dev shell.** The quick check and the stop gate run `cargo` and `scripts/verify.sh` in the agent's environment. If the toolchain exists only inside a dev shell (`nix develop`, devbox, mise, a container), say so in `zdack.toml`, and the hooks run every check through it:
+
+```toml
+[zdack]
+dev-shell = ["nix", "develop", "-c"]   # a command prefix, as an array of words
+```
+
+`zdack.toml` is a rule file, so the setting changes only with your approval. A value the hooks cannot read, or a shell that cannot start, turns the stop gate red with the reason; it is never ignored.
+
 **How approval works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open in every mode (Copilot CLI's turns into a plain refusal in `copilot -p`), so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
 
 | | Claude Code | Codex | Copilot CLI | Gemini CLI | OpenCode | Mistral Vibe |
