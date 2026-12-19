@@ -6,7 +6,7 @@
           {
             "name": "zdack-rules",
             "type": "command",
-            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini session-start",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 gemini session-start; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 10000
           }
         ]
@@ -18,7 +18,7 @@
           {
             "name": "zdack-approve",
             "type": "command",
-            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini prompt",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 gemini prompt; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 10000
           }
         ]
@@ -31,7 +31,7 @@
           {
             "name": "zdack-guard",
             "type": "command",
-            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini pre-tool",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 gemini pre-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 15000
           }
         ]
@@ -44,7 +44,7 @@
           {
             "name": "zdack-quick-check",
             "type": "command",
-            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini post-tool",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 gemini post-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 300000
           }
         ]
@@ -56,7 +56,7 @@
           {
             "name": "zdack-verify-gate",
             "type": "command",
-            "command": "python3 \"${extensionPath}${/}hooks${/}zdack_hooks.py\" gemini stop",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 gemini stop; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 900000
           }
         ]

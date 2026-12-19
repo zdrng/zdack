@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/zdack_hooks.py\" claude session-start",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude session-start; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 10
           }
         ]
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/zdack_hooks.py\" claude pre-tool",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude pre-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 15
           }
         ]
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/zdack_hooks.py\" claude post-tool",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude post-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 300
           }
         ]
@@ -42,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/zdack_hooks.py\" claude stop",
+            "command": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 claude stop; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
             "timeout": 900
           }
         ]

@@ -4,40 +4,40 @@
     "sessionStart": [
       {
         "type": "command",
-        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot session-start",
-        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot session-start",
+        "bash": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 copilot session-start; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+        "powershell": "if (Get-Command zdack -ErrorAction SilentlyContinue) { zdack hook --expect-version 0.3.0 copilot session-start; exit $LASTEXITCODE }; [Console]::Error.WriteLine(\"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\"); exit 2",
         "timeoutSec": 10
       }
     ],
     "userPromptSubmitted": [
       {
         "type": "command",
-        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot prompt",
-        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot prompt",
+        "bash": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 copilot prompt; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+        "powershell": "if (Get-Command zdack -ErrorAction SilentlyContinue) { zdack hook --expect-version 0.3.0 copilot prompt; exit $LASTEXITCODE }; [Console]::Error.WriteLine(\"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\"); exit 2",
         "timeoutSec": 10
       }
     ],
     "preToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot pre-tool",
-        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot pre-tool",
+        "bash": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 copilot pre-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+        "powershell": "if (Get-Command zdack -ErrorAction SilentlyContinue) { zdack hook --expect-version 0.3.0 copilot pre-tool; exit $LASTEXITCODE }; [Console]::Error.WriteLine(\"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\"); exit 2",
         "timeoutSec": 15
       }
     ],
     "postToolUse": [
       {
         "type": "command",
-        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot post-tool",
-        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot post-tool",
+        "bash": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 copilot post-tool; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+        "powershell": "if (Get-Command zdack -ErrorAction SilentlyContinue) { zdack hook --expect-version 0.3.0 copilot post-tool; exit $LASTEXITCODE }; [Console]::Error.WriteLine(\"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\"); exit 2",
         "timeoutSec": 300
       }
     ],
     "agentStop": [
       {
         "type": "command",
-        "bash": "python3 \"$PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot stop",
-        "powershell": "python3 \"$env:PLUGIN_ROOT/hooks/zdack_hooks.py\" copilot stop",
+        "bash": "command -v zdack >/dev/null 2>&1 && exec zdack hook --expect-version 0.3.0 copilot stop; echo \"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\" >&2; exit 2",
+        "powershell": "if (Get-Command zdack -ErrorAction SilentlyContinue) { zdack hook --expect-version 0.3.0 copilot stop; exit $LASTEXITCODE }; [Console]::Error.WriteLine(\"zdack is not installed (no zdack command on the PATH); the README explains how to install it: https://github.com/zdrng/zdack#install\"); exit 2",
         "timeoutSec": 900
       }
     ]

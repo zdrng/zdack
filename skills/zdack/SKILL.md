@@ -122,6 +122,7 @@ The steps are the skills `spec`, `feature`, `verify`, `gaps`, `new`, `review` an
 - **Quick check:** after every Rust edit, clippy runs on the touched crate; errors come back immediately.
 - **Dev shell:** with `dev-shell = [...]` in the `[zdack]` table (e.g. `["nix", "develop", "-c"]`), the quick check and the stop gate run through that command prefix. A hook that reports `cargo` or another tool as missing although the project has a dev shell means the setting is absent: tell the user and propose it (zdack.toml is theirs), never work around it.
 - **Stop gate:** finishing is refused while `scripts/verify.sh --quick` is red (at most 3 times, then the user is warned).
+- **The `zdack` command:** every hook runs `zdack hook`, which the user installs. A hook that says zdack is not installed, or names two different versions, means nothing is checked: tell the user (install `zdack`, or update it or the plugin so both have the same version; the zdack README, "Install"), and do not try to install it or work around the hook yourself.
 
 A hook asking for approval is not an obstacle to route around. If a hook blocks, fix the cause or ask the user.
 

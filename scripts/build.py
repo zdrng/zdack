@@ -7,13 +7,16 @@
 Source of truth (edit these):
     zdack.json            name, version, description, commands
     rules.md              the compact rule set (session context, template AGENTS.md)
-    hooks/zdack_hooks.py  the hook engine for every harness
     skills/               the skills
     template/             the reference project
     opencode/zdack.js     the OpenCode plugin (hand-written, reads the files above at runtime)
 
+The hooks run the `zdack` command, which the user installs and puts on the PATH; the plugin never
+downloads, builds or installs it. Every generated hook command is `zdack hook --expect-version
+<version> <agent> <event>` behind a check that fails visibly when zdack is missing (hook_command()).
+
 Stamped (one line of a source file is rewritten from zdack.json's version; --check catches drift):
-    hooks/zdack_hooks.py  VERSION = "…"             the engine's own version (session-start hint)
+    hooks/zdack_hooks.py  VERSION = "…"             the Python engine's version (until it is removed)
     template/zdack.toml   [zdack] version = "…"     the installed version, which /zdack:new copies
                                                     and /zdack:upgrade compares a project against
 
@@ -31,7 +34,7 @@ Generated (never edit by hand; committed so every harness installs straight from
     plugin/.claude-plugin/plugin.json, plugin/hooks/hooks.json             Claude Code
     plugin/.codex-plugin/plugin.json, plugin/hooks/codex-hooks.json        Codex
     plugin/.plugin/plugin.json, plugin/hooks/copilot-hooks.json            Copilot CLI
-    plugin/{hooks/zdack_hooks.py, rules.md, skills/, template/}           copies
+    plugin/{rules.md, skills/, template/}                                  copies
     .claude-plugin/marketplace.json   Claude Code and Copilot CLI marketplace -> ./plugin
     .agents/plugins/marketplace.json  Codex marketplace -> ./plugin
 
@@ -65,6 +68,50 @@ EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "stop")
 # Seconds a hook may run: clippy after an edit, verify.sh at the end of a turn.
 TIMEOUT = {"session-start": 10, "prompt": 10, "pre-tool": 15, "post-tool": 300, "stop": 900}
 
+# One sentence on stderr and exit code 2 when zdack is not on the PATH. Without the check the
+# shell would exit 127, which Claude Code, Codex and Gemini CLI treat as a non-blocking error:
+# the edit the pre-tool hook exists to stop would go through.
+NOT_INSTALLED = (
+    "zdack is not installed (no zdack command on the PATH); "
+    f"the README explains how to install it: {META['repository']}#install"
+)
+
+
+def hook_command(agent: str, event: str) -> str:
+    """The hook command line, for the POSIX shell every agent runs it in.
+
+    Claude Code and Codex run a hook command through a shell, Gemini CLI through bash
+    (PowerShell on Windows: unsupported), Copilot CLI its `bash` entry through bash (the
+    `powershell` entry is copilot_powershell()), Mistral Vibe through /bin/sh. `exec` replaces
+    the shell when zdack exists, so the rest of the line runs only when it does not.
+
+    What exit code 2 with the sentence on stderr does, per agent and event (agents' docs):
+      Claude Code  pre-tool: the call is blocked and the agent reads why; post-tool: the agent
+                   reads it; stop: finishing is refused, on every attempt; session-start: the
+                   user sees it.
+      Codex        pre-tool: the call is blocked; prompt: the prompt is blocked; post-tool: the
+                   agent reads it; stop: the turn continues with it as the prompt, on every
+                   attempt; session-start: reported as a failed hook.
+      Copilot CLI  pre-tool: any non-zero exit denies the call; stop: the user sees it as a
+                   warning; the other events: reported as a failed hook.
+      Gemini CLI   pre-tool: the call is blocked with it as the reason; prompt: the turn is
+                   blocked; post-tool: the agent reads it; stop: the answer is rejected and
+                   retried; session-start: shown as a warning.
+      Mistral Vibe any non-zero exit is a failed hook, shown as a warning; pre-tool is `strict`
+                   (vibe_hooks()), so the call is denied with the sentence as the reason.
+      OpenCode     no shell: opencode/zdack.js spawns zdack and handles a failure itself.
+    """
+    run = f"zdack hook --expect-version {META['version']} {agent} {event}"
+    return f'command -v zdack >/dev/null 2>&1 && exec {run}; echo "{NOT_INSTALLED}" >&2; exit 2'
+
+
+def copilot_powershell(event: str) -> str:
+    run = f"zdack hook --expect-version {META['version']} copilot {event}"
+    return (
+        f"if (Get-Command zdack -ErrorAction SilentlyContinue) {{ {run}; exit $LASTEXITCODE }}; "
+        f'[Console]::Error.WriteLine("{NOT_INSTALLED}"); exit 2'
+    )
+
 
 def dump(obj: object) -> str:
     return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
@@ -81,7 +128,7 @@ def claude_hooks() -> dict:
     def entry(event: str, matcher: str | None = None) -> list[dict]:
         hook = {
             "type": "command",
-            "command": f'python3 "${{CLAUDE_PLUGIN_ROOT}}/{ENGINE}" claude {event}',
+            "command": hook_command("claude", event),
             "timeout": TIMEOUT[event],
         }
         return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
@@ -137,7 +184,7 @@ def codex_hooks() -> dict:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f'python3 "$PLUGIN_ROOT/{ENGINE}" codex {event}',
+                        "command": hook_command("codex", event),
                         "timeout": TIMEOUT[event],
                     }
                 ]
@@ -219,8 +266,10 @@ def vibe_hooks() -> str:
             f'name = "{name}"',
             f'type = "{kind}"',
             *([f'match = "{match}"'] if match else []),
-            f"command = 'python3 \"$PLUGIN_ROOT/{ENGINE}\" vibe {event}'",
+            f"command = '{hook_command('vibe', event)}'",
             f"timeout = {float(TIMEOUT[event])}",
+            # Vibe lets a call through when a non-strict pre_tool hook fails.
+            *(["strict = true"] if event == "pre-tool" else []),
             f'description = "{description}"',
             "",
         ]
@@ -246,13 +295,13 @@ def copilot_plugin() -> dict:
 
 
 def copilot_hooks() -> dict:
-    # Plugin hooks run in the plugin directory with $PLUGIN_ROOT set; the payload's cwd is the project.
+    # Plugin hooks run in the plugin directory; the payload's cwd is the project.
     def entry(event: str) -> list[dict]:
         return [
             {
                 "type": "command",
-                "bash": f'python3 "$PLUGIN_ROOT/{ENGINE}" copilot {event}',
-                "powershell": f'python3 "$env:PLUGIN_ROOT/{ENGINE}" copilot {event}',
+                "bash": hook_command("copilot", event),
+                "powershell": copilot_powershell(event),
                 "timeoutSec": TIMEOUT[event],
             }
         ]
@@ -281,7 +330,7 @@ def gemini_hooks() -> dict:
         hook = {
             "name": f"zdack-{name}",
             "type": "command",
-            "command": f'python3 "${{extensionPath}}${{/}}hooks${{/}}zdack_hooks.py" gemini {event}',
+            "command": hook_command("gemini", event),
             "timeout": TIMEOUT[event] * 1000,
         }
         return [{**({"matcher": matcher} if matcher else {}), "hooks": [hook]}]
@@ -322,9 +371,11 @@ def plugin_readme() -> str:
     return (
         f"# {META['displayName']} for Claude Code, Codex and Copilot CLI\n\n{META['description']}\n\n"
         "This folder is generated by `scripts/build.py` from the repository root. It bundles the skills "
-        f"({skills} and the main `zdack` skill), the hook engine that "
-        "protects `spec.rs` and the rule files, runs clippy after Rust edits and refuses to finish while "
-        "`scripts/verify.sh --quick` is red, and the reference template.\n\n"
+        f"({skills} and the main `zdack` skill), the hooks that "
+        "protect `spec.rs` and the rule files, run clippy after Rust edits and refuse to finish while "
+        "`scripts/verify.sh --quick` is red, and the reference template. The hooks run the `zdack` "
+        "command, which you install yourself, at the plugin's version; without it on the PATH they "
+        "refuse to run and say so.\n\n"
         f"Installation, commands and limits: {META['repository']}\n"
     )
 
@@ -378,8 +429,9 @@ def outputs() -> dict[str, bytes]:
     for rel in VERSION_LINES:
         out[rel] = stamped(rel)
 
-    # The Claude Code / Codex / Copilot CLI plugin is self-contained: engine, rules, skills and template are copied.
-    copies = [ROOT / ENGINE, ROOT / "rules.md", ROOT / "LICENSE"]
+    # The Claude Code / Codex / Copilot CLI plugin carries everything but the zdack command:
+    # rules, skills and template are copied.
+    copies = [ROOT / "rules.md", ROOT / "LICENSE"]
     copies += files_under(ROOT / "skills") + files_under(ROOT / "template")
     for path in copies:
         rel = path.relative_to(ROOT).as_posix()

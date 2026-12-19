@@ -1,7 +1,8 @@
-// zdack for OpenCode: a thin adapter around the shared hook engine (hooks/zdack_hooks.py).
+// zdack for OpenCode: a thin adapter around `zdack hook`, the hooks every agent shares.
 //
-// It lives inside the zdack checkout and finds everything else relative to itself:
-// the engine, the rules, the skills and the template. Install: see README.md ("OpenCode").
+// It lives inside the zdack checkout and finds the rules, the skills and the template relative
+// to itself. The `zdack` command must be on the PATH, at the version in zdack.json; this plugin
+// never installs it. Install: see README.md ("Install").
 //
 // What it does, in a repository that contains a zdack.toml:
 //   system prompt   the zdack rules plus where the skills and the template are
@@ -9,6 +10,10 @@
 //   before a tool   spec.rs and the rule files change only after the user replied `zdack approve`
 //   after a tool    clippy on the touched crate; failures are appended to the tool output
 //   session idle    scripts/verify.sh --quick; while red the agent is told to continue (max 3 times)
+//
+// When zdack is missing, is another version or fails, every hook says so: a tool call is
+// refused with the reason, the other hooks show it as an error toast (and in the tool output
+// or the system prompt where there is one). Nothing fails silently.
 
 import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
@@ -16,9 +21,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 
 const ZDACK = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-const ENGINE = path.join(ZDACK, "hooks", "zdack_hooks.py")
 const META = JSON.parse(readFileSync(path.join(ZDACK, "zdack.json"), "utf8"))
-const PYTHON = process.env.ZDACK_PYTHON || "python3"
+const NOT_INSTALLED = `zdack is not installed (no zdack command on the PATH); the README explains how to install it: ${META.repository}#install`
 
 /** @param {string} start */
 function projectRoot(start) {
@@ -32,22 +36,27 @@ function projectRoot(start) {
 }
 
 /**
- * Run one engine event. Fails open: any error means "no objection".
+ * Run one hook event. Resolves to the hook's answer ({} for none), or to { failed: reason }
+ * when zdack is missing, refuses to run (another version) or fails.
  * @param {string} event
  * @param {Record<string, unknown>} payload
- * @returns {Promise<Record<string, any> | undefined>}
+ * @returns {Promise<Record<string, any>>}
  */
 function engine(event, payload) {
   return new Promise((resolve) => {
-    const child = spawn(PYTHON, [ENGINE, "opencode", event], { stdio: ["pipe", "pipe", "pipe"] })
+    const child = spawn("zdack", ["hook", "--expect-version", META.version, "opencode", event], { stdio: ["pipe", "pipe", "pipe"] })
     let out = ""
+    let err = ""
     child.stdout.on("data", (chunk) => (out += chunk))
-    child.on("error", () => resolve(undefined))
+    child.stderr.on("data", (chunk) => (err += chunk))
+    child.stdin.on("error", () => {}) // the process is gone; "close" reports why
+    child.on("error", (e) => resolve({ failed: e.code === "ENOENT" ? NOT_INSTALLED : `zdack could not start: ${e.message}` }))
     child.on("close", (code) => {
+      if (code !== 0) return resolve({ failed: err.trim() || `zdack hook opencode ${event} exited with code ${code}` })
       try {
-        resolve(code === 0 && out.trim() ? JSON.parse(out) : undefined)
+        resolve(out.trim() ? JSON.parse(out) : {})
       } catch {
-        resolve(undefined)
+        resolve({ failed: `zdack hook opencode ${event} answered with invalid JSON` })
       }
     })
     child.stdin.end(JSON.stringify(payload))
@@ -74,6 +83,8 @@ export const ZdackPlugin = async ({ client, directory }) => {
   const running = new Set()
 
   const active = () => projectRoot(directory) !== undefined
+  /** @param {string} message */
+  const warn = (message) => client.tui.showToast({ body: { message, variant: "error" } }).catch(() => {})
 
   return {
     config: async (config) => {
@@ -92,14 +103,23 @@ export const ZdackPlugin = async ({ client, directory }) => {
 
     "experimental.chat.system.transform": async (_input, output) => {
       if (!active()) return
-      rules ??= (await engine("session-start", { cwd: directory }))?.context
+      if (rules === undefined) {
+        const result = await engine("session-start", { cwd: directory })
+        if (result.failed) {
+          await warn(result.failed)
+          output.system.push(`The zdack hooks cannot run, so spec.rs and the rule files are not protected: ${result.failed}. Tell the user.`)
+          return
+        }
+        rules = result.context
+      }
       if (rules) output.system.push(`${rules}\n\n${guide()}`)
     },
 
     "chat.message": async (input, output) => {
       if (!active()) return
       const prompt = output.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n")
-      await engine("prompt", { cwd: directory, session_id: input.sessionID, prompt })
+      const result = await engine("prompt", { cwd: directory, session_id: input.sessionID, prompt })
+      if (result.failed) await warn(result.failed)
     },
 
     "tool.execute.before": async (input, output) => {
@@ -110,7 +130,8 @@ export const ZdackPlugin = async ({ client, directory }) => {
         tool_name: input.tool,
         tool_input: output.args,
       })
-      if (result?.decision === "deny") throw new Error(result.reason)
+      if (result.failed) throw new Error(result.failed) // fail closed: no check, no tool call
+      if (result.decision === "deny") throw new Error(result.reason)
     },
 
     "tool.execute.after": async (input, output) => {
@@ -121,7 +142,8 @@ export const ZdackPlugin = async ({ client, directory }) => {
         tool_name: input.tool,
         tool_input: input.args,
       })
-      if (result?.feedback) output.output = `${output.output}\n\n${result.feedback}`
+      const feedback = result.failed ?? result.feedback
+      if (feedback) output.output = `${output.output}\n\n${feedback}`
     },
 
     event: async ({ event }) => {
@@ -133,10 +155,12 @@ export const ZdackPlugin = async ({ client, directory }) => {
         const session = await client.session.get({ path: { id } })
         if (session.data?.parentID) return // subagents finish into their parent's turn
         const result = await engine("stop", { cwd: directory, session_id: id })
-        if (result?.continue) {
+        if (result.failed) {
+          await warn(result.failed)
+        } else if (result.continue) {
           // Not awaited: the prompt resolves only when the agent's next turn ends.
           client.session.prompt({ path: { id }, body: { parts: [{ type: "text", text: result.continue }] } }).catch(() => {})
-        } else if (result?.message) {
+        } else if (result.message) {
           await client.tui.showToast({ body: { message: result.message, variant: "warning" } }).catch(() => {})
         }
       } finally {

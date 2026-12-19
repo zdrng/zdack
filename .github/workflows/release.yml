@@ -1,0 +1,118 @@
+name: release
+
+# On a pushed version tag (v0.3.0): check that the tag, zdack.json and cli/Cargo.toml name the
+# same version, build zdack for Linux (musl, static) and macOS, and create a DRAFT release with
+# the archives, SHA256SUMS and build provenance attestations. A maintainer checks the draft and
+# publishes it.
+#
+# Hardening: actions pinned by full commit SHA, no permissions by default and only what each job
+# needs, no secret but GITHUB_TOKEN, and no ${{ }} expression inside a run: script (values reach
+# scripts through env:).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        name: The tag, zdack.json and cli/Cargo.toml name the same version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          plugin=$(jq -r .version zdack.json)
+          cli=$(cargo metadata --no-deps --format-version 1 --manifest-path cli/Cargo.toml \
+            | jq -r '.packages[] | select(.name == "zdack") | .version')
+          echo "tag $tag, zdack.json $plugin, cli/Cargo.toml $cli"
+          if ! [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$tag" != "$plugin" ] || [ "$tag" != "$cli" ]; then
+            echo "::error::The tag must be v<version> with the version of zdack.json and cli/Cargo.toml."
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: cli
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+      - name: Check the binary
+        working-directory: cli
+        run: |
+          bin="target/$TARGET/release/zdack"
+          file "$bin"
+          case "$TARGET" in
+            *-linux-musl) file "$bin" | grep -Eq 'statically linked|static-pie linked' ;;
+          esac
+          # x86_64 macOS is cross-compiled on an arm64 runner and not run here.
+          if [ "$TARGET" != x86_64-apple-darwin ]; then
+            test "$("$bin" --version)" = "zdack $VERSION"
+          fi
+      - name: Package
+        run: |
+          name="zdack-$VERSION-$TARGET"
+          mkdir -p "$RUNNER_TEMP/$name"
+          cp "cli/target/$TARGET/release/zdack" LICENSE "$RUNNER_TEMP/$name/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zdack-${{ matrix.target }}
+          path: ${{ runner.temp }}/zdack-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the draft release
+      id-token: write # sign the provenance attestations
+      attestations: write # store them
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zdack-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum zdack-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/zdack-*.tar.gz
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "zdack $VERSION" --generate-notes
