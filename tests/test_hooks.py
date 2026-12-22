@@ -541,7 +541,7 @@ class DevShell(Base):
     def setUp(self) -> None:
         super().setUp()
         shell = self.p.bin / "devshell"
-        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\nexec "$@"\n')
+        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\n[ "$1" != -- ] || shift\nexec "$@"\n')
         shell.chmod(0o755)
 
     def use(self, value: str) -> None:
