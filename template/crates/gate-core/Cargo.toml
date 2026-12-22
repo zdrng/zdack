@@ -1,0 +1,18 @@
+[package]
+name = "gate-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Example core that controls a program outside: it shows as fact only what the program reported."
+
+# Core crate: no runtime dependencies except other core crates. See zdack.toml.
+[dependencies]
+domain = { path = "../domain" }
+
+[dev-dependencies]
+testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

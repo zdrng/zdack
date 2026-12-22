@@ -1,0 +1,7 @@
+error[E0277]: the trait bound `Observed<bool>: From<Requested<bool>>` is not satisfied
+ --> tests/ui/request_into_observed.rs:4:47
+  |
+4 |     let _fact: domain::Observed<bool> = asked.into();
+  |                                               ^^^^ the trait `From<Requested<bool>>` is not implemented for `Observed<bool>`
+  |
+  = note: required for `Requested<bool>` to implement `Into<Observed<bool>>`

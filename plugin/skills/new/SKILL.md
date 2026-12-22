@@ -25,12 +25,13 @@ If not given in the arguments, ask once:
 - **New projects start as a draft.** Nothing in them is approved by the user yet, so there is nothing to protect and no reason to ask about every edit. Write `zdack.toml` as the last file of this step, with `mode = "draft"` in its `[zdack]` table and the changes below: from that moment the hooks are active and only the user switches the mode. If the user wants to approve the specification from the start, leave `mode` out; their message `zdack promote` then records what the template's `spec.rs` files say. Add an `assumptions.md` with one line saying what it is for.
 - Remove what was not chosen:
   - no server → delete `crates/server-core`, `crates/server-shell`
+  - no program outside that the project controls or depends on → delete `crates/gate-core`, `crates/gate-shell`, `crates/gatekeeper`
   - no app → delete `crates/app-core`, `crates/bindings`, `crates/bindgen`, `apps/`
   - no android → delete `crates/bindgen`, `apps/android`; in `crates/bindings` remove the `uniffi` feature, its optional dependency, `setup_scaffolding!`, the `App` object and every `cfg_attr(feature = "uniffi", …)`, and make `default = []`
   - no web → delete `apps/web`; in `crates/bindings` remove the `web` feature, its optional dependencies, `src/web.rs` and every `cfg_attr(feature = "web", …)`
   - the web shell needs the server (its browser tests run `server-shell`): without a server, keep the shell and replace `e2e/` and the `webServer` entry in `playwright.config.ts` with a stub server of your own, or remove the browser tests and say so in the report
 - Update `zdack.toml` (`crates = [...]`) to the remaining core crates. Keep `domain`, `testkit` and `core-probe` always.
-- `crates/core-probe` links the core crates into one WebAssembly module that must import nothing. For a removed core crate, remove its dependency from the probe's `Cargo.toml` and its function and export from `src/lib.rs` (`server_core_write`/`server_core_read`, or `app_core_step`); keep the probe's lint table and its glue (`mod wasm`) unchanged.
+- `crates/core-probe` links the core crates into one WebAssembly module that must import nothing. For a removed core crate, remove its dependency from the probe's `Cargo.toml` and its function and export from `src/lib.rs` (`server_core_write`/`server_core_read`, `app_core_step`, or `gate_core_step`); keep the probe's lint table and its glue (`mod wasm`) unchanged.
 - If the user's toolchain lives in a dev shell (a `flake.nix`, `devbox.json`, `mise.toml`, a dev container), set `dev-shell` in the `[zdack]` table of `zdack.toml` (examples in its comment), so the hooks' checks run inside it. Ask if unsure.
 - Keep `[zdack] version` in `zdack.toml` as the template has it: that is the installed zdack version, the one this project is aligned with. `/zdack:upgrade` compares against it later.
 - Set package names/descriptions if the user wants their own names; keep the directory layout.

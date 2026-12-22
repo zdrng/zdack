@@ -408,6 +408,33 @@ if [[ -n "$DRAFT" && "$MODE" != "--full" ]]; then
 fi
 cargo test --workspace --release -- ${SKIPS[@]+"${SKIPS[@]}"}
 
+# ── Programs outside (E… in spec.rs; references/outside.md) ──
+# What the core takes for granted about a program it does not control is never proven, only tested
+# against one version of the real program. Every mode lists it; --full fails for an E… whose test
+# did not run and pass. (The test itself compares the program's version with the one named.)
+dirs=(); for c in $CORE_CRATES; do dirs+=("crates/$c/src"); done
+ASSUMED=""
+[[ ${#dirs[@]} -eq 0 ]] || ASSUMED=$(zdack assumed "${dirs[@]}") || fail "an E… does not name its program, version and test (above)"
+# The E… of list $1 whose test has no "test … ok" line in log $2.
+unproven() { while IFS=$'\t' read -r name _ test _; do grep -qxF "test $test ... ok" "$2" || echo "$name (test $test)"; done <<<"$1"; }
+if [[ -n "$ASSUMED" ]]; then
+  step "Assumptions about programs outside"
+  while IFS=$'\t' read -r name program _ says; do
+    echo "  $name: assumed, tested against $program only: $says"
+  done <<<"$ASSUMED"
+  if [[ "$MODE" == "--full" ]]; then
+    log=$(mktemp); mapfile -t tests < <(cut -f3 <<<"$ASSUMED")
+    cargo test --workspace --release --no-fail-fast -- --exact --include-ignored "${tests[@]}" >"$log" 2>&1 || true
+    planted=$'E0 planted\tnothing 0\tno_such_test\t-'
+    [[ "$(unproven "$planted" "$log")" == "E0 planted (test no_such_test)" ]] \
+      || fail "the step did not report a planted assumption without a test; it cannot be trusted"
+    missing=$(unproven "$ASSUMED" "$log")
+    [[ -z "$missing" ]] || { sed 's/^/      /' <<<"$missing"; fail "no evidence for an assumption (above): its test did not run or did not pass against the real program. Documentation and source code are not evidence. Log: $log"; }
+    rm -f "$log"
+    echo "  ✓ teeth: an assumption without a test is reported; every E… was tested in this run"
+  fi
+fi
+
 # ── Web shell (apps/web; references/shell-web.md) ──
 # The TypeScript shell compiles against the declarations generated from the bridge, so a protocol
 # change it does not follow (a new event, effect or failure) is a type error, and an unhandled

@@ -1,0 +1,18 @@
+[package]
+name = "gatekeeper"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Example of a program outside: a small firewall daemon we do not control. Not part of the product."
+
+[dependencies]
+
+# The evidence for what gate-core takes for granted (tests/evidence.rs).
+[dev-dependencies]
+gate-core = { path = "../gate-core" }
+gate-shell = { path = "../gate-shell" }
+
+[lints]
+workspace = true

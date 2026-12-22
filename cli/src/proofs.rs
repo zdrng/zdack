@@ -303,6 +303,69 @@ pub fn check(dirs: &[String]) -> Result<(String, bool), String> {
     Ok((out.join("\n"), ok))
 }
 
+/// The fields of every `Assumed { … }` in a source: what is taken for granted about a program
+/// outside (`E…` properties).
+#[derive(Default)]
+struct Outside {
+    found: Vec<BTreeMap<String, String>>,
+}
+
+impl<'ast> Visit<'ast> for Outside {
+    fn visit_expr_struct(&mut self, e: &'ast syn::ExprStruct) {
+        if e.path.segments.last().is_some_and(|s| s.ident == "Assumed") {
+            let field = |f: &syn::FieldValue| {
+                let value = match &f.expr {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(text),
+                        ..
+                    }) => text.value(),
+                    _ => String::new(),
+                };
+                (f.member.to_token_stream().to_string(), value)
+            };
+            self.found.push(e.fields.iter().map(field).collect());
+        }
+        visit::visit_expr_struct(self, e);
+    }
+}
+
+/// `zdack assumed <source directory>…`: one line per `E…`, its name, its program with version,
+/// its test and its sentence, separated by tabs.
+///
+/// # Errors
+/// A source that cannot be read, and an entry that does not say all of this in plain strings.
+pub fn assumed(dirs: &[String]) -> Result<String, String> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mut files = Vec::new();
+        sources(Path::new(dir), &mut files)?;
+        for path in files.iter().filter(|p| p.ends_with("spec.rs")) {
+            let at = |e: String| format!("{}: {e}", path.display());
+            let text = fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
+            let file = syn::parse_file(&text).map_err(|e| at(e.to_string()))?;
+            let mut outside = Outside::default();
+            outside.visit_file(&file);
+            for entry in outside.found {
+                let get = |field: &str| {
+                    entry
+                        .get(field)
+                        .filter(|text| !text.trim().is_empty() && !text.contains(['\t', '\n']))
+                        .ok_or_else(|| at(format!("an `Assumed` without a plain text for `{field}`")))
+                };
+                out.push(format!(
+                    "{}\t{} {}\t{}\t{}",
+                    get("name")?,
+                    get("program")?,
+                    get("version")?,
+                    get("test")?,
+                    get("says")?
+                ));
+            }
+        }
+    }
+    Ok(out.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +382,24 @@ mod tests {
         assert!(same(&found["advance"], &contracts(&one_line).unwrap()["advance"]));
         let weaker = LOGIC.replace(" && *out < 9", "").replace("\n    && *out < 9", "");
         assert!(!same(&found["advance"], &contracts(&weaker).unwrap()["advance"]));
+    }
+
+    #[test]
+    fn assumptions_about_programs_are_listed_or_refused() {
+        let dir = std::env::temp_dir().join(format!("zdack-assumed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = "const A: Assumed = Assumed { name: \"E1 x\", says: \"It is so.\", program: \"p\", version: \"1.0\", test: \"e1_x\" };";
+        let list = |text: &str| {
+            fs::write(dir.join("spec.rs"), text).unwrap();
+            assumed(&[dir.to_string_lossy().into_owned()])
+        };
+        assert_eq!(list(entry).unwrap(), "E1 x\tp 1.0\te1_x\tIt is so.");
+        assert!(list(&entry.replace("\"e1_x\"", "\"\"")).is_err(), "no test");
+        assert!(
+            list(&entry.replace("\"1.0\"", "VERSION")).is_err(),
+            "not readable without running it"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

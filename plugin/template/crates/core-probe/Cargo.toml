@@ -17,6 +17,7 @@ crate-type = ["cdylib"]
 [dependencies]
 app-core = { path = "../app-core" }
 domain = { path = "../domain" }
+gate-core = { path = "../gate-core" }
 server-core = { path = "../server-core" }
 
 # The workspace's lints, word for word (verify.sh compares them), with two differences:
