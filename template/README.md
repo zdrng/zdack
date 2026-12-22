@@ -8,6 +8,9 @@ crates/
   domain/                Untrusted, Secret, typed IDs, Title, NonEmpty, Cents, IdempotencyKey
   server-core/           Ledger: transact/decide/commit (writes), query (reads), restore, rerun (replay); spec.rs (I1, P1–P13, F1–F10, U1–U7, N1–N2, D1, X1–X5), model checks (with vacuity and outcome coverage), teeth tests, Kani, incident.rs (log lines as tests), catalogue.rs (outcomes and open questions)
   app-core/              update/view, spec.rs (I1–I3, P1–P10, F1–F14, U1–U11, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
+  gate-core/             example of controlling a program outside: Observed/Requested, spec.rs (P1–P3, F1–F4, E1–E2), model check against a hostile program, teeth test
+  gate-shell/            starts that program, sends commands, reads its reports
+  gatekeeper/            the program outside (an example, not part of the product), and the evidence for E1 and E2 (tests/evidence.rs)
   server-shell/          axum HTTP shell (Idempotency-Key header, bearer tokens, a replayable JSON request log, JSON-lines journal, `replay`)
   bindings/              the bridge → Kotlin/Swift (UniFFI, default) and TypeScript (wasm-bindgen, feature `web`)
   bindgen/               uniffi-bindgen tool (build time only)

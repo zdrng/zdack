@@ -6,6 +6,7 @@
 //! zdack spec check                                    every spec.rs against what the user approved
 //! zdack spec mode                                     draft or normal
 //! zdack proofs <dir>...                               contracts have harnesses, assumptions a reason
+//! zdack assumed <dir>...                              the E… assumptions about programs outside
 //! zdack doctor                                        what this project needs, and whether it is there
 //! zdack --version
 //! ```
@@ -33,6 +34,7 @@ const USAGE: &str = "usage: zdack <command>
   spec check         compare every spec.rs with what the user approved
   spec mode          print the project's mode: draft or normal
   proofs <dir>...    check that contracts have harnesses and assumptions a reason
+  assumed <dir>...   list what the specs take for granted about programs outside
   doctor             report this project's zdack version, dev shell and tools
   --version          print the version";
 
@@ -52,6 +54,7 @@ fn main() -> ExitCode {
         Some((command, [what])) if command == "spec" && what == "check" => spec_check(),
         Some((command, [what])) if command == "spec" && what == "mode" => spec_mode(),
         Some((command, dirs)) if command == "proofs" && !dirs.is_empty() => proof_check(dirs),
+        Some((command, dirs)) if command == "assumed" && !dirs.is_empty() => assumed(dirs),
         Some((command, [])) if command == "doctor" => doctor(),
         Some((flag, [])) if flag == "--version" || flag == "-V" => {
             say(&format!("zdack {VERSION}"));
@@ -88,6 +91,22 @@ fn proof_check(dirs: &[String]) -> u8 {
         Ok((text, ok)) => {
             say(&text);
             u8::from(!ok)
+        }
+        Err(message) => {
+            warn(&format!("zdack: {message}"));
+            2
+        }
+    }
+}
+
+/// `zdack assumed <dir>…`: exit 2 for an entry that cannot be read.
+fn assumed(dirs: &[String]) -> u8 {
+    match proofs::assumed(dirs) {
+        Ok(text) => {
+            if !text.is_empty() {
+                say(&text);
+            }
+            0
         }
         Err(message) => {
             warn(&format!("zdack: {message}"));

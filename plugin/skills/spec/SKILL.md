@@ -28,6 +28,7 @@ Write them in plain sentences first, grouped and numbered, continuing the existi
 - **F…** progress: what must actually happen when the rules allow it
 - **U…** frame: what the step may change; everything else stays exactly as it was
 - **N…** noninterference: what one user is told never depends on another user's data (two runs compared)
+- **E…** assumed: what is taken for granted about a program outside, tested against one version of it, never proven (`references/outside.md`)
 - **D…** declassified: each flow to other users that remains allowed, named in plain words
 
 Checklist for every new command/event:
@@ -49,6 +50,13 @@ Checklist when the feature has per-user data (or touches data of more than one u
 - every way another user's data could reach them: refusals and error variants (foreign must look exactly like missing), IDs and counters (do they count other users' actions?), shared keys, limits or queues, ordering, list lengths
 - for each such flow: remove it by design when that is cheap (per-user keys, the same refusal), otherwise declare it as a `D…` in plain words ("D2 – a member learns how many seats the team has left") and ask the user to decide. Never leave a flow unnamed
 - that N1 and N2 cover the new requests and queries (they do once the inputs are in the model-check world and in the probes)
+
+The general goals, for every app: what the screen shows is true; deleted means no longer in effect; nothing fails silently; nothing permanent without permission. Propose each as a situation in this app ("You delete a rule, but a copy under another name still allows the connection. Acceptable?") and turn the answers into properties.
+
+Checklist when a program outside is involved (a daemon, another API, a device), all in `references/outside.md`:
+- commands are `Requested<T>`, everything shown as fact is `Observed<T>`, and after a command the screen does not know until the program has reported
+- the model check has a hostile program: it renames, drops, reorders and stays silent
+- what no code can guarantee against it is an `E…` with its program, version and test. Find and maintain these yourself; ask the user only when one changes what they experience
 
 Every property has a premise ("if the owner completes their todo, …", "every deleted todo …") and the premise must be able to hold in the model-check world: a property whose premise never holds is vacuous, true without ever being checked. Write the premise into the sentence, so the user sees when the property speaks.
 

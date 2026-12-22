@@ -1,0 +1,15 @@
+[package]
+name = "gate-shell"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+description = "Shell between gate-core and the program outside: starts it, sends commands, reads reports."
+
+[dependencies]
+domain = { path = "../domain" }
+gate-core = { path = "../gate-core" }
+
+[lints]
+workspace = true

@@ -222,7 +222,7 @@ Flows with several steps:
 
 ## 10. External systems
 
-No transaction spans a payment provider, an email service or another API.
+No transaction spans a payment provider, an email service or another API. What such a program really does is an assumption until it was tested: `outside.md`.
 
 - Model the flow as a state machine in the core (`PaymentRequested` → `PaymentConfirmed` / `PaymentFailed`). Its order is then in the spec, for example "never `Paid` before `PaymentConfirmed`".
 - The shell writes the events **and** an outbox entry in the same transaction.

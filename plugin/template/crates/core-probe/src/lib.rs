@@ -33,6 +33,7 @@ use domain::{
     Cents, IdempotencyKey, IdempotencyKeyError, NonEmpty, Secret, Title, TitleError, TodoId,
     Untrusted, UserId,
 };
+use gate_core::{Report, RuleName, Shown};
 use server_core::{
     Accepted, Actor, Claim, DecideError, Divergence, Envelope, EventKind, GuestCmd, Ledger, Load,
     Outcome, Query, QueryEnvelope, QueryError, Record, Request, RestoreError, Row, Sessions,
@@ -408,6 +409,38 @@ fn app_core_step(
     Some(digest(&codes))
 }
 
+/// `gate-core`: a report (or silence), a user event on it, and the screen after each.
+fn gate_core_step(seed: u64, len: u32, choice: u32) -> Option<u32> {
+    let name: RuleName = Untrusted::new(text(seed, len)).parse().ok()?;
+    let line = format!(
+        "rule {} {} allow\nask {0}\nrefused {0}",
+        text(seed, len),
+        choice
+    );
+    let report = domain::Observed::<Report>::from_message(Untrusted::new(line));
+    let app = Untrusted::new(format!("{choice}")).parse().ok()?;
+    let event = if choice & 1 == 0 {
+        gate_core::Event::Deleted(name)
+    } else {
+        gate_core::Event::Answered {
+            allowed: choice & 2 == 0,
+            name,
+        }
+    };
+    let said = report.map_or(gate_core::Event::Silent, gate_core::Event::Reported);
+    let (model, _) = gate_core::update(gate_core::Model::default(), &said);
+    let shown = gate_core::view(&model).about(&app);
+    let (model, effects) = gate_core::update(model, &event);
+    let (model, _) = gate_core::update(model, &said);
+    let screen = gate_core::view(&model);
+    Some(digest(&[
+        u32::from(shown == Shown::Allowed),
+        count(effects.len()),
+        count(screen.drift.len()),
+        count(screen.refused.len()),
+    ]))
+}
+
 /// The module's exports: one per entry-point group, each named after its core crate.
 #[expect(
     unsafe_code,
@@ -431,6 +464,12 @@ mod exports {
     #[unsafe(no_mangle)]
     extern "C" fn server_core_read(seed: u64, len: u32, ids: u64, owner: u32, choice: u32) -> u32 {
         crate::server_core_read(seed, len, ids, owner, choice).unwrap_or(0)
+    }
+
+    /// `gate-core`: `update` and `view`.
+    #[unsafe(no_mangle)]
+    extern "C" fn gate_core_step(seed: u64, len: u32, choice: u32) -> u32 {
+        crate::gate_core_step(seed, len, choice).unwrap_or(0)
     }
 
     /// `app-core`: `update` and `view`.

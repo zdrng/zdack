@@ -7,7 +7,7 @@
 # (incident.rs: test helpers and incident tests from the request log; catalogue.rs: the
 # spec catalogue a human reads, test-only.) verify.sh checks that every core file left out is the
 # spec or test-only code.
-exclude_globs = ["**/spec.rs", "**/proofs.rs", "**/model_check.rs", "**/props.rs", "**/incident.rs", "**/catalogue.rs","crates/testkit/**", "crates/core-probe/**","crates/bindings/**", "crates/bindgen/**", "crates/server-shell/**"]
+exclude_globs = ["**/spec.rs", "**/proofs.rs", "**/model_check.rs", "**/props.rs", "**/incident.rs", "**/catalogue.rs","crates/testkit/**", "crates/core-probe/**","crates/bindings/**", "crates/bindgen/**", "crates/server-shell/**", "crates/gate-shell/**", "crates/gatekeeper/**"]
 
 # The build the checks run in everywhere else (verify.sh runs the tests in release mode): the
 # model checks that kill most mutants take seconds there and close to a minute in debug.
