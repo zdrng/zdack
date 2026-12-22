@@ -12,7 +12,8 @@ zdack project (this repository contains a zdack.toml). Load the `zdack` skill fo
 - No code the spec does not pin down: every mutant of a core crate is caught by a test or the spec, rejected by its types, or a reviewed equivalence with its reason (verify.sh --full). A surviving mutant becomes a property the user approves (/zdack:gaps), never a test that only kills it.
 - Raw input enters as Untrusted<T> and becomes a domain type only by parsing. Secrets are Secret<T>.
 - Invalid states must be unrepresentable: newtypes, enums with data, capabilities, witnesses, typestate.
-- spec.rs is the contract. Every change to it needs the user's explicit approval: show the change in plain words first.
+- spec.rs is the contract. A new property needs no question; changing or removing anything the user approved does (the hook refuses and says how to ask). Ask once, about behaviour: situations and shortest traces, never a diff.
+- Only the user switches the mode (`zdack draft`, `zdack promote`). In a draft, record every assumption in assumptions.md and say UNREVIEWED SPECIFICATION in every report.
 - Never weaken lints, tests, scripts/verify.sh or the spec to get green. Exceptions only as #[expect(lint, reason = "...")].
 - New behaviour: spec first (I/P/F/U/N properties + teeth test, red), then types, logic, checks, shell (green).
 - Done means scripts/verify.sh is green. Report what is guaranteed by types, exhaustively checked, symbolically proven, only tested, and unproven.

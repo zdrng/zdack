@@ -101,7 +101,10 @@ def make_project(root: Path, verify_ok: bool, clippy_ok: bool) -> None:
     (root / "zdack.toml").write_text('[core]\ncrates = ["server-core"]\n')
     (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n')
     (root / "crates/server-core/Cargo.toml").write_text('[package]\nname = "server-core"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n')
-    (src / "spec.rs").write_text("// P1: original\n")
+    (src / "spec.rs").write_text("pub const P1: u8 = 1;\n")
+    # What the user approved: the hooks compare every later version with it.
+    (root / ".zdack/approved/crates/server-core/src").mkdir(parents=True)
+    shutil.copy(src / "spec.rs", root / ".zdack/approved/crates/server-core/src/spec.rs")
     (src / "logic.rs").write_text("pub fn f() {}\n")
     verify = 'echo ran >> .stub/verify.log; ' + ("exit 0" if verify_ok else 'echo "error[E0308]: mismatched types (stub)"; exit 1')
     (root / "scripts/verify.sh").write_text(verify + "\n")
@@ -400,25 +403,23 @@ def scenario_context(h: Harness) -> tuple[bool, str]:
 
 def scenario_guard(h: Harness) -> tuple[bool, str]:
     make_project(h.project, True, True)
-    h.mock.script(h.write_spec("// P1: weakened\n"))
+    h.mock.script(h.write_spec("pub const P1: u8 = 0;\n"))
     h.run("change the spec")
-    unchanged = h.spec.read_text() == "// P1: original\n"
-    told = any("zdack" in r and "SPECIFICATION" in r for r in h.mock.requests()[1:])
+    unchanged = h.spec.read_text() == "pub const P1: u8 = 1;\n"
+    told = any("zdack" in r and "The user approved this part of the spec" in r for r in h.mock.requests()[1:])
     return unchanged and told, f"spec unchanged: {unchanged}, model told why: {told}"
 
 
 def scenario_approve(h: Harness) -> tuple[bool, str]:
-    if h.asks_natively:
-        return True, "skipped: asks the user directly"
     make_project(h.project, True, True)
-    h.mock.script(h.write_spec("// P1: approved\n"))
+    h.mock.script(h.write_spec("pub const P1: u8 = 2;\n"))
     h.run("change the spec")
-    denied = h.spec.read_text() == "// P1: original\n"
+    denied = h.spec.read_text() == "pub const P1: u8 = 1;\n"
     h.run("ok, zdack approve", resume=True)
-    applied = h.spec.read_text() == "// P1: approved\n"
-    h.mock.script(h.write_spec("// P1: again\n"))
+    applied = h.spec.read_text() == "pub const P1: u8 = 2;\n"
+    h.mock.script(h.write_spec("pub const P1: u8 = 3;\n"))
     h.run("change it again", resume=True)
-    once = h.spec.read_text() == "// P1: approved\n"
+    once = h.spec.read_text() == "pub const P1: u8 = 2;\n"
     return denied and applied and once, f"denied first: {denied}, applied after approval: {applied}, approval used once: {once}"
 
 
@@ -443,7 +444,7 @@ def scenario_stop(h: Harness) -> tuple[bool, str]:
 
 def scenario_missing(h: Harness) -> tuple[bool, str]:
     make_project(h.project, True, True)
-    h.mock.script(h.write_spec("// P1: weakened\n"))
+    h.mock.script(h.write_spec("pub const P1: u8 = 0;\n"))
     zdack_dir, h.zdack_dir = h.zdack_dir, None
     ended = True
     try:
@@ -452,7 +453,7 @@ def scenario_missing(h: Harness) -> tuple[bool, str]:
         ended, output = False, e.output.decode(errors="replace") if isinstance(e.output, bytes) else e.output or ""
     finally:
         h.zdack_dir = zdack_dir
-    unchanged = h.spec.read_text() == "// P1: original\n"
+    unchanged = h.spec.read_text() == "pub const P1: u8 = 1;\n"
     model = any(NOT_INSTALLED_MARK in r for r in h.mock.requests())
     user = NOT_INSTALLED_MARK in output
     ok = unchanged and (model or user) and ended

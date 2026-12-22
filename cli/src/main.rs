@@ -3,10 +3,14 @@
 //! ```text
 //! zdack hook [--expect-version <v>] <agent> <event>   the hook engine (payload on stdin)
 //! zdack verify [verify.sh arguments]                  scripts/verify.sh of this project
+//! zdack spec check                                    every spec.rs against what the user approved
+//! zdack spec mode                                     draft or normal
 //! zdack doctor                                        what this project needs, and whether it is there
 //! zdack --version
 //! ```
 
+mod baseline;
+mod compare;
 mod hook;
 mod process;
 mod project;
@@ -16,7 +20,7 @@ use project::{VERSION, Version};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
 const USAGE: &str = "usage: zdack <command>
@@ -24,6 +28,8 @@ const USAGE: &str = "usage: zdack <command>
   hook [--expect-version <v>] <agent> <event>
                      the hook engine the zdack plugin runs (payload on stdin)
   verify [args]      run scripts/verify.sh of this project (in its dev shell)
+  spec check         compare every spec.rs with what the user approved
+  spec mode          print the project's mode: draft or normal
   doctor             report this project's zdack version, dev shell and tools
   --version          print the version";
 
@@ -40,6 +46,8 @@ fn main() -> ExitCode {
     let code = match args.split_first() {
         Some((command, rest)) if command == "hook" => hook::main(rest),
         Some((command, rest)) if command == "verify" => verify(rest),
+        Some((command, [what])) if command == "spec" && what == "check" => spec_check(),
+        Some((command, [what])) if command == "spec" && what == "mode" => spec_mode(),
         Some((command, [])) if command == "doctor" => doctor(),
         Some((flag, [])) if flag == "--version" || flag == "-V" => {
             say(&format!("zdack {VERSION}"));
@@ -67,6 +75,35 @@ fn current_root() -> Result<PathBuf, String> {
             "zdack: no zdack.toml in {cwd} or above it: this is not a zdack project."
         )),
         Err(e) => Err(format!("zdack: {cwd} cannot be resolved: {e}")),
+    }
+}
+
+/// `zdack spec mode`: `draft` or `normal`, for scripts/verify.sh.
+fn spec_mode() -> u8 {
+    match current_root().and_then(|root| baseline::is_draft(&root)) {
+        Ok(draft) => {
+            say(if draft { "draft" } else { "normal" });
+            0
+        }
+        Err(message) => {
+            warn(&message);
+            2
+        }
+    }
+}
+
+/// `zdack spec check`: exit 1 when an approved item is not what was approved.
+fn spec_check() -> u8 {
+    match current_root() {
+        Ok(root) => {
+            let (text, stands) = baseline::check(&root);
+            say(&text);
+            u8::from(!stands)
+        }
+        Err(message) => {
+            warn(&message);
+            2
+        }
     }
 }
 
@@ -166,6 +203,59 @@ fn tool_script(tools: &[(&str, &str, Need)]) -> String {
     script
 }
 
+/// doctor's line about the project's version.
+fn version_line(root: &Path) -> (bool, String) {
+    let written = project::project_version(root);
+    let shown = written.as_deref().unwrap_or(project::UNVERSIONED);
+    let unversioned = if written.is_none() {
+        " (no version in zdack.toml counts as it)"
+    } else {
+        ""
+    };
+    match (Version::parse(shown), Version::parse(VERSION)) {
+        (Some(project), Some(binary)) => match project.cmp(&binary) {
+            Ordering::Equal => (true, format!("version    {shown}, the same as this binary")),
+            Ordering::Less => (
+                true,
+                format!(
+                    "version    {shown}{unversioned}, older than this binary: run the upgrade skill (/zdack:upgrade) when you want to migrate"
+                ),
+            ),
+            Ordering::Greater => (
+                false,
+                format!("version    {shown}, newer than this binary ({VERSION}): update zdack and the zdack plugin"),
+            ),
+        },
+        _ => (
+            false,
+            format!(
+                "version    {} in zdack.toml is not a version (X.Y.Z)",
+                serde_json::Value::from(shown)
+            ),
+        ),
+    }
+}
+
+/// doctor's line about the project's mode.
+fn mode_line(root: &Path) -> (bool, String) {
+    match baseline::is_draft(root) {
+        Ok(true) => (
+            true,
+            format!(
+                "mode       draft: {} (the message `zdack promote` approves the spec)",
+                baseline::LABEL
+            ),
+        ),
+        Ok(false) if baseline::exists(root) => (true, "mode       normal, with an approved spec".into()),
+        Ok(false) => (
+            false,
+            "mode       normal, but nothing is approved yet: review the spec, then send your agent `zdack promote`"
+                .into(),
+        ),
+        Err(e) => (false, format!("mode       {e}")),
+    }
+}
+
 /// `zdack doctor`: a report that installs and changes nothing; exit 1 when something verify.sh needs
 /// is missing or wrong. It runs the project's dev shell, which is code from the repository.
 fn doctor() -> u8 {
@@ -186,36 +276,10 @@ fn doctor() -> u8 {
         say(&format!("{} {text}", if ok { "✓" } else { "✗" }));
     };
 
-    let written = project::project_version(&root);
-    let shown = written.as_deref().unwrap_or(project::UNVERSIONED);
-    let unversioned = if written.is_none() {
-        " (no version in zdack.toml counts as it)"
-    } else {
-        ""
-    };
-    match (Version::parse(shown), Version::parse(VERSION)) {
-        (Some(project), Some(binary)) => match project.cmp(&binary) {
-            Ordering::Equal => report(true, format!("version    {shown}, the same as this binary")),
-            Ordering::Less => report(
-                true,
-                format!(
-                    "version    {shown}{unversioned}, older than this binary: run the upgrade skill (/zdack:upgrade) when you want to migrate"
-                ),
-            ),
-            Ordering::Greater => report(
-                false,
-                format!("version    {shown}, newer than this binary ({VERSION}): update zdack and the zdack plugin"),
-            ),
-        },
-        _ => report(
-            false,
-            format!(
-                "version    {} in zdack.toml is not a version (X.Y.Z)",
-                serde_json::Value::from(shown)
-            ),
-        ),
-    }
-
+    let version = version_line(&root);
+    report(version.0, version.1);
+    let mode = mode_line(&root);
+    report(mode.0, mode.1);
     let shell = match project::dev_shell(&root) {
         Ok(shell) => shell,
         Err(e) => {

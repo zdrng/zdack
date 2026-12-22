@@ -158,6 +158,7 @@ def claude_hooks() -> dict:
         "description": "zdack: rules at session start, spec and rule protection, clippy after Rust edits, verify gate before finishing",
         "hooks": {
             "SessionStart": entry("session-start", "startup|resume|clear|compact"),
+            "UserPromptSubmit": entry("prompt"),
             "PreToolUse": entry("pre-tool", "Edit|Write|MultiEdit|Bash"),
             "PostToolUse": entry("post-tool", "Edit|Write|MultiEdit"),
             "Stop": entry("stop"),

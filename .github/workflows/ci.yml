@@ -67,9 +67,15 @@ jobs:
             ~/.cargo/git
             ~/.local/share/pnpm/store
             template/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'template/Cargo.lock', 'template/apps/web/pnpm-lock.yaml') }}
+            cli/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('flake.lock', 'cli/Cargo.lock', 'template/Cargo.lock', 'template/apps/web/pnpm-lock.yaml') }}
           restore-keys: cargo-${{ runner.os }}-
-      # Normal mode: formatting, lints, core purity, the core as a WebAssembly module with zero
+      # verify.sh compares each spec.rs with its approved copy through the zdack command.
+      - name: zdack for verify.sh
+        run: |
+          nix develop -c cargo build --manifest-path cli/Cargo.toml --locked --release
+          echo "$PWD/cli/target/release" >> "$GITHUB_PATH"
+      # Normal mode: the approved specification, formatting, lints, core purity, the core as a WebAssembly module with zero
       # imports (the shell's rustc, lld and wasm-tools), tests, docs, bridge and supply chain
       # (cargo-deny), and the web shell: types, lints, build and browser tests (Node, pnpm,
       # wasm-bindgen-cli and Playwright's browsers come from the dev shell too).

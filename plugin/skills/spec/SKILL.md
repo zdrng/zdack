@@ -1,6 +1,6 @@
 ---
 name: spec
-description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into approved I/P/F/U/N properties, checked for vacuity and outcome coverage, with the questions about what the spec allows answered, then failing (red) checks and a teeth test, before any logic is written.
+description: Use first for any new feature or behaviour change in a zdack project. Turns a feature description into I/P/F/U/N properties (approved by the user, or recorded as assumptions in a draft), checked for vacuity and outcome coverage, with the questions about what the spec allows answered, then failing (red) checks and a teeth test, before any logic is written.
 argument-hint: "[feature description]"
 ---
 
@@ -63,7 +63,9 @@ Green checks show that the code meets the spec; they cannot show that the spec s
 3. **Apply the same lenses to the new sentences**, by hand: what may happen after the new item ends (is deleted, closed, paid)? What does a retry with a key used for something else do? Can the new command be accepted with nothing to do? What can never be undone? Which pairs of requests (two users, or a request and its answer) give a different result in the other order?
 4. **Show the user**, verbatim and together: the sentences, the outcome matrix with its `X…` statements, and every question as a yes/no question in plain words, with its shortest trace ("A complete of a deleted todo, sent with the key of an earlier complete, is accepted as a retry. Intended?"). Each answer goes into `spec.rs`: "not intended" becomes a new property (P/F/U/X); a flow to another user becomes a `D…`; "intended" becomes a note in `spec::INTENDED` (the question's key and the answer in the user's words), after which the catalogue lists it as answered. Never answer a question yourself, and never change behaviour in response to one without the user's answer.
 
-**Wait for approval of the sentences and the answers.** If the user is not reachable, continue but label them "UNREVIEWED SPECIFICATION" in the final report, and list the open questions.
+**Ask once, about behaviour.** The user decides; they do not proofread. New properties that only demand more need no approval: list them. What needs a decision (a changed or removed property, a frame, a `D…`, an `X…`, an `INTENDED` note, the open questions) goes into one message, riskiest first, each as a situation with your suggested answer. Then wait for the answers.
+
+**In a draft** (`zdack spec mode` says `draft`) do not wait. Choose the answer you would have suggested, write each one to `assumptions.md` as you go (the situation, what you chose, its identifier in the spec), and continue. Label the final report "UNREVIEWED SPECIFICATION". `/zdack:promote` puts the assumptions to the user later, all at once. If the user is not reachable outside a draft, stop at what needs a decision and do the rest.
 
 ## 4. Types first
 
@@ -73,7 +75,7 @@ Green checks show that the code meets the spec; they cannot show that the spec s
 
 ## 5. Encode the properties
 
-- Add each property to `spec.rs` as `#[must_use] pub fn … -> Verdict` with its identifier and sentence as doc comment, and add it to the list in `judge_commit`/`judge_step` (writes) or `judge_query` (reads). (The zdack hook asks the user to approve this edit – expected.) The premise is explicit: `Verdict::when(premise, conclusion)`, `Verdict::every(cases)` for "every …" (not applicable without a case), `Verdict::NotApplicable` from an early return; `Verdict::of(conclusion)` only for a property without a premise. Never return `Holds` where the premise does not hold: that hides a vacuous property.
+- Add each property to `spec.rs` as `#[must_use] pub fn … -> Verdict` with its identifier and sentence as doc comment, and add it to the list in `judge_commit`/`judge_step` (writes) or `judge_query` (reads). (The zdack hook lets a new property and its entry through; it refuses what changes an approved item, and says how to ask.) The premise is explicit: `Verdict::when(premise, conclusion)`, `Verdict::every(cases)` for "every …" (not applicable without a case), `Verdict::NotApplicable` from an early return; `Verdict::of(conclusion)` only for a property without a premise. Never return `Holds` where the premise does not hold: that hides a vacuous property.
 - New kinds of input or outcome: a variant of the kind enums (`Command`/`Came`, `Asked`/`Answered` in the server, `Input`/`Reaction` in the app), in its `ALL` list, and every new combination decided in the exhaustive `ruled_out` `match` (`None`: reachable; `Some(X…)`: ruled out, with its sentence). The `match` has no catch-all, so a new variant does not compile until every combination is decided.
 - A new frame rule goes into `FRAMES` too, so an arm the world never reaches is reported as vacuous.
 - Frame properties are arms of `footprint` (its `match` is exhaustive, so the new variant does not compile without one): the rule's identifier and name, and its `Place`s (and effects). Its sentence goes into the list on `changes_only`. A new kind of place (a new state field some step may change) is a new `Place` variant with its line in `changes_only`'s `outside`. Never widen a footprint to make a check green without the user's approval: a wider frame is a weaker spec.
@@ -96,6 +98,6 @@ If the main model check is already green, the new F properties do not demand any
 ## 7. Report
 
 - the approved properties (identifier + sentence, frames, `X…` statements and declassifications included) and which are guaranteed by types
-- the questions asked and the answers, and where each answer went (property, `D…`, `INTENDED`); open questions, if the user was not reachable
+- the questions asked and the answers, and where each answer went (property, `D…`, `INTENDED`); in a draft the assumptions made, with the number of entries in `assumptions.md`
 - what is red and why (the expected failing property)
 - next step: `/zdack:feature`, which ends by running the catalogue again: a question the new code raises goes back to the user

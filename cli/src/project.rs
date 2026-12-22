@@ -51,12 +51,16 @@ static STRING_ARRAY: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// The raw value of `key` in the `[zdack]` table of the project's zdack.toml; None if absent.
-pub fn zdack_entry(root: &Path, key: &str) -> Option<String> {
+/// The text of the project's zdack.toml.
+fn toml_of(root: &Path) -> String {
+    py::read_text(&root.join("zdack.toml").to_string_lossy())
+}
+
+/// The raw value of `key` in the `[zdack]` table of the text of a zdack.toml; None if absent.
+pub fn zdack_entry(text: &str, key: &str) -> Option<String> {
     let entry = regex(&format!(r"^{}[{SPACE}]*=[{SPACE}]*(.*)\z", regex::escape(key)));
-    let text = py::read_text(&root.join("zdack.toml").to_string_lossy());
     let mut table = String::new();
-    for line in py::splitlines(&text) {
+    for line in py::splitlines(text) {
         let stripped = py::strip(line);
         if stripped.starts_with('[') {
             // A table header; `[[array]]` and others never name `zdack`.
@@ -78,7 +82,7 @@ pub fn zdack_entry(root: &Path, key: &str) -> Option<String> {
 
 /// The `version` of the `[zdack]` table in the project's zdack.toml, as written; None if absent.
 pub fn project_version(root: &Path) -> Option<String> {
-    let value = zdack_entry(root, "version")?;
+    let value = zdack_entry(&toml_of(root), "version")?;
     let Some(quoted) = QUOTED.captures(&value) else {
         return Some(value);
     };
@@ -101,7 +105,7 @@ impl std::fmt::Display for DevShellError {
 /// is set but cannot be read is an error, never ignored: running the checks without the shell the
 /// project asked for would report tools as missing, or check with the wrong ones.
 pub fn dev_shell(root: &Path) -> Result<Vec<String>, DevShellError> {
-    let Some(value) = zdack_entry(root, "dev-shell") else {
+    let Some(value) = zdack_entry(&toml_of(root), "dev-shell") else {
         return Ok(Vec::new());
     };
     let Some(items) = STRING_ARRAY.captures(&value).and_then(|c| c.get(1)) else {
