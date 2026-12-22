@@ -34,12 +34,13 @@
 //! directory: some agents expand it, others write a directory named `~`. A `zdack approve` in
 //! text the engine wrote itself (the stop gate's message, fed back as a prompt) never counts.
 
+use crate::baseline::{self, Changes};
 use crate::process::run_captured;
 use crate::project::{self, VERSION, regex};
 use crate::py::{self, SPACE, first, get_truthy, to_str, truthy};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Write};
@@ -102,31 +103,48 @@ const WEB_RULES: [&str; 3] = [
     "apps/web/package.json",
     "apps/web/scripts/bridge.sh",
 ];
-const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig[\w.-]*\.json|(eslint|vite|vitest|playwright)\.config\.|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-)";
+const PROTECTED: &str = r"(?i:spec\.rs|zdack\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|rust-toolchain|mutants\.toml|\.cargo/config|verify\.sh|Cargo\.toml|flake\.nix|flake\.lock|shell\.nix|devbox\.json|devbox\.lock|mise\.toml|\.tool-versions|tsconfig[\w.-]*\.json|(eslint|vite|vitest|playwright)\.config\.|pnpm-workspace\.yaml|package\.json|bridge\.sh|teeth/|zdack-state-|\.zdack)";
+/// Of these the shell never writes one: what a command leaves there cannot be compared.
+const COMPARED: &str = r"(?i:spec\.rs|zdack\.toml|\.zdack)";
 
+/// The whole message, and nothing else: quoting it in a longer text switches nothing.
+static MODE_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(&format!(
+        r"(?i)\A[{SPACE}`]*zdack[{SPACE}]+(draft|promote)[{SPACE}`.!]*\z"
+    ))
+});
 static APPROVE_PHRASE: LazyLock<Regex> = LazyLock::new(|| regex(&format!(r"(?i)\bzdack[{SPACE}]+approve\b")));
-/// Shell commands that WRITE to a protected file. Reading or running them is fine.
-static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    let (s, p) = (SPACE, PROTECTED);
-    // A package manager's options before its subcommand, with the value of those that take one.
-    let o = format!(r"([{s}]+(-C|--dir|--prefix|--cwd|--filter|-F|--workspace|-w)[{s}]+[^-{s}]\S*|[{s}]+-\S+)*");
-    [
+/// Shell commands that write to a file `p` names.
+fn writes_to(p: &str) -> Vec<String> {
+    let s = SPACE;
+    vec![
         format!(r#">>?[{s}]*['"]?[^{s}'";|&]*{p}"#),
         format!(r"\b(sed|perl)\b[^;|&]*[{s}]-i[^;|&]*{p}"),
         format!(r"\b(tee|mv|cp|rm|truncate|install|ln|dd)\b[^;|&]*{p}"),
         format!(r"\bgit[{s}]+(checkout|restore|apply|stash|reset)\b[^;|&]*{p}"),
         format!(r"\b(python3?|node|ruby|bun|deno)\b[^;|&]*{p}[^;|&]*(write|open\(|>)"),
         format!(r"\*\*\* (Add|Update|Delete) File:[^\n]*{p}"),
+    ]
+}
+fn compiled(patterns: &[String]) -> Vec<Regex> {
+    patterns.iter().map(|pattern| regex(pattern)).collect()
+}
+/// Shell commands that WRITE to a protected file. Reading or running them is fine.
+static SHELL_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let s = SPACE;
+    // A package manager's options before its subcommand, with the value of those that take one.
+    let o = format!(r"([{s}]+(-C|--dir|--prefix|--cwd|--filter|-F|--workspace|-w)[{s}]+[^-{s}]\S*|[{s}]+-\S+)*");
+    let mut patterns = writes_to(PROTECTED);
+    patterns.extend([
         // The package managers' documented commands that rewrite package.json, as the subcommand
         // right after the manager and its options (a guard rail, not every alias or spelling).
         format!(r"\b(npm|pnpm|yarn|bun){o}[{s}]+(pkg[{s}]+(set|delete)|add|remove|rm|uninstall|update|upgrade|link|unlink)([{s};&|)]|\z)"),
         // npm's and bun's install with a package (a bare install only follows the lockfile).
         format!(r"\b(npm|bun){o}[{s}]+(install|i)([{s}]+-\S+)*[{s}]+[^-{s};&|<>]"),
-    ]
-    .iter()
-    .map(|pattern| regex(pattern))
-    .collect()
+    ]);
+    compiled(&patterns)
 });
+static COMPARED_WRITES: LazyLock<Vec<Regex>> = LazyLock::new(|| compiled(&writes_to(COMPARED)));
 static RUST_FILE: LazyLock<Regex> = LazyLock::new(|| regex(r"(\.rs|/Cargo\.toml|^Cargo\.toml)\n?\z"));
 static PATCH_HEADER: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* (Add|Update|Delete) File: (.+)\z"));
 static PATCH_MOVE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\*\*\* Move to: (.+)\z"));
@@ -769,12 +787,87 @@ fn rule_outside(root: &Path, written: &Path, target: &Path, names: &[String; 2])
         && parents.iter().flatten().any(|parent| holds_project(parent))
 }
 
-/// What this call would change that needs approval, and whether it is forbidden outright.
+/// What a call would change.
+#[derive(Default)]
+struct Violations {
+    /// Rule files, and a spec nothing is approved of yet: the user approves the edit.
+    targets: Vec<String>,
+    /// Approved spec items: `spec.rs` → item → its new source. The user approves the items.
+    spec: BTreeMap<String, Changes>,
+    /// The same, in words.
+    changes: Vec<String>,
+    /// Refused outright, with the reason: no approval lets it through.
+    refused: Option<String>,
+}
+
+impl Violations {
+    fn refuse(reason: String) -> Self {
+        Self {
+            refused: Some(reason),
+            ..Self::default()
+        }
+    }
+}
+
+fn managed(what: &str) -> Violations {
+    Violations::refuse(format!(
+        "zdack: {what} is managed by the zdack hooks and must not be changed by the agent."
+    ))
+}
+
+/// Judges a call that leaves `change.after` in the `spec.rs` at `rel`.
+fn judge_spec(root: &Path, rel: &str, change: &FileChange, draft: bool, into: &mut Violations) {
+    if !baseline::exists(root) {
+        if !draft {
+            into.targets.push(format!("the SPECIFICATION ({rel})"));
+        }
+        return;
+    }
+    if change.after.is_none() && !change.deleted {
+        into.refused = Some(format!(
+            "zdack: NOT applied. What this call leaves in {rel} is not known, so it cannot be compared with \
+             what the user approved. Read the file again, then change it with the edit or write tool."
+        ));
+        return;
+    }
+    let after = if change.deleted { None } else { change.after.as_deref() };
+    let report = match baseline::judge(root, rel, after, draft) {
+        Ok(report) => report,
+        Err(e) => {
+            into.refused = Some(format!(
+                "zdack: NOT applied. The spec must stay readable, so that it can be compared with what the \
+                 user approved: {e}. Make the edit so that the whole file parses."
+            ));
+            return;
+        }
+    };
+    // What is already so on disk is not this call's doing: after an approval of several items
+    // the agent applies them one by one.
+    let path = root.join(rel);
+    let before = path
+        .is_file()
+        .then(|| baseline::judge(root, rel, Some(&py::read_text(&path.to_string_lossy())), draft))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    for finding in report.findings {
+        if before.findings.contains(&finding) {
+            continue;
+        }
+        into.changes.push(format!("{finding} [{rel}]"));
+        into.spec
+            .entry(rel.into())
+            .or_default()
+            .insert(finding.key, finding.source);
+    }
+}
+
+/// What this call would change that needs approval, and whether it is refused outright.
 ///
 /// A file counts by its name as written and by the name of what it resolves to (a symbolic link
 /// to spec.rs is the spec), compared as a case-insensitive file system compares them.
-fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failure> {
-    let mut found = Vec::new();
+fn violations(root: &Path, action: &Action) -> Result<Violations, Failure> {
+    let mut found = Violations::default();
+    let draft = baseline::is_draft(root);
     for change in &action.files {
         let target = resolved(&change.path)?;
         let written = py::path_name(&change.path);
@@ -784,24 +877,36 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
         ];
         let named = |name: &str| both.iter().any(|n| n == name);
         if both.iter().any(|n| n.starts_with(STATE_PREFIX)) {
-            return Ok((vec![format!("zdack's own state ({written})")], true));
+            return Ok(managed(&format!("zdack's own state ({written})")));
         }
         let Some(rel) = relative(root, &target)? else {
             if rule_outside(root, Path::new(&change.path), &target, &both) {
-                found.push(format!("a RULE file outside the project ({})", target.display()));
+                found
+                    .targets
+                    .push(format!("a RULE file outside the project ({})", target.display()));
             }
             continue;
         };
         let lower = folded(&rel);
         let parent_parts = lower.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if lower == baseline::DIR || lower.starts_with(".zdack/") {
+            return Ok(managed(&format!("the approved spec ({rel})")));
+        }
         if named("spec.rs") {
-            found.push(format!("the SPECIFICATION ({rel})"));
+            judge_spec(root, &rel, change, draft.clone()?, &mut found);
+        } else if lower == "zdack.toml" && !keeps_mode(root, change) {
+            return Ok(Violations::refuse(
+                "zdack: NOT applied. Only the user switches the mode (`mode` in zdack.toml), with the message \
+                 `zdack draft` or `zdack promote`; no approval covers it. Any other change to zdack.toml: use the \
+                 edit tool and leave `mode` as it is."
+                    .into(),
+            ));
         } else if lower == VERIFY_SCRIPT
             || WEB_RULES.contains(&lower.as_str())
             || both.iter().any(|name| rule_name(name))
             || parent_parts.split('/').any(|part| RULE_DIRS.contains(&part))
         {
-            found.push(format!("a RULE file ({rel})"));
+            found.targets.push(format!("a RULE file ({rel})"));
         } else if named("cargo.toml") {
             let is_new = !Path::new(&change.path).exists();
             let before = checked_section(&py::read_text(&change.path));
@@ -813,7 +918,9 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
                 continue; // a new crate that inherits the workspace lints
             }
             if is_new || after.as_ref() != Some(&before) {
-                found.push(format!("a RULE file ({rel}: what it builds, tests or lints)"));
+                found
+                    .targets
+                    .push(format!("a RULE file ({rel}: what it builds, tests or lints)"));
             }
         }
     }
@@ -821,16 +928,54 @@ fn violations(root: &Path, action: &Action) -> Result<(Vec<String>, bool), Failu
         // `(?i)` folds `ſ` and the Kelvin sign, but not `ß` or the ligatures.
         let command = ascii_folded(command);
         if ENGINE_RUN.is_match(&command) {
-            return Ok((vec!["zdack's own state (through `zdack hook`)".into()], true));
+            return Ok(managed("zdack's own state (through `zdack hook`)"));
         }
         if SHELL_WRITES.iter().any(|pattern| pattern.is_match(&command)) {
             if command.to_lowercase().contains(STATE_PREFIX) {
-                return Ok((vec!["zdack's own state".into()], true));
+                return Ok(managed("zdack's own state"));
             }
-            found.push("a protected file (spec.rs, a rule file or Cargo.toml) through the shell".into());
+            if COMPARED_WRITES.iter().any(|pattern| pattern.is_match(&command)) && baseline::exists(root) {
+                return Ok(Violations::refuse(
+                    "zdack: NOT run. The shell never writes spec.rs, zdack.toml or .zdack/: what it leaves there \
+                     cannot be compared with what the user approved. Use the edit or write tool."
+                        .into(),
+                ));
+            }
+            // Nothing is approved in a new draft: its spec is the agent's to write.
+            let others = regex(r"(?i)spec\.rs").replace_all(&command, "");
+            if draft.clone()? && !SHELL_WRITES.iter().any(|pattern| pattern.is_match(&others)) {
+                return Ok(found);
+            }
+            found
+                .targets
+                .push("a protected file (spec.rs, a rule file or Cargo.toml) through the shell".into());
         }
     }
-    Ok((found, false))
+    Ok(found)
+}
+
+/// Whether a call leaves `mode` in zdack.toml as it is.
+fn keeps_mode(root: &Path, change: &FileChange) -> bool {
+    let before = py::read_text(&root.join("zdack.toml").to_string_lossy());
+    !change.deleted
+        && change
+            .after
+            .as_deref()
+            .is_some_and(|after| baseline::mode_entry(after) == baseline::mode_entry(&before))
+}
+
+/// What the agent is told when a call would change approved spec items.
+fn spec_reason(changes: &[String]) -> String {
+    format!(
+        "zdack: NOT applied. The user approved this part of the spec as it is, and this would change it:\n  {}\n\
+         zdack remembers exactly these items. Collect every such change first (try each edit once), then \
+         ask once. Show the user behaviour, never a diff of spec.rs: for each change a concrete situation, \
+         what happens today, what would happen, the shortest trace if there is one, and your suggestion. If they \
+         agree they reply `zdack approve`; end your turn and wait. Then apply exactly these items. A new \
+         property needs no question: a new function and its entry in the judge_* list, with everything it \
+         needs named by its full path or imported inside the function.",
+        changes.join("\n  ")
+    )
 }
 
 fn ask_reason(targets: &[String]) -> String {
@@ -868,15 +1013,83 @@ fn session_start(hook: &Hook) -> Result<Reply, Failure> {
     if let Some(hint) = project::version_hint(hook.harness, &root) {
         text = format!("{text}\n\n{hint}");
     }
+    match baseline::is_draft(&root) {
+        Ok(true) => text = format!("{text}\n\n{DRAFT_RULES}"),
+        Ok(false) => {}
+        Err(e) => text = format!("{text}\n\nzdack: {e}: tell the user."),
+    }
     Ok(out_context(hook, &text, "SessionStart"))
 }
 
+/// Something only the user's own message does; the user sees what, where the agent can show it.
+fn out_done(hook: &Hook, shown: &str, told: &str) -> Reply {
+    let event = if hook.harness == "gemini" {
+        "BeforeAgent"
+    } else {
+        "UserPromptSubmit"
+    };
+    match hook.harness {
+        "claude" | "codex" | "gemini" => {
+            let mut answer = hook_specific(event, json!({"additionalContext": told}));
+            if let Value::Object(answer) = &mut answer {
+                answer.insert("systemMessage".into(), shown.into());
+            }
+            Reply::json(&answer)
+        }
+        _ => out_context(hook, &format!("{told}\nTell the user: {shown}"), event),
+    }
+}
+
+fn switch_mode(hook: &Hook, root: &Path, to: &str) -> Reply {
+    let failed = |e: String| {
+        out_done(
+            hook,
+            &format!("zdack: `zdack {to}` changed nothing: {e}."),
+            &format!("zdack: the user sent `zdack {to}`, but it failed and changed nothing: {e}."),
+        )
+    };
+    if to == "draft" {
+        return match baseline::start_draft(root) {
+            Err(e) => failed(e),
+            Ok(()) => out_done(
+                hook,
+                "zdack: this project is a draft now. What you approved before stays protected.",
+                &format!("zdack: the user made this project a draft. {DRAFT_RULES}"),
+            ),
+        };
+    }
+    match baseline::promote(root) {
+        Err(e) => failed(e),
+        Ok(specs) => out_done(
+            hook,
+            &format!(
+                "zdack: approved as it is now: {}. The project is in normal mode.",
+                specs.join(", ")
+            ),
+            "zdack: the user approved the whole specification as it is now, and the project is in normal \
+             mode. Run scripts/verify.sh --full and report the result. Reports no longer say \
+             UNREVIEWED SPECIFICATION.",
+        ),
+    }
+}
+
+/// What holds in a draft, for the agent.
+const DRAFT_RULES: &str = "DRAFT: new spec content needs no approval; record every assumption you make in \
+    assumptions.md (the situation, what you chose, its identifier in the spec). What the user approved \
+    stays protected, as do the rule files. Every report starts with UNREVIEWED SPECIFICATION. \
+    A draft is never released: scripts/verify.sh --full and CI fail until the user reviews it (the promote skill).";
+
 fn prompt(hook: &Hook) -> Result<Reply, Failure> {
-    let root = hook.root()?;
+    let Some(root) = hook.root()? else {
+        return Ok(Reply::default());
+    };
     let text = get_truthy(&hook.data, &["prompt", "text"])
         .map(to_str)
         .unwrap_or_default();
-    if root.is_none() || !APPROVE_PHRASE.is_match(&text) {
+    if let Some(to) = MODE_PHRASE.captures(&text).and_then(|c| c.get(1)) {
+        return Ok(switch_mode(hook, &root, &to.as_str().to_lowercase()));
+    }
+    if !APPROVE_PHRASE.is_match(&text) {
         return Ok(Reply::default());
     }
     let mut state = State::load(&hook.session)?;
@@ -886,19 +1099,58 @@ fn prompt(hook: &Hook) -> Result<Reply, Failure> {
     if py::strip(&text).starts_with("zdack:") || continued.is_some_and(|c| !c.is_empty() && text.contains(c)) {
         return Ok(Reply::default());
     }
-    let until = serde_json::Number::from_f64(now() + APPROVAL_SECONDS).map_or(Value::Null, Value::Number);
-    state.set("approved_until", until);
+    let spec = state.take("pending_spec");
+    let rules = state.take("pending_rules").is_some();
     state.take("pending");
+    // The items the user was asked about, and nothing else, become what is approved. They are
+    // remembered per project: a session can visit more than one.
+    let mut approved = Vec::new();
+    if let Some(Value::Object(projects)) = &spec
+        && let Some(items) = projects.get(&*root.to_string_lossy())
+    {
+        let items: BTreeMap<String, Changes> =
+            serde_json::from_value(items.clone()).map_err(|e| format!("the pending spec change: {e}"))?;
+        for (rel, changes) in &items {
+            baseline::approve(&root, rel, changes)?;
+            approved.extend(changes.keys().map(|key| {
+                if key.is_empty() {
+                    format!("the whole file {rel}")
+                } else {
+                    format!("{key} [{rel}]")
+                }
+            }));
+        }
+    }
+    if rules || approved.is_empty() {
+        let until = serde_json::Number::from_f64(now() + APPROVAL_SECONDS).map_or(Value::Null, Value::Number);
+        state.set("approved_until", until);
+    }
     state.save()?;
-    Ok(out_context(
+    if approved.is_empty() {
+        return Ok(out_context(
+            hook,
+            "zdack: the user approved the spec or rule change you proposed. Apply exactly the change \
+             you described, nothing more. The approval ends with this turn.",
+            if hook.harness == "gemini" {
+                "BeforeAgent"
+            } else {
+                "UserPromptSubmit"
+            },
+        ));
+    }
+    let list = approved.join(", ");
+    Ok(out_done(
         hook,
-        "zdack: the user approved the spec or rule change you proposed. Apply exactly the change \
-         you described, nothing more. The approval ends with this turn.",
-        if hook.harness == "gemini" {
-            "BeforeAgent"
-        } else {
-            "UserPromptSubmit"
-        },
+        &format!("zdack: approved: {list}."),
+        &format!(
+            "zdack: the user approved these spec items exactly as you proposed them: {list}. Apply them now, \
+             unchanged; any other version of them asks again.{}",
+            if rules {
+                " The rule change you proposed is approved too, for this turn."
+            } else {
+                ""
+            }
+        ),
     ))
 }
 
@@ -912,26 +1164,50 @@ fn pre_tool(hook: &Hook) -> Result<Reply, Failure> {
     let Some(action) = action_of(hook)? else {
         return Ok(Reply::default());
     };
-    let (targets, forbidden) = violations(&root, &action)?;
-    if let (true, Some(target)) = (forbidden, targets.first()) {
-        return Ok(out_deny(
-            hook.harness,
-            &format!("zdack: {target} is managed by the zdack hooks and must not be changed by the agent."),
-        ));
+    let found = violations(&root, &action)?;
+    if let Some(reason) = &found.refused {
+        return Ok(out_deny(hook.harness, reason));
     }
-    if targets.is_empty() {
-        return Ok(Reply::default());
-    }
-    if ASKS_NATIVELY.contains(&hook.harness) {
-        return Ok(out_ask(&ask_reason(&targets)));
+    if found.changes.is_empty() {
+        if found.targets.is_empty() {
+            return Ok(Reply::default());
+        }
+        if ASKS_NATIVELY.contains(&hook.harness) {
+            return Ok(out_ask(&ask_reason(&found.targets)));
+        }
     }
     let mut state = State::load(&hook.session)?;
-    if state.approved() {
+    if found.changes.is_empty() && state.approved() {
         return Ok(Reply::default());
     }
     state.set("pending", Value::Bool(true));
+    if !found.targets.is_empty() {
+        state.set("pending_rules", Value::Bool(true));
+    }
+    if found.changes.is_empty() {
+        state.save()?;
+        return Ok(out_deny(hook.harness, &approval_reason(&found.targets)));
+    }
+    let mut projects = match state.take("pending_spec") {
+        Some(Value::Object(projects)) => projects,
+        _ => Map::new(),
+    };
+    let key = root.to_string_lossy().into_owned();
+    let mut items: BTreeMap<String, Changes> = projects
+        .get(&key)
+        .and_then(|items| serde_json::from_value(items.clone()).ok())
+        .unwrap_or_default();
+    for (rel, changes) in found.spec {
+        items.entry(rel).or_default().extend(changes);
+    }
+    projects.insert(key, serde_json::to_value(items).map_err(|e| e.to_string())?);
+    state.set("pending_spec", Value::Object(projects));
     state.save()?;
-    Ok(out_deny(hook.harness, &approval_reason(&targets)))
+    let mut reason = spec_reason(&found.changes);
+    if !found.targets.is_empty() {
+        reason = format!("{reason}\n{}", approval_reason(&found.targets));
+    }
+    Ok(out_deny(hook.harness, &reason))
 }
 
 /// The package of the nearest Cargo.toml above `file`, up to the project root.
@@ -1169,7 +1445,9 @@ fn stop(hook: &Hook) -> Result<Reply, Failure> {
     };
 
     if ok {
-        state.set("green", Value::String(fp));
+        // New properties join the approved spec; the gate's own files are part of the fingerprint.
+        baseline::lock_new(&root)?;
+        state.set("green", Value::String(fingerprint(&root)));
         state.set("blocks", Value::from(0));
         state.save()?;
         return Ok(Reply::default());
@@ -1341,6 +1619,7 @@ mod tests {
     fn every_pattern_compiles() {
         for pattern in [
             &APPROVE_PHRASE,
+            &MODE_PHRASE,
             &RUST_FILE,
             &PATCH_HEADER,
             &PATCH_MOVE,

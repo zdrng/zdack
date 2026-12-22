@@ -68,8 +68,7 @@ class Commands(unittest.TestCase):
         for agent, commands in posix_commands().items():
             events = [re.search(rf"zdack hook --expect-version {re.escape(VERSION)} {agent} (\S+);", c) for c in commands]
             self.assertTrue(all(events), f"{agent}: {commands}")
-            expected = [e for e in EVENTS if not (agent == "claude" and e == "prompt")]  # Claude Code asks natively
-            self.assertEqual(sorted(m.group(1) for m in events), sorted(expected), agent)
+            self.assertEqual(sorted(m.group(1) for m in events), sorted(EVENTS), agent)
         for command in json_commands("plugin/hooks/copilot-hooks.json", "powershell"):
             self.assertIn(f"zdack hook --expect-version {VERSION} copilot ", command)
             self.assertIn("exit 2", command)
@@ -107,6 +106,9 @@ class Shell(unittest.TestCase):
         """Mistral Vibe runs hooks in the plugin's directory: the payload's cwd names the project."""
         outside = self.tmp / "plugin-dir"
         outside.mkdir()
+        # The tools the command uses, and no zdack (NixOS has none of them in /usr/bin).
+        for name in ("cat", "grep", "sed"):
+            (self.bin / name).symlink_to(shutil.which(name))
         payloads = [
             json.dumps({"cwd": str(self.cwd)}),
             # Another "cwd" later in the payload (a tool's argument) does not hide the session's.
@@ -116,7 +118,7 @@ class Shell(unittest.TestCase):
             for command in commands:
                 for payload in payloads:
                     result = subprocess.run([SH, "-c", command], input=payload, capture_output=True, text=True,
-                                            env={**os.environ, "PATH": "/usr/bin:/bin", "PWD": str(outside)},
+                                            env={**os.environ, "PATH": str(self.bin), "PWD": str(outside)},
                                             cwd=outside, check=False, timeout=30)
                     self.assertEqual(result.returncode, fail_code(agent, event_of(command)), f"{agent}: {payload}")
                     self.assertIn("zdack is not installed", result.stderr)

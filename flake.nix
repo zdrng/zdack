@@ -22,13 +22,16 @@
           zdack = pkgs.rustPlatform.buildRustPackage {
             pname = "zdack";
             version = (builtins.fromJSON (builtins.readFile ./zdack.json)).version;
-            # The crate embeds rules.md and checks its version against zdack.json.
+            # The crate embeds rules.md and checks its version against zdack.json; its tests compare
+            # the template's specs.
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [
                 ./cli
                 ./rules.md
                 ./zdack.json
+                ./template/crates/server-core/src/spec.rs
+                ./template/crates/app-core/src/spec.rs
               ];
             };
             buildAndTestSubdir = "cli";

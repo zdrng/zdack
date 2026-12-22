@@ -21,7 +21,8 @@ If not given in the arguments, ask once:
 
 ## 2. Copy
 
-- Copy the template into the target directory, excluding `target/` and `mutants.out*`.
+- Copy the template into the target directory, excluding `target/`, `mutants.out*`, `.zdack/` (what was approved there is the template's todo app, not the user's specification) and `zdack.toml`, which comes last.
+- **New projects start as a draft.** Nothing in them is approved by the user yet, so there is nothing to protect and no reason to ask about every edit. Write `zdack.toml` as the last file of this step, with `mode = "draft"` in its `[zdack]` table and the changes below: from that moment the hooks are active and only the user switches the mode. If the user wants to approve the specification from the start, leave `mode` out; their message `zdack promote` then records what the template's `spec.rs` files say. Add an `assumptions.md` with one line saying what it is for.
 - Remove what was not chosen:
   - no server → delete `crates/server-core`, `crates/server-shell`
   - no app → delete `crates/app-core`, `crates/bindings`, `crates/bindgen`, `apps/`
@@ -40,10 +41,11 @@ If stripping to a skeleton: reduce `spec.rs` files to the header comment, an emp
 
 ## 3. Verify
 
-Run `scripts/verify.sh`. It must be green before the first line of business logic. If a tool is missing, name it and leave the installing to the user: the zdack README, "Requirements" (https://github.com/zdrng/zdack#requirements), lists what each mode needs, and `zdack doctor` shows what is there.
+Run `scripts/verify.sh`. In a draft it ends with "UNREVIEWED SPECIFICATION", which is expected. It must be green before the first line of business logic. If a tool is missing, name it and leave the installing to the user: the zdack README, "Requirements" (https://github.com/zdrng/zdack#requirements), lists what each mode needs, and `zdack doctor` shows what is there.
 
 ## 4. Report
 
 - the layout created and what each crate is for (one line each)
 - tool status
+- that the project is a draft: what that means (no approvals while drafting, not releasable), and that `/zdack:promote` ends it with one review
 - next step: describe the first feature with `/zdack:spec`

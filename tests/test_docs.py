@@ -21,7 +21,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 def rust_strings(source: str, const: str) -> list[str]:
     """The string literals of `const <const>: … = …;` in a Rust source."""
-    match = re.search(rf"^const {const}\b[^=]*=(.*?);$", source, re.M | re.S)
+    match = re.search(rf"^(?:pub )?const {const}\b[^=]*=(.*?);$", source, re.M | re.S)
     if match is None:
         raise AssertionError(f"const {const} not found")
     return re.findall(r'"([^"]*)"', match.group(1))
@@ -53,6 +53,8 @@ class ProtectedFiles(unittest.TestCase):
         names += [stem + "*" for stem in rust_strings(HOOK, "RULE_STEMS")] + ["tsconfig*.json"]
         # The files `violations` treats by name: the spec, and Cargo.toml's lint sections.
         names += re.findall(r'\bnamed\("([^"]+)"\)', HOOK)
+        # The approved copies: refused outright, whatever the user says to the agent.
+        names += rust_strings((ROOT / "cli/src/baseline.rs").read_text(), "DIR")
         self.engine = {n.lower() for n in names} | set(self.dirs)
         self.listed = {n.lower() for n in re.findall(r"`([^`]+)`", bullet(SKILL, "Protected files:"))}
 

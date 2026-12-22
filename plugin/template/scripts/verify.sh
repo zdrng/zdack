@@ -9,6 +9,13 @@
 #   scripts/verify.sh --mutants [cargo-mutants arguments, e.g. --in-diff FILE]
 #                               only the mutation-testing step (/zdack:gaps); the gate is --full
 #
+# Every mode first compares each spec.rs with the copy the user approved (.zdack/approved), as the
+# hooks do: `zdack spec check`, so the zdack command must be on the PATH, in CI too.
+#
+# In a draft (mode = "draft" in zdack.toml) the specification is not reviewed: Kani, mutation
+# testing and noninterference are left out, except with --full, which runs everything and then
+# fails with exit code 3. With CI set, a draft fails at once. A draft is never released.
+#
 # Core crates and their allowed dependencies come from zdack.toml.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -28,6 +35,17 @@ ALLOWED_DEPS="$(toml_array allowed-deps) $CORE_CRATES"
 step() { printf '\n\033[1m▶ %s\033[0m\n' "$1"; }
 fail() { printf '\033[31m✗ %s\033[0m\n' "$1"; exit 1; }
 need() { cargo "$1" --version >/dev/null 2>&1 || fail "cargo-$1 missing: $2"; }
+
+command -v zdack >/dev/null 2>&1 \
+  || fail "zdack is not on the PATH: this script compares the spec with what the user approved through it (https://github.com/zdrng/zdack#install)"
+PROJECT_MODE=$(zdack spec mode) || fail "zdack cannot tell this project's mode (above), or is older than 0.5.0"
+DRAFT=""
+if [[ "$PROJECT_MODE" == draft ]]; then
+  DRAFT=1
+  printf '\033[33mDRAFT – UNREVIEWED SPECIFICATION\033[0m\n'
+  [[ -z "${CI:-}" || "$CI" == false ]] \
+    || fail "a draft never passes CI: review the specification (/zdack:promote), then send \`zdack promote\`"
+fi
 
 # ── Mutation testing (--full and --mutants) ──
 # A mutant is a small change cargo-mutants makes to a core crate: a condition flipped, an operator
@@ -211,6 +229,21 @@ if [[ "$MODE" == "--mutants" ]]; then
   exit 0
 fi
 
+step "The specification is what the user approved"
+# Teeth: an approved property that lost its force through one added line must be reported.
+teeth=$(mktemp -d)
+mkdir -p "$teeth/.zdack/approved/src" "$teeth/src"
+echo '[zdack]' >"$teeth/zdack.toml"
+echo 'pub fn p1(ok: bool) -> Verdict { Verdict::of(ok) }' | tee "$teeth/src/spec.rs" >"$teeth/.zdack/approved/src/spec.rs"
+(cd "$teeth" && zdack spec check >/dev/null) \
+  || fail "zdack spec check rejects a spec that equals its approved copy; it cannot be trusted"
+echo 'pub fn p1(ok: bool) -> Verdict { if !ok { return Verdict::NotApplicable; } Verdict::of(ok) }' >"$teeth/src/spec.rs"
+! (cd "$teeth" && zdack spec check >"$teeth/log") && grep -q 'changed: fn p1$' "$teeth/log" \
+  || fail "zdack spec check did not report a planted early return in an approved property; it cannot be trusted"
+rm -rf "$teeth"
+echo "  ✓ teeth: an early return planted in an approved property is reported"
+zdack spec check || fail "the specification is not what the user approved (above)"
+
 step "Formatting"
 cargo fmt --all --check
 
@@ -338,7 +371,14 @@ EOF
 fi
 
 step "Tests: unit, property, model checking, spec teeth, compile-fail"
-cargo test --workspace --release
+# The noninterference checks compare every pair of runs, the slowest part of the suite.
+SKIPS=()
+if [[ -n "$DRAFT" && "$MODE" != "--full" ]]; then
+  for t in what_one_user_is_told_never_depends_on_anothers_data what_others_do_in_between_never_shows \
+           noninterference_has_teeth d1_is_the_only_flow_and_it_is_real; do SKIPS+=(--skip "$t"); done
+  echo "  (draft: noninterference is not checked)"
+fi
+cargo test --workspace --release -- ${SKIPS[@]+"${SKIPS[@]}"}
 
 # ── Web shell (apps/web; references/shell-web.md) ──
 # The TypeScript shell compiles against the declarations generated from the bridge, so a protocol
@@ -397,7 +437,7 @@ PY
   echo "  ✓ types, lints, and the rules' teeth"
 fi
 
-[[ "$MODE" == "--quick" ]] && { printf '\n\033[32m✓ Quick checks green.\033[0m\n'; exit 0; }
+[[ "$MODE" == "--quick" ]] && { printf '\n\033[32m✓ Quick checks green.\033[0m%s\n' "${DRAFT:+ UNREVIEWED SPECIFICATION (draft).}"; exit 0; }
 
 step "Documentation"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
@@ -430,7 +470,9 @@ cargo deny check
 step "Symbolic proofs (Kani)"
 # Three outcomes, never a silent pass: Kani missing (skipped, an error with --full),
 # Kani present but unable to run (an error), Kani ran (harness counts per crate).
-if ! cargo kani --version >/dev/null 2>&1; then
+if [[ -n "$DRAFT" && "$MODE" != "--full" ]]; then
+  echo "  (draft: skipped; nothing is symbolically proven)"
+elif ! cargo kani --version >/dev/null 2>&1; then
   [[ "$MODE" == "--full" ]] && fail "Kani missing: cargo install --locked kani-verifier && cargo kani setup"
   echo "  (skipped – Kani not installed; nothing is symbolically proven; mandatory with --full)"
 else
@@ -461,5 +503,14 @@ else
 fi
 
 [[ "$MODE" == "--full" ]] && mutation_testing
+
+if [[ -n "$DRAFT" ]]; then
+  if [[ "$MODE" == "--full" ]]; then
+    printf '\n\033[31m✗ Every check passed, but this is a draft: UNREVIEWED SPECIFICATION. It is not releasable until the user reviews it (/zdack:promote).\033[0m\n'
+    exit 3
+  fi
+  printf '\n\033[33m✓ Draft checks green – UNREVIEWED SPECIFICATION. Not checked: noninterference, Kani, mutation testing.\033[0m\n'
+  exit 0
+fi
 
 printf '\n\033[32m✓ All green.\033[0m\n'

@@ -14,11 +14,14 @@ A red mutation step (`--full`, or alone with `--mutants`) is a gap in the spec, 
 
 | Step | Typical cause | Correct fix | Forbidden fix |
 |---|---|---|---|
+| Approved specification | `changed:` or `removed:` with an item: `spec.rs` is weaker than what the user approved | restore the item; if the change is meant, make it with the edit tool and ask the user as the hook says | editing `.zdack/approved`, moving the item elsewhere |
+| Approved specification | nothing is approved yet | the user reviews the spec and sends `zdack promote` | creating the copies yourself |
+| Draft | exit code 3 after `--full`, or a draft in CI | expected: a draft is not releasable. `/zdack:promote` | removing `mode` from `zdack.toml`, unsetting `CI` |
 | Formatting | unformatted code | `cargo fmt --all` | – |
 | Lints | `unwrap`, indexing, `as`, arithmetic, wildcard match, `#[allow]` | change the code: `?`, `get()`, `TryFrom`, `checked_*`, explicit arms, `#[expect(.., reason)]` only if truly justified | relaxing a lint, adding `#[allow]` |
 | Core purity | `std` use or a new dependency in a core crate | move I/O to the shell, pass data in; or ask the user to approve the dependency in `zdack.toml` | removing `no_std` |
 | Core imports nothing | an import listed (a core crate or an allowed dependency reaches the outside), "can't find crate for `std`", "undefined symbol", or a core crate missing from `crates/core-probe` | pass the value into the core as data or return the request as an effect; drop or replace the dependency (ask the user: `allowed-deps` is theirs); add the crate and calls to its entry points to the probe; a missing `wasm-tools`, `wasm32v1-none` target or `lld` is a tool problem (`nix develop` provides them) | removing the step or the probe, deleting a probe export to hide an import, a skip |
-| Model check | a property is violated | read the shortest trace and the property name; fix the logic | changing `spec.rs` without approval |
+| Model check | a property is violated | read the shortest trace and the property name; fix the logic | changing an approved property |
 | Spec teeth | a broken implementation passes | the spec is too weak: propose a stronger property to the user | deleting the broken implementation |
 | Vacuity | `VACUOUS SPECIFICATION`: a property never applied (its premise never held), e.g. `P5 deleted_stays_deleted` in a world without deletes | the property was never checked. Extend the world until its premise holds: add the missing input to `all_requests()`/`all_events()`, raise the depth, or add a start (a boundary state). If its premise can never hold, the property is wrong: tell the user and propose a fix (spec change) | deleting the property, returning `Holds` where the premise does not hold, removing a name from `FRAMES` |
 | Outcome coverage | `NOT REACHED`: an input kind × outcome kind that the world never reaches and the spec does not rule out | extend the world (an input, depth, a start such as the template's `boundary_start()`); if it cannot happen by design, propose an `X…` statement in `ruled_out` saying why, in plain words (spec change, approval) | ruling an outcome out to get green without the user's approval, shrinking `ALL` |
@@ -45,6 +48,7 @@ Open questions in the catalogue (`cargo test --release -p <core> catalogue -- --
 
 ## Report
 
+- in a draft, first of all: **UNREVIEWED SPECIFICATION**
 - green or red, per step
 - what each relevant property is: **guaranteed by types / exhaustively checked (bounded) / symbolically proven / tested**
 - with `--full`: mutants per core crate (caught, rejected by the compiler, missed, timeouts, reviewed equivalences); every surviving one is a gap for `/zdack:gaps`, never "tested"

@@ -2,7 +2,7 @@
 
 **Correct by construction, for software written by AI.**
 
-zdack makes an AI coding agent build applications whose rules are enforced by the Rust compiler, an exhaustive model checker and a symbolic prover, instead of by code review. You read the specification. The machines check the code against it.
+zdack makes an AI coding agent build applications whose rules are enforced by the Rust compiler, an exhaustive model checker and a symbolic prover, instead of by code review. You decide what it should do. The machines check the code against that.
 
 Prompt-only rule sets can be ignored by an agent. zdack's rules cannot: the core cannot do I/O because it is `no_std` (and compiled to WebAssembly it imports nothing, which `verify.sh` checks), a guest cannot create a todo because the type does not exist, and the agent cannot finish while the checks are red because a hook refuses.
 
@@ -89,8 +89,9 @@ You install these and put them on the PATH (or in the project's dev shell); zdac
 | Step | Claude Code, Copilot CLI, Gemini CLI, Vibe | OpenCode | Codex |
 |---|---|---|---|
 | Create a project from the template, green from the first minute | `/zdack:new [dir] [shells]` | `/zdack-new` | skill `new` |
-| Specification first: I/P/F/U/N properties you approve, the catalogue's questions answered, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
+| Specification first: I/P/F/U/N properties, one round of questions about behaviour, types, red checks, teeth test | `/zdack:spec [feature]` | `/zdack-spec` | skill `spec` |
 | Turn the red checks green: core, then shell, then bridge. Never touches the spec | `/zdack:feature [feature]` | `/zdack-feature` | skill `feature` |
+| End a draft: the full checks, then one page of the assumptions made, riskiest first, as situations with a suggested answer; your answers become the approved specification | `/zdack:promote` | `/zdack-promote` | skill `promote` |
 | Run the Definition of Done and fix causes, never symptoms | `/zdack:verify [--quick\|--full]` | `/zdack-verify` | skill `verify` |
 | Find behaviour the spec does not pin down: mutation testing of the core, every surviving mutant becomes a property you approve or a justified equivalence | `/zdack:gaps [--in-diff base]` | `/zdack-gaps` | skill `gaps` |
 | Turn a production log line into a core test, replayed with the build that wrote it; the verdict says code bug, missing property or not a bug | `/zdack:incident <log> [line \| what happened]` | `/zdack-incident` | skill `incident` |
@@ -106,7 +107,7 @@ All hooks are silent outside repositories with a `zdack.toml`.
 | Hook | Effect |
 |---|---|
 | Session start | Injects the compact rule set, and one line when the project's zdack version differs from the installed one (older: run `/zdack:upgrade`; newer: update zdack) |
-| Spec protection | Any edit to a `spec.rs` needs your approval, including edits through shell commands and patches |
+| Spec protection | Nothing you approved in a `spec.rs` changes or disappears without your approval. A new property that leaves everything approved as it was needs none |
 | Rule protection | Edits to the rule files need your approval: `zdack.toml`, the Rust tools' configuration, the dev shell's definition, `scripts/verify.sh`, the lint/profile sections of any `Cargo.toml`, and a web shell's compiler, lint, page and browser-test settings. The full list is in the `zdack` skill (`skills/zdack/SKILL.md`, "The zdack hooks") |
 | Quick check | After every Rust edit, clippy runs on the touched crate and errors go straight back to the agent |
 | Stop gate | The agent cannot finish while `scripts/verify.sh --quick` is red (at most 3 attempts, then you are warned) |
@@ -120,12 +121,17 @@ dev-shell = ["nix", "develop", "-c"]   # a command prefix, as an array of words
 
 `zdack.toml` is a rule file, so the setting changes only with your approval. A value the hooks cannot read, or a shell that cannot start, turns the stop gate red with the reason; it is never ignored.
 
-**How approval works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open in every mode (Copilot CLI's turns into a plain refusal in `copilot -p`), so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
+**Your decisions, not your proofreading.** zdack keeps a copy of each `spec.rs` as you approved it (`.zdack/approved`, committed with the project; only zdack writes there) and compares every edit with it, item by item. When an edit would change an approved item, or add something that can make the spec weaker (a wider footprint, a `D…`, an `X…`, an `INTENDED` note, a new kind of input), it is refused, zdack remembers exactly those items, and the agent asks you once about all of them, as situations instead of diffs. Reply **`zdack approve`** and exactly those items may change; any other version asks again. This is the same in every agent. `verify.sh` makes the same comparison, so it needs `zdack` on the PATH, in CI too.
+
+**Draft mode.** For a proof of concept, send the message **`zdack draft`**. New spec content then needs no approval, and the agent writes every assumption it makes into `assumptions.md`. Types, the pure core, lints, the model check and all rule files stay as strict as ever, and so does everything you approved before; noninterference, Kani and mutation testing wait. A draft says UNREVIEWED SPECIFICATION in every report and cannot be released: `verify.sh --full` and CI fail. `/zdack:promote` runs all checks and shows you one page of questions; your message **`zdack promote`** then approves the spec and ends the draft. Only your own message switches the mode, and only when it is nothing but those two words. `/zdack:new` starts projects as drafts, since nothing in them is approved yet.
+
+**How approval of rule files works.** Claude Code shows its own permission prompt. The other agents have no prompt a hook can open in every mode (Copilot CLI's turns into a plain refusal in `copilot -p`), so zdack refuses the edit and tells the agent to explain the change and ask you. If you agree, reply with **`zdack approve`**. The agent may then make exactly that change; the approval ends with that turn.
 
 | | Claude Code | Codex | Copilot CLI | Gemini CLI | OpenCode | Mistral Vibe |
 |---|---|---|---|---|---|---|
 | Rules at session start | ✓ | ✓ | ✓ | ✓ | ✓ (system prompt) | ✓ |
-| Spec and rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
+| Spec protection | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
+| Rule protection | ✓ permission prompt | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` | ✓ `zdack approve` |
 | Quick check after Rust edits | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Stop gate | ✓ | ✓ | ✓ (the final warning is shown as a hook warning) | ✓ | ✓ (2.x: the final warning comes through the agent, see "Honest limits") | ✓ |
 
@@ -181,7 +187,7 @@ uv run --no-project --python 3.9 python -m unittest discover -s tests   # on the
 
 With Nix, `nix develop` gives a shell with everything these and the template's `scripts/verify.sh` need (Rust with the `wasm32v1-none` and `wasm32-unknown-unknown` standard libraries, `lld`, wasm-tools, cargo-deny, cargo-mutants, cargo-nextest, `wasm-bindgen-cli`, Node, pnpm, Playwright's browsers, Python, uv, actionlint), pinned by `flake.lock`. Kani is not in nixpkgs and therefore not included; once installed it runs inside this shell, which provides the `gcc` its CBMC backend needs. CI runs every check inside this shell, so it uses the same compiler as a local `nix develop`.
 
-The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a spec edit is stopped and explained, `zdack approve` lets exactly one change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. Against zdack 0.4.0 all six pass in Claude Code 2.1.325, Codex 0.169.0, Mistral Vibe 3.1.2 and OpenCode 2.3.0; Gemini CLI was not installed for this run. The suite drives OpenCode 2.x; the plugin's 1.x side passed all six in OpenCode 1.19.6 with the suite's earlier 1.x harness (the model reads a file before it edits it, and the temporary directory is allowed as an external directory). The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
+The end-to-end suite installs zdack into each agent the way this README says, points the agent at a local scripted model (`tests/e2e/mock_llm.py`), and checks six scenarios: rules arrive at session start, a change of an approved property is stopped and explained, `zdack approve` lets exactly that change through, a failing clippy reaches the model, a red `verify.sh` keeps the turn going three times, and without `zdack` on the PATH a spec edit is still stopped, the agent or the user is told why, and the turn ends. Against zdack 0.5.0 all six pass in Claude Code 2.1.354, Codex 0.179.0 and OpenCode 2.6.6; Mistral Vibe and Gemini CLI were not installed for this run (0.4.0 passed in Mistral Vibe 3.1.2). The suite drives OpenCode 2.x; the plugin's 1.x side passed all six in OpenCode 1.19.6 with the suite's earlier 1.x harness (the model reads a file before it edits it, and the temporary directory is allowed as an external directory). The Copilot CLI harness (offline, through `COPILOT_PROVIDER_BASE_URL`) has not been run yet. Agents that are not installed are skipped.
 
 ## The verification ladder
 
@@ -200,6 +206,8 @@ The end-to-end suite installs zdack into each agent the way this README says, po
 ## Honest limits
 
 - The hooks are guard rails for a cooperative agent, not a sandbox. They catch direct edits, patches and the common shell writes; a determined process can still find another way.
+- The approved copy lies in the project. A determined process could change `spec.rs` and its copy together; both then show in the git diff, and that diff is where to look. The comparison covers `spec.rs` only: the code a property calls (`domain`, the model's own methods), the model-check world and `testkit` are not protected, so a check can still be weakened there.
+- The comparison is about meaning only as far as syntax shows it: it treats whatever it cannot show to be harmless as a change, so it sometimes asks about a harmless one. A new property that is wrong but passes joins the approved spec without a question; `.zdack/approved/UNREVIEWED.md` lists these.
 - The hooks run whichever `zdack` comes first on the PATH and trust it completely; only that program checks its version. Another program with that name, or a stub an agent writes into a PATH directory, turns every check off. `command -v zdack` shows which one runs.
 - Without a working `zdack`, edits are refused but the end of a turn is not: the stop gate only warns. In Copilot CLI an error inside `zdack hook` itself lets the call through, because it exits 0 there.
 - The hook commands are written for POSIX shells; Copilot CLI's PowerShell hooks have their own. Gemini CLI on Windows runs hooks in PowerShell, which cannot parse them; the failed hook only warns there, so on Windows zdack protects nothing in Gemini CLI: edits of `spec.rs` and the rule files go through and the stop gate does not run. Windows is untested.

@@ -41,6 +41,9 @@ WORKSPACE_TOML = textwrap.dedent(
 CRATE_TOML = '[package]\nname = "server-core"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n'
 
 
+SPEC = "crates/server-core/src/spec.rs"
+
+
 class Project:
     """A throwaway zdack project with stubbed cargo and verify.sh."""
 
@@ -101,6 +104,15 @@ class Project:
             cwd=self.root,  # agents run hooks in the session's directory
             check=False,
         )
+
+    def approve_all(self, text: str) -> None:
+        """The spec is `text`, approved by the user's own message."""
+        (self.root / SPEC).write_text(text)
+        self.run("claude", "prompt", {"prompt": "zdack promote"})
+        assert self.approved() == text
+
+    def approved(self) -> str:
+        return (self.root / ".zdack/approved" / SPEC).read_text()
 
     def cargo_calls(self) -> list[str]:
         log = self.bin / "log"
@@ -529,7 +541,7 @@ class DevShell(Base):
     def setUp(self) -> None:
         super().setUp()
         shell = self.p.bin / "devshell"
-        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\nexec "$@"\n')
+        shell.write_text('#!/bin/sh\necho "devshell $*" >> "$ZDACK_TEST_LOG"\n[ "$1" != -- ] || shift\nexec "$@"\n')
         shell.chmod(0o755)
 
     def use(self, value: str) -> None:
@@ -917,6 +929,7 @@ class Commands(Base):
         self.assertIn("not a zdack project", result.stderr)
 
     def test_doctor_counts_only_what_the_everyday_checks_need(self) -> None:
+        self.p.approve_all("")
         result = self.zdack("doctor", missing="mutants nextest kani")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("cargo-mutants", result.stdout)
@@ -935,6 +948,199 @@ class Commands(Base):
         result = self.zdack("doctor")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("newer than this binary", result.stdout)
+
+
+APPROVED = textwrap.dedent(
+    """\
+    /// P1 – Only the owner deletes.
+    pub fn owner_deletes(ok: bool) -> Verdict {
+        Verdict::of(ok)
+    }
+
+    /// P2 – Nothing is lost.
+    pub fn nothing_lost(ok: bool) -> Verdict {
+        Verdict::of(ok)
+    }
+
+    pub fn judge_step(ok: bool) -> [(Verdict, &'static str); 2] {
+        [
+            (owner_deletes(ok), "P1 owner_deletes"),
+            (nothing_lost(ok), "P2 nothing_lost"),
+        ]
+    }
+    """
+)
+NEW_PROPERTY = APPROVED.replace("; 2]", "; 3]").replace(
+    '"P2 nothing_lost"),\n', '"P2 nothing_lost"),\n        (brand_new(ok), "F1 brand_new"),\n'
+) + "\n/// F1 – It works.\npub fn brand_new(ok: bool) -> Verdict {\n    Verdict::of(ok)\n}\n"
+
+
+def weaker(name: str, text: str = APPROVED) -> str:
+    head = f"pub fn {name}(ok: bool) -> Verdict {{\n"
+    assert head in text
+    return text.replace(head, head + "    if !ok { return Verdict::NotApplicable; }\n")
+
+
+class ApprovedSpec(Base):
+    """Once the user approved a spec: a question only when an approved item changes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.p.approve_all(APPROVED)
+
+    def write(self, harness: str, text: str, path: str | None = None) -> dict | None:
+        return self.p.run(harness, "pre-tool", tool("Write", file_path=path or self.spec, content=text))
+
+    def assertDenied(self, answer: dict | None, *parts: str) -> None:
+        text = json.dumps(answer)
+        self.assertIn('"deny"', text)
+        for part in parts:
+            self.assertIn(part, text)
+
+    def test_a_new_property_is_no_question_in_any_agent(self) -> None:
+        for harness in HARNESSES:
+            self.assertIsNone(self.write(harness, NEW_PROPERTY), harness)
+
+    def test_a_weaker_property_is_refused_in_every_agent(self) -> None:
+        for harness in HARNESSES:
+            self.assertDenied(self.write(harness, weaker("owner_deletes")), "P1", "changed", "zdack approve")
+
+    def test_an_approval_covers_exactly_the_items_shown_and_all_of_them(self) -> None:
+        first, both = weaker("owner_deletes"), weaker("nothing_lost", weaker("owner_deletes"))
+        self.write("claude", first)
+        self.write("claude", weaker("nothing_lost"))
+        answer = self.p.run("claude", "prompt", {"prompt": "zdack approve"})
+        self.assertIn("fn owner_deletes", answer["systemMessage"])
+        self.assertIn("fn nothing_lost", answer["systemMessage"])
+        self.assertIsNone(self.write("claude", first), "one at a time")
+        Path(self.spec).write_text(first)
+        self.assertIsNone(self.write("claude", both))
+        other = both.replace("if !ok { return Verdict::NotApplicable; }", "return Verdict::Holds;", 1)
+        self.assertDenied(self.write("claude", other), "P1")
+
+    def test_approving_the_spec_opens_no_rule_file(self) -> None:
+        self.write("codex", weaker("owner_deletes"))
+        self.p.run("codex", "prompt", {"prompt": "zdack approve"})
+        rule = tool("Write", file_path=str(self.p.root / "deny.toml"), content="")
+        self.assertDenied(self.p.run("codex", "pre-tool", rule), "RULE")
+        # And approving a rule approves no spec item.
+        self.p.run("codex", "prompt", {"prompt": "zdack approve"})
+        self.assertIsNone(self.p.run("codex", "pre-tool", rule))
+        self.assertDenied(self.write("codex", weaker("nothing_lost")), "P2")
+
+    def test_nothing_but_the_edit_tools_writes_the_spec(self) -> None:
+        for command in (f"sed -i s/ok/true/ {SPEC}", f"git checkout HEAD~1 -- {SPEC}", "rm -rf .zdack",
+                        f"cp /tmp/x .zdack/approved/{SPEC}", "echo 'mode = \"draft\"' >> zdack.toml"):
+            for harness in ("claude", "codex"):
+                self.p.run(harness, "prompt", {"prompt": "zdack approve"})
+                self.assertDenied(self.p.run(harness, "pre-tool", tool("Bash", command=command)), "NOT run")
+
+    def test_deleting_moving_and_unreadable_specs(self) -> None:
+        patch = f"*** Begin Patch\n*** Delete File: {SPEC}\n*** End Patch\n"
+        self.assertDenied(self.p.run("codex", "pre-tool", tool("apply_patch", command=patch)), "removed: the whole file")
+        self.assertDenied(self.write("claude", "fn ("), "does not parse")
+        unknown = tool("Edit", file_path=self.spec, old_string="not there", new_string="x")
+        self.assertDenied(self.p.run("claude", "pre-tool", unknown), "not known")
+        other = str(self.p.root / "crates/other/src/spec.rs")
+        self.assertDenied(self.write("claude", APPROVED, other), "new: the whole file")
+
+    def test_the_agent_never_writes_the_approved_copy_or_the_mode(self) -> None:
+        copy = str(self.p.root / ".zdack/approved" / SPEC)
+        toml = self.p.root / "zdack.toml"
+        draft = "[zdack]\nmode = \"draft\"\n" + toml.read_text()
+        for harness in HARNESSES:
+            self.p.run(harness, "prompt", {"prompt": "zdack approve"})
+            self.assertDenied(self.write(harness, weaker("owner_deletes"), copy), "managed by the zdack hooks")
+            self.assertDenied(self.write(harness, draft, str(toml)), "Only the user switches the mode")
+
+    def test_only_the_whole_message_switches_the_mode(self) -> None:
+        toml = self.p.root / "zdack.toml"
+        for text in ("do not send zdack draft yet", "zdack drafts", "zdack: zdack draft"):
+            self.p.run("claude", "prompt", {"prompt": text})
+            self.assertNotIn("mode", toml.read_text(), text)
+        for harness in HARNESSES:
+            self.assertIn("DRAFT", json.dumps(self.p.run(harness, "prompt", {"prompt": " `zdack draft` \n"})))
+            self.assertIn('[zdack]\nmode = "draft"\n', toml.read_text())
+            self.p.run(harness, "prompt", {"prompt": "zdack draft"})
+            self.assertEqual(toml.read_text().count("mode"), 1)
+            self.p.run(harness, "prompt", {"prompt": "Zdack promote"})
+            self.assertNotIn("mode", toml.read_text())
+
+    def test_a_new_property_joins_what_is_approved_once_the_gate_is_green(self) -> None:
+        Path(self.spec).write_text(NEW_PROPERTY)
+        self.p.green(False)
+        self.p.run("claude", "stop")
+        self.assertEqual(self.p.approved(), APPROVED)
+        self.p.green(True)
+        self.assertIsNone(self.p.run("claude", "stop"))
+        self.assertEqual(self.p.approved(), NEW_PROPERTY)
+        self.assertIn("F1 – It works.", (self.p.root / ".zdack/approved/UNREVIEWED.md").read_text())
+        self.assertDenied(self.write("claude", weaker("brand_new", NEW_PROPERTY)), "F1")
+        self.p.run("claude", "prompt", {"prompt": "zdack promote"})
+        self.assertFalse((self.p.root / ".zdack/approved/UNREVIEWED.md").exists())
+
+    def test_a_weaker_spec_on_disk_never_becomes_the_approved_one(self) -> None:
+        Path(self.spec).write_text(weaker("owner_deletes", NEW_PROPERTY))
+        self.p.run("claude", "stop")
+        self.assertEqual(self.p.approved(), APPROVED)
+
+    def test_promote_changes_nothing_while_a_spec_does_not_parse(self) -> None:
+        self.p.run("claude", "prompt", {"prompt": "zdack draft"})
+        Path(self.spec).write_text("fn (")
+        self.assertIn("changed nothing", json.dumps(self.p.run("claude", "prompt", {"prompt": "zdack promote"})))
+        self.assertEqual(self.p.approved(), APPROVED)
+        self.assertIn("draft", (self.p.root / "zdack.toml").read_text())
+
+    def test_a_draft_protects_what_was_approved(self) -> None:
+        self.p.run("claude", "prompt", {"prompt": "zdack draft"})
+        self.assertDenied(self.write("claude", weaker("owner_deletes")), "P1")
+        self.assertIsNone(self.write("claude", NEW_PROPERTY + "\npub struct Fresh(u8);\n"))
+        self.assertIsNone(self.write("claude", "pub struct Any;\n", str(self.p.root / "crates/other/src/spec.rs")))
+        rule = tool("Write", file_path=str(self.p.root / "deny.toml"), content="")
+        self.assertIn('"ask"', json.dumps(self.p.run("claude", "pre-tool", rule)), "rule files stay protected")
+
+    def test_an_unknown_mode_is_never_taken_for_a_draft(self) -> None:
+        toml = self.p.root / "zdack.toml"
+        toml.write_text('[zdack]\nmode = "drafty"\n')
+        self.assertDenied(self.write("claude", NEW_PROPERTY), "is not a mode")
+        self.assertIn("is not a mode", json.dumps(self.p.run("claude", "session-start")))
+
+
+class NewDraft(Base):
+    """A draft nothing is approved in: the spec is the agent's to write."""
+
+    def test_the_spec_is_free_and_the_rules_are_not(self) -> None:
+        toml = self.p.root / "zdack.toml"
+        toml.write_text('[zdack]\nmode = "draft"\n' + toml.read_text())
+        for harness in HARNESSES:
+            for text in ("pub struct Any;\n", "fn ("):
+                self.assertIsNone(self.p.run(harness, "pre-tool", tool("Write", file_path=self.spec, content=text)))
+            self.assertIsNone(self.p.run(harness, "pre-tool", tool("Bash", command=f"sed -i s/a/b/ {SPEC}")))
+            for command in (f"cp {SPEC} deny.toml", "echo x > scripts/verify.sh", f"rm {SPEC} clippy.toml"):
+                answer = json.dumps(self.p.run(harness, "pre-tool", tool("Bash", command=command)))
+                self.assertRegex(answer, '"(ask|deny)"', command)
+        self.assertIn("UNREVIEWED SPECIFICATION", json.dumps(self.p.run("claude", "session-start")))
+
+    def test_spec_check(self) -> None:
+        def check() -> subprocess.CompletedProcess:
+            return subprocess.run([CLI, "spec", "check"], cwd=self.p.root, capture_output=True, text=True, check=False)
+
+        self.assertEqual(check().returncode, 1, "nothing approved, no draft")
+        Path(self.spec).write_text(APPROVED)
+        self.p.run("claude", "prompt", {"prompt": "zdack draft"})
+        (self.p.root / "assumptions.md").write_text("- P1: guests cannot delete\n")
+        result = check()
+        self.assertEqual(result.returncode, 0)
+        self.assertRegex(result.stdout, r"P1 – Only the owner deletes\. \(fn owner_deletes\)\n")
+        self.assertRegex(result.stdout, r"P2 .*\[not in assumptions\.md\]")
+        self.p.run("claude", "prompt", {"prompt": "zdack promote"})
+        self.assertEqual(check().returncode, 0)
+        Path(self.spec).write_text(weaker("owner_deletes"))
+        result = check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("changed: P1", result.stdout)
+        Path(self.spec).unlink()
+        self.assertIn("removed: the whole file", check().stdout)
 
 
 if __name__ == "__main__":

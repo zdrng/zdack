@@ -9,7 +9,7 @@ argument-hint: "[feature]"
 Feature: $ARGUMENTS
 (If the line above still shows a placeholder, use what the user asked for in their message.)
 
-Precondition: `/zdack:spec` has run – properties approved, types in place, the model check red on a new F property. If not, run the spec step first.
+Precondition: `/zdack:spec` has run – properties approved (in a draft: assumptions recorded), types in place, the model check red on a new F property. If not, run the spec step first.
 
 ## Rules for this step
 
@@ -41,7 +41,7 @@ Precondition: `/zdack:spec` has run – properties approved, types in place, the
 
 ## 4. Ask what the new code allows
 
-Once the core is green, run the catalogue of every core you changed: `cargo test --release -p <core> catalogue -- --nocapture`. An open question that was not there before the feature (and is not in `spec::INTENDED`) is behaviour the new code allows that nobody decided: show it to the user, yes/no, with its trace. Their answer is a spec change (a property, a `D…`, or an `INTENDED` note) and needs approval; do not change behaviour on your own.
+Once the core is green, run the catalogue of every core you changed: `cargo test --release -p <core> catalogue -- --nocapture`. An open question that was not there before the feature (and is not in `spec::INTENDED`) is behaviour the new code allows that nobody decided: show it to the user, yes/no, with its trace. Their answer is a spec change (a property, a `D…`, or an `INTENDED` note) and needs approval; do not change behaviour on your own. In a draft, record it in `assumptions.md` with the answer you suggest instead of asking.
 
 ## 5. Done
 
