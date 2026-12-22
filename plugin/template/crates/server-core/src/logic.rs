@@ -340,11 +340,25 @@ pub(crate) fn delete(proof: &Owns<'_>) -> Vec<Event> {
 
 /// The ID the next create receives, or `None` when every ID is taken.
 /// `u32::MAX` is never issued: no counter value would be left above it (I1).
+///
+/// The contract (`kani::ensures`) says all there is to say about the result; `proofs.rs` has Kani
+/// check it for every input.
+#[cfg_attr(kani, kani::ensures(|out: &Option<TodoId>| match out {
+    Some(id) => id.get() == next_id && next_id != u32::MAX,
+    None => next_id == u32::MAX,
+}))]
 pub(crate) fn issue_id(next_id: u32) -> Option<TodoId> {
     (next_id != u32::MAX).then_some(TodoId::from_raw(next_id))
 }
 
 /// The counter after `id` was created: above every issued ID and never lower than before.
+///
+/// "Above every issued ID" alone would allow `u32::MAX`, which burns every ID at the first create:
+/// the contract's last line leaves exactly one result.
+#[cfg_attr(kani, kani::requires(id.get() != u32::MAX))]
+#[cfg_attr(kani, kani::ensures(|after: &u32| *after > id.get()
+    && *after >= next_id
+    && (*after == next_id || *after == id.get() + 1)))]
 pub(crate) fn advance(next_id: u32, id: TodoId) -> u32 {
     next_id.max(id.get().saturating_add(1))
 }

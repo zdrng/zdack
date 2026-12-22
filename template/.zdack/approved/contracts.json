@@ -1,0 +1,9 @@
+{
+  "crates/app-core/src/update.rs": {
+    "issue_request": "# [cfg_attr (kani , kani :: ensures (| out : & Option < (RequestId , u64) >| match out { Some ((id , after)) => id . get () == next_request && next_request != u64 :: MAX && * after == next_request + 1 , None => next_request == u64 :: MAX , }))]"
+  },
+  "crates/server-core/src/logic.rs": {
+    "advance": "# [cfg_attr (kani , kani :: requires (id . get () != u32 :: MAX))]\n# [cfg_attr (kani , kani :: ensures (| after : & u32 | * after > id . get () && * after >= next_id && (* after == next_id || * after == id . get () + 1)))]",
+    "issue_id": "# [cfg_attr (kani , kani :: ensures (| out : & Option < TodoId >| match out { Some (id) => id . get () == next_id && next_id != u32 :: MAX , None => next_id == u32 :: MAX , }))]"
+  }
+}

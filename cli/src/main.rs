@@ -5,6 +5,7 @@
 //! zdack verify [verify.sh arguments]                  scripts/verify.sh of this project
 //! zdack spec check                                    every spec.rs against what the user approved
 //! zdack spec mode                                     draft or normal
+//! zdack proofs <dir>...                               contracts have harnesses, assumptions a reason
 //! zdack doctor                                        what this project needs, and whether it is there
 //! zdack --version
 //! ```
@@ -14,6 +15,7 @@ mod compare;
 mod hook;
 mod process;
 mod project;
+mod proofs;
 mod py;
 
 use project::{VERSION, Version};
@@ -30,6 +32,7 @@ const USAGE: &str = "usage: zdack <command>
   verify [args]      run scripts/verify.sh of this project (in its dev shell)
   spec check         compare every spec.rs with what the user approved
   spec mode          print the project's mode: draft or normal
+  proofs <dir>...    check that contracts have harnesses and assumptions a reason
   doctor             report this project's zdack version, dev shell and tools
   --version          print the version";
 
@@ -48,6 +51,7 @@ fn main() -> ExitCode {
         Some((command, rest)) if command == "verify" => verify(rest),
         Some((command, [what])) if command == "spec" && what == "check" => spec_check(),
         Some((command, [what])) if command == "spec" && what == "mode" => spec_mode(),
+        Some((command, dirs)) if command == "proofs" && !dirs.is_empty() => proof_check(dirs),
         Some((command, [])) if command == "doctor" => doctor(),
         Some((flag, [])) if flag == "--version" || flag == "-V" => {
             say(&format!("zdack {VERSION}"));
@@ -75,6 +79,20 @@ fn current_root() -> Result<PathBuf, String> {
             "zdack: no zdack.toml in {cwd} or above it: this is not a zdack project."
         )),
         Err(e) => Err(format!("zdack: {cwd} cannot be resolved: {e}")),
+    }
+}
+
+/// `zdack proofs <dir>…`: exit 1 for a contract without a harness or an assumption without a reason.
+fn proof_check(dirs: &[String]) -> u8 {
+    match proofs::check(dirs) {
+        Ok((text, ok)) => {
+            say(&text);
+            u8::from(!ok)
+        }
+        Err(message) => {
+            warn(&format!("zdack: {message}"));
+            2
+        }
     }
 }
 

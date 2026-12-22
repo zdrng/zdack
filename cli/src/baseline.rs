@@ -6,11 +6,15 @@
 //! refuse every other edit. The copies are committed with the project, so `scripts/verify.sh`
 //! makes the comparison the hooks make, everywhere.
 //!
+//! `.zdack/approved/contracts.json` holds the function contracts (`kani::ensures` …) of every other
+//! source file the same way: file → function → its attributes.
+//!
 //! `mode = "draft"` in the `[zdack]` table of zdack.toml marks a draft; no entry is the normal
 //! mode. Only the user's own message switches it (see the hook engine's `prompt`).
 
 use crate::compare::{self, Finding, Report};
 use crate::project::{regex, zdack_entry};
+use crate::proofs::{self, Contracts};
 use crate::py::{self, SPACE};
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 pub const DIR: &str = ".zdack";
 const APPROVED: &str = ".zdack/approved";
+const CONTRACTS: &str = ".zdack/approved/contracts.json";
 const UNREVIEWED: &str = ".zdack/approved/UNREVIEWED.md";
 const UNREVIEWED_HEAD: &str = "# In force, not reviewed by you\n\n\
     Properties that were added since your last review. They only make the spec stronger, so zdack did not\n\
@@ -104,15 +109,20 @@ fn copy_of(root: &Path, rel: &str) -> PathBuf {
 
 /// Every `spec.rs` below `dir`, as paths relative to it.
 fn specs_in(dir: &Path) -> Vec<String> {
-    fn walk(base: &Path, dir: &Path, into: &mut Vec<String>) {
+    files_in(dir, &|name| name == "spec.rs")
+}
+
+/// Every file below `dir` whose name `wanted` accepts, as paths relative to it.
+fn files_in(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, wanted: &dyn Fn(&str) -> bool, into: &mut Vec<String>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let (path, name) = (entry.path(), entry.file_name());
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 if !SKIP_DIRS.iter().any(|skip| name == *skip) {
-                    walk(base, &path, into);
+                    walk(base, &path, wanted, into);
                 }
-            } else if name == "spec.rs"
+            } else if wanted(&name.to_string_lossy())
                 && let Ok(rel) = path.strip_prefix(base)
             {
                 into.push(rel.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/"));
@@ -120,7 +130,7 @@ fn specs_in(dir: &Path) -> Vec<String> {
         }
     }
     let mut found = Vec::new();
-    walk(dir, dir, &mut found);
+    walk(dir, dir, wanted, &mut found);
     found.sort();
     found
 }
@@ -167,6 +177,116 @@ pub fn judge(root: &Path, rel: &str, after: Option<&str>, draft: bool) -> Result
     })
 }
 
+// ───────────────────────────── contracts ─────────────────────────────
+
+/// File → its approved contracts.
+type Approved = BTreeMap<String, Contracts>;
+
+fn approved_contracts(root: &Path) -> Result<Approved, String> {
+    let path = root.join(CONTRACTS);
+    if !path.is_file() {
+        return Ok(Approved::new());
+    }
+    let text = py::read_text_strict(&path).map_err(|e| format!("{CONTRACTS}: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{CONTRACTS}: {e}"))
+}
+
+fn write_contracts(root: &Path, contracts: &Approved) -> Result<(), String> {
+    let path = root.join(CONTRACTS);
+    if contracts.is_empty() {
+        return if path.is_file() {
+            fs::remove_file(&path).map_err(|e| format!("{CONTRACTS}: {e}"))
+        } else {
+            Ok(())
+        };
+    }
+    let text = serde_json::to_string_pretty(contracts).map_err(|e| e.to_string())?;
+    write(&path, &format!("{text}\n"))
+}
+
+/// The names of the files that hold an approved contract.
+pub fn contract_files(root: &Path) -> Vec<String> {
+    approved_contracts(root)
+        .unwrap_or_default()
+        .into_keys()
+        .filter_map(|rel| rel.rsplit('/').next().map(str::to_string))
+        .collect()
+}
+
+/// The key of a function's contract in [`Changes`].
+const CONTRACT_KEY: &str = "contract ";
+
+/// The contracts of the source file at `rel` (`after`; `None`: removed) against `approved` ones.
+///
+/// # Errors
+/// A text that is not Rust.
+fn compare_contracts(
+    rel: &str,
+    approved: &Contracts,
+    after: Option<&str>,
+    draft: bool,
+) -> Result<Vec<Finding>, String> {
+    let now = match after {
+        Some(text) if !approved.is_empty() || proofs::may_have_contract(text) => {
+            proofs::contracts(text).map_err(|e| format!("{rel} does not parse ({e})"))?
+        }
+        _ => Contracts::new(),
+    };
+    let finding = |name: &String, what, source: Option<&String>| Finding {
+        key: format!("{CONTRACT_KEY}{name}"),
+        label: format!("the contract of `{name}`"),
+        what,
+        source: source.cloned(),
+    };
+    let mut found = Vec::new();
+    for (name, old) in approved {
+        match now.get(name) {
+            None => found.push(finding(name, compare::What::Removed, None)),
+            Some(new) if !proofs::same(old, new) => found.push(finding(name, compare::What::Changed, Some(new))),
+            Some(_) => {}
+        }
+    }
+    if !draft {
+        let new = now.iter().filter(|(name, _)| !approved.contains_key(*name));
+        found.extend(new.map(|(name, text)| finding(name, compare::What::New, Some(text))));
+    }
+    Ok(found)
+}
+
+/// What a source file would change about the approved contracts.
+///
+/// # Errors
+/// A text that is not Rust, or approved contracts that cannot be read.
+pub fn judge_contracts(root: &Path, rel: &str, after: Option<&str>, draft: bool) -> Result<Vec<Finding>, String> {
+    let approved = approved_contracts(root)?;
+    compare_contracts(rel, approved.get(rel).unwrap_or(&Contracts::new()), after, draft)
+}
+
+/// Whether two versions of a source file have other contracts, before anything is approved.
+pub fn contracts_differ(rel: &str, before: &str, after: Option<&str>) -> bool {
+    let before = proofs::contracts(before).unwrap_or_default();
+    compare_contracts(rel, &before, after, false).is_ok_and(|found| !found.is_empty())
+}
+
+fn all_contracts(root: &Path) -> Result<Approved, String> {
+    let mut all = Approved::new();
+    for rel in rust_files(root) {
+        let text = py::read_text(&root.join(&rel).to_string_lossy());
+        let found = proofs::contracts(&text).map_err(|e| format!("{rel} does not parse ({e})"))?;
+        if !found.is_empty() {
+            all.insert(rel, found);
+        }
+    }
+    Ok(all)
+}
+
+/// Every Rust source but the specs, which are compared whole.
+fn rust_files(root: &Path) -> Vec<String> {
+    files_in(root, &|name| {
+        name != "spec.rs" && Path::new(name).extension().is_some_and(|ext| ext == "rs")
+    })
+}
+
 /// Item → its approved source, `None`: removed. The key `""` is the whole file.
 pub type Changes = BTreeMap<String, Option<String>>;
 
@@ -175,6 +295,19 @@ pub type Changes = BTreeMap<String, Option<String>>;
 /// # Errors
 /// A copy that cannot be read or written, or a result that is not Rust.
 pub fn approve(root: &Path, rel: &str, changes: &Changes) -> Result<(), String> {
+    if changes.keys().any(|key| key.starts_with(CONTRACT_KEY)) {
+        let mut all = approved_contracts(root)?;
+        let file = all.entry(rel.into()).or_default();
+        for (key, source) in changes {
+            let name = key.trim_start_matches(CONTRACT_KEY);
+            match source {
+                Some(source) => file.insert(name.into(), source.clone()),
+                None => file.remove(name),
+            };
+        }
+        all.retain(|_, contracts| !contracts.is_empty());
+        return write_contracts(root, &all);
+    }
     let copy = copy_of(root, rel);
     match changes.get("") {
         Some(Some(whole)) => write(&copy, whole),
@@ -200,6 +333,7 @@ pub fn lock_new(root: &Path) -> Result<(), String> {
     if !status.findings.is_empty() {
         return Ok(());
     }
+    // Outside a draft a new contract is a finding, so only specs are here.
     for (rel, fresh) in status.fresh {
         let now = py::read_text(&root.join(&rel).to_string_lossy());
         write(&copy_of(root, &rel), &now)?;
@@ -233,6 +367,8 @@ pub fn promote(root: &Path) -> Result<Vec<String>, String> {
         compare::labels(&text).map_err(|e| format!("{rel} does not parse ({e})"))?;
         texts.push(text);
     }
+    let contracts = all_contracts(root)?;
+    write_contracts(root, &contracts)?;
     for (rel, text) in specs.iter().zip(&texts) {
         write(&copy_of(root, rel), text)?;
     }
@@ -290,6 +426,32 @@ impl Status {
             }
             if !report.fresh.is_empty() {
                 this.fresh.push((rel, report.fresh));
+            }
+        }
+        let approved = approved_contracts(root)?;
+        let mut files = rust_files(root);
+        files.extend(approved.keys().cloned());
+        files.sort();
+        files.dedup();
+        for rel in files {
+            let path = root.join(&rel);
+            let text = path.is_file().then(|| py::read_text(&path.to_string_lossy()));
+            let none = Contracts::new();
+            let old = approved.get(&rel).unwrap_or(&none);
+            if draft && let Some(text) = &text {
+                let new: Vec<String> = proofs::contracts(text)
+                    .unwrap_or_default()
+                    .into_keys()
+                    .filter(|name| !old.contains_key(name))
+                    .map(|name| format!("the contract of `{name}`"))
+                    .collect();
+                if !new.is_empty() {
+                    this.fresh.push((rel.clone(), new));
+                }
+            }
+            let findings = compare_contracts(&rel, old, text.as_deref(), draft)?;
+            if !findings.is_empty() {
+                this.findings.push((rel, findings));
             }
         }
         Ok(this)

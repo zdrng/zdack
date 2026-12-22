@@ -84,6 +84,12 @@ fn load_list(m: &mut Model) -> Vec<Effect> {
 
 /// The ID the next request receives and the counter after it, or `None` when every ID is
 /// taken. `u64::MAX` is never issued: no counter value would be left above it (I1).
+#[cfg_attr(kani, kani::ensures(|out: &Option<(RequestId, u64)>| match out {
+    Some((id, after)) => id.get() == next_request
+        && next_request != u64::MAX
+        && *after == next_request + 1,
+    None => next_request == u64::MAX,
+}))]
 pub(crate) fn issue_request(next_request: u64) -> Option<(RequestId, u64)> {
     next_request
         .checked_add(1)

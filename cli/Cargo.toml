@@ -20,7 +20,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 # spec.rs compared item by item with the approved copy (src/compare.rs): Rust's own grammar, not a
 # guess at it. span-locations: where an item is, so that one approved item can be replaced.
-syn = { version = "2", features = ["full", "extra-traits"] }
+syn = { version = "2", features = ["full", "extra-traits", "visit"] }
 quote = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 

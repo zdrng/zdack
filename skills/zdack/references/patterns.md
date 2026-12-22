@@ -27,6 +27,7 @@ Every snippet compiles under the zdack lints. Full versions live in the template
 21. Frame properties – every step changes only what it names
 22. Noninterference – what one user is told never depends on another's data
 23. Validating the spec – vacuity, outcome coverage and the catalogue of surprises
+24. Contracts at the function – and the dumbest code that meets them
 
 ---
 
@@ -767,3 +768,31 @@ Questions are derived, not picked: each **lens** looks at every transition of th
 Every answer goes into `spec.rs`, with the user's approval: "not intended" becomes a property (and the lens stops finding it), a flow to another user a `D…`, "intended" an entry in `INTENDED` (`Intended { question, answer }`). The catalogue lists answered questions as answered, and fails on a note whose question no longer comes up: the behaviour changed, so the note is stale.
 
 **Rule:** Every property returns a `Verdict` with its premise explicit; every frame rule is in `FRAMES`; every input kind × outcome kind is reached or ruled out by an `X…`; `no_property_is_vacuous`, `every_outcome_is_reached_or_ruled_out` (app: `every_reaction_…`) and their teeth tests run in every model check. A red vacuity or coverage check is fixed by extending the world (an input, depth, a start), never by deleting a property or ruling an outcome out without the user. `/zdack:spec` runs the catalogue before approval and puts its questions to the user; an open question is reported, never answered by the agent.
+
+## 24. Contracts at the function
+
+**When:** a small pure function whose result can be said completely: a counter, an amount, an order, a rule over one item.
+
+```rust
+/// The counter after `id` was created: above every issued ID and never lower than before.
+#[cfg_attr(kani, kani::requires(id.get() != u32::MAX))]
+#[cfg_attr(kani, kani::ensures(|after: &u32| *after > id.get()
+    && *after >= next_id
+    && (*after == next_id || *after == id.get() + 1)))]
+pub(crate) fn advance(next_id: u32, id: TodoId) -> u32 {
+    next_id.max(id.get().saturating_add(1))
+}
+
+// proofs.rs – without this the contract is never checked, and `verify.sh` says so
+#[kani::proof_for_contract(advance)]
+fn advance_meets_its_contract() {
+    let _ = advance(kani::any(), TodoId::from_raw(kani::any()));
+}
+```
+
+**Rule:** A proof shows that the code meets its contract, never that the contract is right. So ask of every contract, and of every property: **what is the dumbest code that satisfies it?** Without its last line, the contract above is met by `advance` returning `u32::MAX`: above every ID, never lower, and after the first create no ID is left. If the dumbest code is wrong, a condition is missing. If no contract can pin the result down, leave the function to the model checker: a contract that says half of it only looks like a guarantee.
+
+- `cfg_attr(kani, …)` keeps the core free of dependencies; only Kani sees the attribute (`-Z function-contracts`).
+- The contract is spec: the zdack hook asks the user before one is added, changed or removed, not for the code beside it.
+- Every `kani::assume` and `kani::any_where` narrows what is proven and needs `// Assumption: <reason>` directly above. `verify.sh` prints them all.
+- "Contract present" is not "proven": say *symbolically proven* only when Kani ran.

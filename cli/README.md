@@ -9,6 +9,7 @@ Installing it is up to you; the plugin only needs `zdack` on the PATH. Today:
 | `zdack hook [--expect-version <v>] <agent> <event>` | The hook engine. Reads the agent's hook payload on stdin and answers in that agent's protocol. Agents: `claude`, `codex`, `copilot`, `gemini`, `vibe`, `opencode`; events: `session-start`, `prompt`, `pre-tool`, `post-tool`, `stop`. Silent outside repositories with a `zdack.toml`. With `--expect-version` (the adapters pass the plugin's version) a binary of another version says so on stderr in a zdack project: pre-tool denies the call in the agent's protocol (exit code 0, since OpenCode reads any other exit code as no objection), the other events go on (exit code 1, Copilot 0), so a version skew never locks the session; outside a zdack project it stays silent. |
 | `zdack verify [args]` | Finds the project root (the nearest `zdack.toml` upwards), runs `bash scripts/verify.sh <args>` there, inside the project's `[zdack] dev-shell` if it sets one, and exits with its exit code. |
 | `zdack spec check` | Compares every `spec.rs` with the copy the user approved (`.zdack/approved`), as the hooks do. Exit code 1 when an approved item changed or is gone, or when nothing is approved and the project is no draft. In a draft it lists everything not approved yet, and what `assumptions.md` does not mention. `scripts/verify.sh` runs it first. |
+| `zdack proofs <dir>...` | Reads the Rust sources in these directories: every function contract needs a harness (`#[kani::proof_for_contract(f)]`), and everything a prover takes as given (`kani::assume`, `any_where`, stubs, Verus' `external_body`, `admit` …) a `// Assumption: <reason>` directly above. Prints all assumptions; exit code 1 when one is missing. Needs no Kani. |
 | `zdack spec mode` | Prints `draft` or `normal`. |
 | `zdack doctor` | A report that installs and changes nothing: the project, its `[zdack] version` against this binary's, the dev shell, and whether each tool `scripts/verify.sh` needs is there (checked inside the dev shell). Like `verify`, it runs the project's dev shell (`nix develop` evaluates the repository's flake), which is code from the repository: run it only in projects you trust. Exit code 1 when something the everyday checks need is missing or wrong; missing `--full` tools (cargo-mutants, cargo-nextest, Kani) are listed but do not count. |
 | `zdack --version` | Prints `zdack <version>`. |
@@ -28,6 +29,9 @@ session start is `rules.md`, built into the binary. How it decides:
   the same edit passes. Without any approved copy, a normal project asks about every spec edit and
   a draft about none. The shell never writes `spec.rs`, `zdack.toml` or `.zdack` once something is
   approved. New properties join the approved copy when the stop gate is green.
+- Function contracts in other `.rs` files are compared with `.zdack/approved/contracts.json` the same
+  way (`src/proofs.rs`); the code beside them is never compared. A shell command that writes a file
+  of that name is refused.
 - A prompt that is nothing but `zdack draft` or `zdack promote` switches the mode. An edit by the
   agent that changes `mode` in `zdack.toml` is refused whatever was approved.
 - Changes to the rule files need the user's approval: `zdack.toml`,

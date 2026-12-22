@@ -159,6 +159,14 @@ fn nodes(tokens: TokenStream) -> Vec<Node> {
     out
 }
 
+/// Whether two texts are the same tokens (see [`nodes`]); texts that do not lex are not.
+pub fn tokens_equal(a: &str, b: &str) -> bool {
+    match (a.parse(), b.parse()) {
+        (Ok(a), Ok(b)) => nodes(a) == nodes(b),
+        _ => false,
+    }
+}
+
 /// Every identifier and literal in `nodes`.
 fn words(nodes: &[Node], into: &mut BTreeSet<String>) {
     for node in nodes {

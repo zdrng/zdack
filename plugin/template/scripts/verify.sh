@@ -264,6 +264,20 @@ for c in $CORE_CRATES; do
   echo "  ✓ $c"
 done
 
+step "Proofs: every contract has a harness, every assumption a reason"
+# Read from the source, so this runs without Kani: a contract (kani::ensures …) no harness names is
+# never checked, and an assumption narrows what a proof says, so each needs its
+# "// Assumption: <reason>" directly above. All of them are printed.
+teeth=$(mktemp -d)
+printf '#[kani::ensures(|out: &u8| *out > 0)]\nfn unchecked() -> u8 { 1 }\n#[kani::proof]\nfn p() { kani::assume(false); }\n' >"$teeth/lib.rs"
+! zdack proofs "$teeth" >"$teeth/log" && grep -q 'no harness: the contract of `unchecked`' "$teeth/log" \
+  && grep -q 'no reason: .*lib.rs:4: ' "$teeth/log" \
+  || fail "zdack proofs did not report a planted contract without a harness and a planted assumption without a reason; it cannot be trusted"
+rm -rf "$teeth"
+echo "  ✓ teeth: a planted unchecked contract and a planted unjustified assumption are reported"
+dirs=(); for c in $CORE_CRATES; do dirs+=("crates/$c/src"); done
+[[ ${#dirs[@]} -eq 0 ]] || zdack proofs "${dirs[@]}" || fail "a contract nothing checks, or an assumption without a reason (above)"
+
 # One line per import of WebAssembly module $1, as wasm-tools prints it. Cross-checked against
 # the import count of the module's sections, so a changed output format cannot hide an import.
 wasm_imports() {
@@ -480,12 +494,12 @@ else
   gcc -E -x c /dev/null >/dev/null 2>&1 \
     || fail "Kani is installed but cannot run: CBMC's goto-cc preprocesses C with 'gcc', and 'gcc -E' fails here. The zdack Nix dev shell provides one; in other Nix shells on macOS Apple's /usr/bin/gcc does not work, add a gcc; without Nix install gcc or the Xcode Command Line Tools"
   for c in $CORE_CRATES; do
-    if ! grep -rqE '^[[:space:]]*#\[kani::proof\]' "crates/$c/src"; then
+    if ! grep -rqE '^[[:space:]]*#\[kani::proof(_for_contract\([^)]*\))?\]' "crates/$c/src"; then
       echo "  – $c: no Kani harnesses (nothing in it is symbolically proven)"
       continue
     fi
     log=$(mktemp)
-    if cargo kani -p "$c" --output-format terse >"$log" 2>&1; then status=0; else status=$?; fi
+    if cargo kani -p "$c" -Z function-contracts --output-format terse >"$log" 2>&1; then status=0; else status=$?; fi
     summary=$(grep -E '^Complete - [0-9]+ successfully verified harnesses' "$log" | tail -n 1 || true)
     awk '/Checking harness/ { h = $NF; sub(/\.\.\.$/, "", h) }
          /^Failed Checks:/   { print "      " $0 }
