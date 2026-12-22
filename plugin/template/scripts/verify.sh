@@ -264,6 +264,20 @@ for c in $CORE_CRATES; do
   echo "  ✓ $c"
 done
 
+step "Proofs: every contract has a harness, every assumption a reason"
+# Read from the source, so this runs without Kani: a contract (kani::ensures …) no harness names is
+# never checked, and an assumption narrows what a proof says, so each needs its
+# "// Assumption: <reason>" directly above. All of them are printed.
+teeth=$(mktemp -d)
+printf '#[kani::ensures(|out: &u8| *out > 0)]\nfn unchecked() -> u8 { 1 }\n#[kani::proof]\nfn p() { kani::assume(false); }\n' >"$teeth/lib.rs"
+! zdack proofs "$teeth" >"$teeth/log" && grep -q 'no harness: the contract of `unchecked`' "$teeth/log" \
+  && grep -q 'no reason: .*lib.rs:4: ' "$teeth/log" \
+  || fail "zdack proofs did not report a planted contract without a harness and a planted assumption without a reason; it cannot be trusted"
+rm -rf "$teeth"
+echo "  ✓ teeth: a planted unchecked contract and a planted unjustified assumption are reported"
+dirs=(); for c in $CORE_CRATES; do dirs+=("crates/$c/src"); done
+[[ ${#dirs[@]} -eq 0 ]] || zdack proofs "${dirs[@]}" || fail "a contract nothing checks, or an assumption without a reason (above)"
+
 # One line per import of WebAssembly module $1, as wasm-tools prints it. Cross-checked against
 # the import count of the module's sections, so a changed output format cannot hide an import.
 wasm_imports() {
@@ -368,6 +382,20 @@ EOF
     fail "the core imports from outside the module (above): each import is a way out, and the function name says who declares it. Pass the value in as data, or return the request as an effect, instead"
   fi
   echo "  ✓ 0 imports; exports: $(echo $exports)"
+
+  # A report, never a failure: which functions of the compiled core still call a panic routine.
+  # The lints forbid panics in the core's own source; the standard library's (BTreeMap, sort,
+  # Vec growth) stay in the module, believed unreachable, which nothing here proves. Inlining and
+  # the compiler version change the list.
+  panics=target/core-panics.txt
+  # As plain names where a demangler is there (binutils' c++filt), else as the compiler wrote them.
+  names() { if c++filt --version >/dev/null 2>&1; then c++filt; else cat; fi; }
+  wasm-tools print "$wasm" | awk '
+    /^  \(func / { f = $2; sub(/^\$/, "", f) }
+    /^ +call \$/ && /panic|unwrap_failed|expect_failed|slice_index_fail|slice_error_fail|handle_alloc_error|capacity_overflow/ && !seen[f]++ { print f }
+  ' | sed 's/\.llvm\.[0-9]*$//' | names | sort -u >"$panics"
+  echo "  report: $(grep -c . "$panics" || true) function(s) of the module call a panic routine (list: $panics; not proven unreachable)"
+  echo "  module: sha256 $( (sha256sum "$wasm" 2>/dev/null || shasum -a 256 "$wasm") | cut -d' ' -f1), commit $(git describe --always --dirty --abbrev=12 2>/dev/null || echo none), $(rustc --version)"
 fi
 
 step "Tests: unit, property, model checking, spec teeth, compile-fail"
@@ -480,12 +508,12 @@ else
   gcc -E -x c /dev/null >/dev/null 2>&1 \
     || fail "Kani is installed but cannot run: CBMC's goto-cc preprocesses C with 'gcc', and 'gcc -E' fails here. The zdack Nix dev shell provides one; in other Nix shells on macOS Apple's /usr/bin/gcc does not work, add a gcc; without Nix install gcc or the Xcode Command Line Tools"
   for c in $CORE_CRATES; do
-    if ! grep -rqE '^[[:space:]]*#\[kani::proof\]' "crates/$c/src"; then
+    if ! grep -rqE '^[[:space:]]*#\[kani::proof(_for_contract\([^)]*\))?\]' "crates/$c/src"; then
       echo "  – $c: no Kani harnesses (nothing in it is symbolically proven)"
       continue
     fi
     log=$(mktemp)
-    if cargo kani -p "$c" --output-format terse >"$log" 2>&1; then status=0; else status=$?; fi
+    if cargo kani -p "$c" -Z function-contracts --output-format terse >"$log" 2>&1; then status=0; else status=$?; fi
     summary=$(grep -E '^Complete - [0-9]+ successfully verified harnesses' "$log" | tail -n 1 || true)
     awk '/Checking harness/ { h = $NF; sub(/\.\.\.$/, "", h) }
          /^Failed Checks:/   { print "      " $0 }

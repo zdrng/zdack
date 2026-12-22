@@ -861,6 +861,59 @@ fn judge_spec(root: &Path, rel: &str, change: &FileChange, draft: bool, into: &m
     }
 }
 
+/// Judges the function contracts in what a call leaves in the Rust file at `rel`: they are spec
+/// that stands beside the code, so only they are compared, never the code.
+fn judge_contracts(root: &Path, rel: &str, change: &FileChange, draft: bool, into: &mut Violations) {
+    let path = root.join(rel);
+    let before = path.is_file().then(|| py::read_text(&path.to_string_lossy()));
+    let after = if change.deleted { None } else { change.after.as_deref() };
+    if !baseline::exists(root) {
+        // An unknown result counts as a file without its contracts.
+        if !draft && baseline::contracts_differ(rel, &before.unwrap_or_default(), after) {
+            into.targets.push(format!("a CONTRACT ({rel})"));
+        }
+        return;
+    }
+    let found = match baseline::judge_contracts(root, rel, after, draft) {
+        Ok(found) => found,
+        Err(e) => {
+            into.refused = Some(format!(
+                "zdack: NOT applied. This file holds function contracts, which must stay comparable with what the \
+                 user approved: {e}. Make the edit so that the whole file parses."
+            ));
+            return;
+        }
+    };
+    if found.is_empty() {
+        return;
+    }
+    if change.after.is_none() && !change.deleted {
+        into.refused = Some(format!(
+            "zdack: NOT applied. What this call leaves in {rel} is not known, and the file holds function \
+             contracts the user approved. Read the file again, then change it with the edit or write tool."
+        ));
+        return;
+    }
+    let known = baseline::judge_contracts(root, rel, before.as_deref(), draft).unwrap_or_default();
+    for finding in found.into_iter().filter(|f| !known.contains(f)) {
+        into.changes.push(format!("{finding}: a CONTRACT ({rel})"));
+        into.spec
+            .entry(rel.into())
+            .or_default()
+            .insert(finding.key, finding.source);
+    }
+}
+
+/// A shell command that writes a file of one of these names.
+fn writes_one_of(command: &str, names: &[String]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let names: Vec<String> = names.iter().map(|name| regex::escape(name)).collect();
+    let pattern = format!(r"(?i:\b(?:{})\b)", names.join("|"));
+    compiled(&writes_to(&pattern)).iter().any(|p| p.is_match(command))
+}
+
 /// What this call would change that needs approval, and whether it is refused outright.
 ///
 /// A file counts by its name as written and by the name of what it resolves to (a symbolic link
@@ -922,6 +975,8 @@ fn violations(root: &Path, action: &Action) -> Result<Violations, Failure> {
                     .targets
                     .push(format!("a RULE file ({rel}: what it builds, tests or lints)"));
             }
+        } else if Path::new(&lower).extension().is_some_and(|ext| ext == "rs") {
+            judge_contracts(root, &rel, change, draft.clone()?, &mut found);
         }
     }
     if let Some(command) = action.command.as_deref().filter(|c| !c.is_empty()) {
@@ -929,6 +984,13 @@ fn violations(root: &Path, action: &Action) -> Result<Violations, Failure> {
         let command = ascii_folded(command);
         if ENGINE_RUN.is_match(&command) {
             return Ok(managed("zdack's own state (through `zdack hook`)"));
+        }
+        if writes_one_of(&command, &baseline::contract_files(root)) {
+            return Ok(Violations::refuse(
+                "zdack: NOT run. This command writes a file that holds function contracts the user approved, and \
+                 what the shell leaves there cannot be compared with them. Use the edit or write tool."
+                    .into(),
+            ));
         }
         if SHELL_WRITES.iter().any(|pattern| pattern.is_match(&command)) {
             if command.to_lowercase().contains(STATE_PREFIX) {
@@ -980,7 +1042,10 @@ fn spec_reason(changes: &[String]) -> String {
 
 fn ask_reason(targets: &[String]) -> String {
     let what = targets.join("; ");
-    if targets.iter().any(|t| t.starts_with("the SPECIFICATION")) {
+    if targets
+        .iter()
+        .any(|t| t.starts_with("the SPECIFICATION") || t.starts_with("a CONTRACT"))
+    {
         return format!(
             "zdack: this changes {what}. Every spec change needs the user's explicit approval. \
              Before approving: the assistant must state in plain words which property is added, \

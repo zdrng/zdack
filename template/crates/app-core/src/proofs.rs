@@ -18,6 +18,7 @@ use crate::update::issue_request;
 fn a_request_is_stale_exactly_when_it_was_sent_before_the_change() {
     let next: u64 = kani::any();
     let change: u64 = kani::any();
+    // Assumption: a change is confirmed at the counter of its time, and the counter never falls (I3).
     kani::assume(change <= next);
     if let Some((id, _)) = issue_request(next) {
         assert!(!id.sent_before(change));
@@ -40,4 +41,14 @@ fn every_request_id_is_the_counter_and_the_counter_moves_past_it() {
             assert!(next == u64::MAX);
         }
     }
+}
+
+// ───────────── Contracts ─────────────
+// The contract stands at the function (`kani::requires`/`kani::ensures`); a contract without its
+// harness here is never checked, which verify.sh reports.
+
+/// `issue_request` meets its contract for EVERY counter value.
+#[kani::proof_for_contract(issue_request)]
+fn issue_request_meets_its_contract() {
+    let _ = issue_request(kani::any());
 }

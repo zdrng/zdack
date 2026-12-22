@@ -1106,6 +1106,86 @@ class ApprovedSpec(Base):
         self.assertIn("is not a mode", json.dumps(self.p.run("claude", "session-start")))
 
 
+LOGIC = textwrap.dedent(
+    """\
+    #[cfg_attr(kani, kani::requires(id != u32::MAX))]
+    #[cfg_attr(kani, kani::ensures(|after: &u32| *after > id
+        && *after <= id + 1))]
+    pub fn advance(id: u32) -> u32 {
+        id.saturating_add(1)
+    }
+    """
+)
+WEAKER = LOGIC.replace("\n    && *after <= id + 1", "")
+
+
+class Contracts(Base):
+    """Contracts stand at the functions, and are protected like the spec; the code beside them is not."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        Path(self.logic).write_text(LOGIC)
+        self.p.approve_all(APPROVED)
+
+    def edit(self, text: str, harness: str = "claude", path: str | None = None) -> str:
+        return json.dumps(self.p.run(harness, "pre-tool", tool("Write", file_path=path or self.logic, content=text)))
+
+    def test_weakening_or_deleting_a_contract_asks_in_every_agent(self) -> None:
+        for harness in HARNESSES:
+            for text, what in ((WEAKER, "changed"), (LOGIC.split("\n", 3)[3], "removed"), ("", "removed")):
+                answer = self.edit(text, harness)
+                self.assertIn('"deny"', answer)
+                self.assertIn(f"{what}: the contract of `advance`: a CONTRACT (crates/server-core/src/logic.rs)", answer)
+
+    def test_code_and_layout_are_free(self) -> None:
+        for text in (LOGIC.replace("id.saturating_add(1)", "id.wrapping_add(1)"), LOGIC.replace("\n    &&", " &&"), LOGIC + "fn g() {}\n"):
+            self.assertEqual(self.edit(text), "null")
+
+    def test_a_new_contract_asks_and_a_draft_records_it(self) -> None:
+        new = LOGIC + "#[kani::ensures(|x: &bool| *x)]\nfn g() -> bool { true }\n"
+        self.assertIn("new: the contract of `g`", self.edit(new))
+        self.p.run("claude", "prompt", {"prompt": "zdack draft"})
+        self.assertEqual(self.edit(new), "null")
+        self.assertIn("changed", self.edit(WEAKER))
+
+    def test_an_approval_covers_exactly_the_contract_shown(self) -> None:
+        self.edit(WEAKER)
+        self.p.run("claude", "prompt", {"prompt": "zdack approve"})
+        self.assertEqual(self.edit(WEAKER), "null")
+        self.assertIn('"deny"', self.edit(WEAKER.replace("*after > id", "true")))
+        Path(self.logic).write_text(WEAKER)
+        self.assertIn('"deny"', self.edit(LOGIC), "the old one is no longer what is approved")
+
+    def test_moving_the_file_and_patches(self) -> None:
+        rel = "crates/server-core/src/logic.rs"
+        move = f"*** Begin Patch\n*** Update File: {rel}\n*** Move to: crates/server-core/src/other.rs\n@@\n-pub fn advance(id: u32) -> u32 {{\n+pub fn advance(id: u32) -> u32 {{\n*** End Patch\n"
+        weaken = f"*** Begin Patch\n*** Update File: {rel}\n@@\n-#[cfg_attr(kani, kani::requires(id != u32::MAX))]\n+#[cfg_attr(kani, kani::requires(false))]\n*** End Patch\n"
+        code = f"*** Begin Patch\n*** Update File: {rel}\n@@\n-    id.saturating_add(1)\n+    id + 1\n*** End Patch\n"
+        for patch in (move, weaken):
+            self.assertIn("a CONTRACT", json.dumps(self.p.run("codex", "pre-tool", tool("apply_patch", command=patch))))
+        self.assertIsNone(self.p.run("codex", "pre-tool", tool("apply_patch", command=code)))
+
+    def test_unknown_unreadable_and_shell_writes_are_refused(self) -> None:
+        unknown = tool("Edit", file_path=self.logic, old_string="not there", new_string="x")
+        self.assertIn("is not known", json.dumps(self.p.run("claude", "pre-tool", unknown)))
+        self.assertIn("does not parse", self.edit(LOGIC + "fn ("))
+        for command in ("sed -i s/id/x/ crates/server-core/src/logic.rs", "cd crates/server-core/src && cp /tmp/x logic.rs"):
+            self.assertIn("NOT run", json.dumps(self.p.run("claude", "pre-tool", tool("Bash", command=command))))
+        for command in ("cat crates/server-core/src/logic.rs", "sed -i s/a/b/ crates/server-core/src/other.rs"):
+            self.assertIsNone(self.p.run("claude", "pre-tool", tool("Bash", command=command)), command)
+
+    def test_before_anything_is_approved_claude_asks_about_the_file(self) -> None:
+        shutil.rmtree(self.p.root / ".zdack")
+        self.assertIn('"ask"', self.edit(WEAKER))
+        self.assertEqual(self.edit(LOGIC + "fn g() {}\n"), "null")
+
+    def test_spec_check_sees_a_contract_weakened_behind_the_hooks_back(self) -> None:
+        Path(self.logic).write_text(WEAKER)
+        result = subprocess.run([CLI, "spec", "check"], cwd=self.p.root, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("changed: the contract of `advance`", result.stdout)
+
+
 class NewDraft(Base):
     """A draft nothing is approved in: the spec is the agent's to write."""
 

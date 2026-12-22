@@ -57,9 +57,26 @@ fn the_counter_passes_every_issued_id() {
 #[kani::proof]
 fn the_counter_passes_every_replayed_id() {
     let (next_id, raw): (u32, u32) = (kani::any(), kani::any());
+    // Assumption: `u32::MAX` is never issued (`issue_id`), and a restore refuses an entry with it (P11).
     kani::assume(raw != u32::MAX);
     let after = advance(next_id, TodoId::from_raw(raw));
     assert!(after > raw && after >= next_id);
+}
+
+// ───────────── Contracts ─────────────
+// The contract stands at the function (`kani::requires`/`kani::ensures`); a contract without its
+// harness here is never checked, which verify.sh reports.
+
+/// `issue_id` meets its contract for EVERY counter value.
+#[kani::proof_for_contract(issue_id)]
+fn issue_id_meets_its_contract() {
+    let _ = issue_id(kani::any());
+}
+
+/// `advance` meets its contract for EVERY counter value and EVERY ID it may be called with.
+#[kani::proof_for_contract(advance)]
+fn advance_meets_its_contract() {
+    let _ = advance(kani::any(), TodoId::from_raw(kani::any()));
 }
 
 // ───────────── Authority: lemmas over one todo, one row, one guest command ─────────────
@@ -208,6 +225,7 @@ fn a_foreign_todo_tells_nothing() {
         done: kani::any(),
     };
     let (a, b) = (foreign(), foreign());
+    // Assumption: the lemma is about foreign todos; `only_the_owner_can_mutate_a_todo` covers one's own.
     kani::assume(a.owner != actor && b.owner != actor);
 
     let refusal = |found: Option<&Todo>| owns(actor, id, found).err();

@@ -563,6 +563,11 @@ fn spec_has_teeth() {
         "query_tells_foreign_apart",
         check_with(decide, broken_query_tells_foreign_apart),
     );
+    assert_caught_by(
+        "apply_burns_all_ids: the first create leaves no ID for the next one",
+        "F10",
+        check_steps(|s, env| decided_and_applied_by(broken_apply_burns_all_ids, s, env)),
+    );
 }
 
 // ───────────── The frame has teeth ─────────────
@@ -632,6 +637,15 @@ fn broken_swallows_refusal(s: &State, env: &Envelope) -> Outcome {
         Err(DecideError::NotFound) => Ok(Accepted::Now(vec![key_used(env, vec![])])),
         other @ (Ok(_) | Err(DecideError::IdSpaceExhausted | DecideError::KeyReused)) => other,
     }
+}
+
+/// The first create uses up every ID: the counter jumps to its end.
+fn broken_apply_burns_all_ids(s: State, e: &Event) -> State {
+    let mut s = apply(s, e);
+    if let EventKind::Created { .. } = e.kind() {
+        s.next_id = u32::MAX;
+    }
+    s
 }
 
 /// Completing marks the title as well as the status ("✓ t").
@@ -1104,12 +1118,15 @@ fn broken_reuse_is_global(s: &State, env: &Envelope) -> Outcome {
 
 #[test]
 fn noninterference_has_teeth() {
-    // These three pass every single-run property: only noninterference sees the leak.
+    // These two pass every single-run property: only noninterference sees the leak.
     let _one_run_holds = assert_holds(check_with(broken_tells_foreign_apart, query));
     let _so_does_this = assert_holds(check_with(broken_refusal_shows_status, query));
-    let _and_this = assert_holds(check_steps(|s, env| {
-        decided_and_applied_by(broken_apply_ids_count_completions, s, env)
-    }));
+    // This one skips IDs, which F10 forbids in a single run already; N1 and N2 name the leak.
+    assert_caught_by(
+        "apply_ids_count_completions: a create skips IDs",
+        "F10",
+        check_steps(|s, env| decided_and_applied_by(broken_apply_ids_count_completions, s, env)),
+    );
     assert_caught_by(
         "tells_foreign_apart: a foreign todo is refused unlike a missing one",
         "N1",

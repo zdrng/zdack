@@ -55,6 +55,7 @@ fn cents_times_is_exact_or_none() {
 #[kani::unwind(4)]
 fn cents_sum_is_exact_or_none() {
     let raw: [u64; 3] = kani::any();
+    // Assumption: a list of up to three amounts, the bound this harness states.
     let len: usize = kani::any_where(|n| *n <= raw.len());
     let items = raw.map(Cents::new);
     let Some(items) = items.get(..len) else {

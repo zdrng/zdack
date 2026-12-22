@@ -98,7 +98,7 @@ The rule is in `patterns.md`, section 18; how to close a gap, and how to write a
 
 | Tool | Approach | Maturity | When |
 |---|---|---|---|
-| **Kani** (0.68) | Bit-precise model checker (CBMC) on plain Rust; `kani::any()` = all values | Production use (AWS, Firecracker, Rust std verification). Function contracts still unstable (`-Z function-contracts`). | **Default.** Harnesses in `proofs.rs` behind `#[cfg(kani)]`, value-level (see below). Needs its own nightly toolchain (`cargo kani setup`). |
+| **Kani** (0.68) | Bit-precise model checker (CBMC) on plain Rust; `kani::any()` = all values | Production use (AWS, Firecracker, Rust std verification). Function contracts are still unstable (`-Z function-contracts`, which `verify.sh` passes); pattern 24. | **Default.** Harnesses in `proofs.rs` behind `#[cfg(kani)]`, value-level (see below). Needs its own nightly toolchain (`cargo kani setup`). |
 | **Verus** | Deductive, SMT-based; specs and proofs in Rust syntax (`verus!`, `requires`/`ensures`) | Active (Microsoft Research and others), proven on systems software; a lot of research on AI-generated Verus proofs. Supports a subset of Rust. | Critical cores (money, authorization decisions) when unbounded proofs are needed. |
 | **Aeneas / hax → Lean** | Translates safe Rust into pure Lean 4; proofs in Lean | Production use in cryptography (Microsoft SymCrypt). hax 0.4 has a Lean backend via Charon/Aeneas. | When proofs should stay separate from the code (code remains plain Rust). |
 | **Creusot** | Deductive via Why3 | Active, monthly releases (0.9, Jan 2026), still experimental. | Alternative to Verus for safe Rust. |
