@@ -19,6 +19,10 @@
 //! * **outcome coverage** ([`coverage`]): every kind of input came to every kind of outcome the
 //!   spec does not rule out, and never to one it rules out;
 //! * the shortest trace to every outcome, for a human to read (each core's `catalogue`).
+//!
+//! All of that runs on models. [`attack`] runs random actions against a real program.
+
+pub mod attack;
 
 use domain::Verdict;
 use std::collections::btree_map::Entry;

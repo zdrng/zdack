@@ -9,10 +9,12 @@ description = "Example of a program outside: a small firewall daemon we do not c
 
 [dependencies]
 
-# The evidence for what gate-core takes for granted (tests/evidence.rs).
+# The attack on the real program (tests/attack.rs).
 [dev-dependencies]
+domain = { path = "../domain" }
 gate-core = { path = "../gate-core" }
 gate-shell = { path = "../gate-shell" }
+testkit = { path = "../testkit" }
 
 [lints]
 workspace = true

@@ -57,6 +57,7 @@ Checklist when a program outside is involved (a daemon, another API, a device), 
 - commands are `Requested<T>`, everything shown as fact is `Observed<T>`, and after a command the screen does not know until the program has reported
 - the model check has a hostile program: it renames, drops, reorders and stays silent
 - what no code can guarantee against it is an `E…` with its program, version and test. Find and maintain these yourself; ask the user only when one changes what they experience
+- the attack on the real program (`testkit::attack`) judges by the general goals, and finds what is wrong with a naive client first
 
 Every property has a premise ("if the owner completes their todo, …", "every deleted todo …") and the premise must be able to hold in the model-check world: a property whose premise never holds is vacuous, true without ever being checked. Write the premise into the sentence, so the user sees when the property speaks.
 

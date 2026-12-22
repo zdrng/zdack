@@ -10,11 +10,11 @@ crates/
   app-core/              update/view, spec.rs (I1–I3, P1–P10, F1–F14, U1–U11, X1–X5), model check (with vacuity and outcome coverage), teeth test, catalogue.rs
   gate-core/             example of controlling a program outside: Observed/Requested, spec.rs (P1–P3, F1–F4, E1–E2), model check against a hostile program, teeth test
   gate-shell/            starts that program, sends commands, reads its reports
-  gatekeeper/            the program outside (an example, not part of the product), and the evidence for E1 and E2 (tests/evidence.rs)
+  gatekeeper/            the program outside (an example, not part of the product), and the attack on it (tests/attack.rs)
   server-shell/          axum HTTP shell (Idempotency-Key header, bearer tokens, a replayable JSON request log, JSON-lines journal, `replay`)
   bindings/              the bridge → Kotlin/Swift (UniFFI, default) and TypeScript (wasm-bindgen, feature `web`)
   bindgen/               uniffi-bindgen tool (build time only)
-  testkit/               breadth-first model checker with shortest counterexamples, a two-run noninterference check, and surveys for vacuity and outcome coverage
+  testkit/               breadth-first model checker with shortest counterexamples, a two-run noninterference check, and surveys for vacuity and outcome coverage, and random attacks on a real program (attack)
   core-probe/            the core crates as one WebAssembly module that must import nothing (not shipped, never run)
 apps/android/            Kotlin/Compose shell (renders Screen, executes effects)
 apps/web/                TypeScript/React shell: the same app-core as WebAssembly, strict TypeScript, CSP, browser tests
