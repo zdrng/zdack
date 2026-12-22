@@ -47,7 +47,7 @@ The reference implementation is the template that ships with zdack: `template/` 
 - `references/bridge.md` – the core ↔ shell protocol and how to add an event, an effect or a screen field.
 - `references/shell-kotlin.md` – rules for the Kotlin/Compose shell.
 - `references/shell-web.md` – rules for the TypeScript/React shell: the bridge as WebAssembly, strict TypeScript and lints, the Content Security Policy, dependencies.
-- `references/outside.md` – programs the project does not control: `Observed`/`Requested`, the hostile world, `E…` with evidence. **Read before talking to one.**
+- `references/outside.md` – programs the project does not control: `Observed`/`Requested`, the hostile world, `E…` with evidence, the attack on the real program. **Read before talking to one.**
 - `references/tooling.md` – verification ladder, tools, maturity, installation.
 - `references/operations.md` – logging, replay, audit trail, transactions and external systems.
 

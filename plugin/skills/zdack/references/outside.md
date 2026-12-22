@@ -2,7 +2,7 @@
 
 For every program the project does not control: a daemon, a payment provider, another API, a device. The template's example is `gate-core` (core), `gate-shell` (shell) and `gatekeeper` (the program, with two surprises built in). A project without such a program deletes the three crates.
 
-Design mistakes here are wrong assumptions, and nobody can list the assumptions they do not know they make. So they are not asked for. They are found: by a hostile model, and by tests against the real program.
+Design mistakes here are wrong assumptions, and nobody can list the assumptions they do not know they make. So they are not asked for. They are found: by a hostile model, and by attacking the real program.
 
 ## 1. General goals
 
@@ -39,3 +39,14 @@ An `E…` is one entry of `ASSUMED` in `spec.rs`: the sentence, the program, its
 ## 5. Drift at runtime
 
 Compare every report with what was asked for. A difference is a `Drift`: it stays on the screen with both sides. The fallback is the safe state: unknown, never "allowed".
+
+## 6. The attack
+
+`testkit::attack` runs random actions against the real program, judges after each one, shrinks a failure until no action can be left out, and names the seed that repeats it. See `crates/gatekeeper/tests/attack.rs`.
+
+- **Actions** are what people do, plus what happens outside. Few names, so that they clash.
+- **The judge** knows the general goals and looks at the program's real behaviour, not at its lists.
+- **Red first.** Write the naive client, straight from the documentation, and let the attack find what is wrong with it. An attack that finds nothing there is not worth running on the real one.
+- Each finding becomes handled behaviour, or an `E…` with the user's word when it changes what they experience.
+
+**Limits.** The attack finds only what its actions trigger and its judge can observe. Timing, load and restarts are not covered unless an action does them. A goal nobody stated stays unfound.

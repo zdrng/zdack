@@ -409,8 +409,10 @@ dependencies = [
 name = "gatekeeper"
 version = "1.0.0"
 dependencies = [
+ "domain",
  "gate-core",
  "gate-shell",
+ "testkit",
 ]
 
 [[package]]
