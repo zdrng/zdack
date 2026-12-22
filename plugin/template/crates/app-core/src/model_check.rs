@@ -312,6 +312,15 @@ fn broken_forgets_confirmation(m: Model, e: &Event) -> (Model, Vec<Effect>) {
     (m, effects)
 }
 
+/// The first request uses up every request ID: the counter jumps to its end.
+fn broken_burns_all_request_ids(m: Model, e: &Event) -> (Model, Vec<Effect>) {
+    let (mut m, effects) = update(m, e);
+    if !effects.is_empty() {
+        m.next_request = u64::MAX;
+    }
+    (m, effects)
+}
+
 #[test]
 fn spec_has_teeth() {
     assert_caught_by(
@@ -342,6 +351,11 @@ fn spec_has_teeth() {
         "ticks_during_reopen: a completion starts while a reopen of the todo is in flight",
         "I2",
         check_with(broken_ticks_during_reopen),
+    );
+    assert_caught_by(
+        "burns_all_request_ids: the first request leaves no ID for the next one",
+        "F14",
+        check_with(broken_burns_all_request_ids),
     );
 }
 

@@ -300,6 +300,18 @@ pub fn stale_list_is_reloaded(before: &Model, event: &Event, effects: &[Effect])
     )
 }
 
+/// F14 – Every request uses up exactly one request ID: a step that sends requests raises the
+/// counter by exactly their number, so no ID is skipped and IDs do not run out early.
+#[must_use]
+pub fn requests_use_one_id_each(before: &Model, after: &Model, effects: &[Effect]) -> Verdict {
+    let counter = effects
+        .iter()
+        .try_fold(before.next_request, |next, effect| match effect {
+            Effect::Http { .. } => next.checked_add(1),
+        });
+    Verdict::when(!effects.is_empty(), counter == Some(after.next_request))
+}
+
 /// F4 – After a successful create, the list is reloaded.
 #[must_use]
 pub fn create_refreshes(before: &Model, event: &Event, after: &Model) -> Verdict {
@@ -892,7 +904,7 @@ pub fn judge_step(
         .iter()
         .filter(|rule| **rule != frame.rule)
         .map(|rule| (Verdict::NotApplicable, *rule));
-    let checks: [(Verdict, &'static str); 26] = [
+    let checks: [(Verdict, &'static str); 27] = [
         (pending_ids_issued(after), "I1 pending_ids_issued"),
         (no_duplicate_requests(after), "I2 no_duplicate_requests"),
         (last_change_issued(after), "I3 last_change_issued"),
@@ -972,6 +984,11 @@ pub fn judge_step(
         (
             Verdict::of(changes_only(&frame, before, after, effects)),
             frame.rule,
+        ),
+        // Last: a wrong effect is named by its frame rule first.
+        (
+            requests_use_one_id_each(before, after, effects),
+            "F14 requests_use_one_id_each",
         ),
     ];
     checks.into_iter().chain(other_frames).collect()

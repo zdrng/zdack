@@ -763,11 +763,19 @@ mod tests {
 
     const PROPERTY: &str = "\n/// P99 – A new property.\n#[must_use]\npub fn brand_new(before: &State, out: &Outcome) -> Verdict {\n    Verdict::of(before.todos.len() < 9 || out.is_ok())\n}\n";
 
-    fn with_property(entry: &str, length: &str) -> String {
+    /// The template's `judge_commit` with one more entry, its length moved by `longer`.
+    fn with_property(entry: &str, longer: usize) -> String {
+        let start = SERVER.find("let checks: [(Verdict, &'static str); ").unwrap();
+        let length: String = SERVER[start..]
+            .chars()
+            .skip_while(|c| *c != ';')
+            .skip(2)
+            .take_while(char::is_ascii_digit)
+            .collect();
         let text = swap(
             SERVER,
-            "[(Verdict, &'static str); 17]",
-            &format!("[(Verdict, &'static str); {length}]"),
+            &format!("&'static str); {length}] = ["),
+            &format!("&'static str); {}] = [", length.parse::<usize>().unwrap() + longer),
         );
         let text = swap(
             &text,
@@ -800,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_new_property_with_its_entry_needs_no_approval() {
-        let now = with_property("(brand_new(before, out), \"P99 brand_new\"),", "18");
+        let now = with_property("(brand_new(before, out), \"P99 brand_new\"),", 1);
         let report = compare(SERVER, &now, false).unwrap();
         assert_eq!(report.findings, []);
         assert_eq!(report.fresh, ["P99 – A new property. (fn brand_new)"]);
@@ -811,34 +819,22 @@ mod tests {
         for (entry, length, why) in [
             (
                 "(brand_new(before, out), \"P99 brand_new\"),",
-                "19",
+                2,
                 "a length that does not fit",
             ),
             (
                 "(brand_new(before, out), \"F1 create_works\"),",
-                "18",
+                1,
                 "an approved label: F1 would no longer be vacuous",
             ),
-            (
-                "(brand_new(before, out), \"F1 other\"),",
-                "18",
-                "an approved identifier",
-            ),
-            (
-                "(Verdict::NotApplicable, \"P99 brand_new\"),",
-                "18",
-                "not a new property",
-            ),
+            ("(brand_new(before, out), \"F1 other\"),", 1, "an approved identifier"),
+            ("(Verdict::NotApplicable, \"P99 brand_new\"),", 1, "not a new property"),
             (
                 "(brand_new({ return vec![]; }, out), \"P99 brand_new\"),",
-                "18",
+                1,
                 "an argument that runs code",
             ),
-            (
-                "(brand_new(&f(), out), \"P99 brand_new\"),",
-                "18",
-                "a call in an argument",
-            ),
+            ("(brand_new(&f(), out), \"P99 brand_new\"),", 1, "a call in an argument"),
         ] {
             assert_eq!(weak(&with_property(entry, length)), ["fn judge_commit"], "{why}");
         }
@@ -871,8 +867,7 @@ mod tests {
                     SERVER,
                     "        (created_ids_fresh(before, out), \"P4 created_ids_fresh\"),\n",
                     "",
-                )
-                .replace("; 17]", "; 16]"),
+                ),
                 "fn judge_commit",
                 "a property out of the list",
             ),

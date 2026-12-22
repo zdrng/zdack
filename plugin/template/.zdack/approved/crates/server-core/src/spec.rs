@@ -320,6 +320,19 @@ pub fn create_works(before: &State, env: &Envelope, after: &State) -> Verdict {
     )
 }
 
+/// F10 – Creating a todo uses up exactly one ID: afterwards the ID counter is exactly one higher
+/// than before, so no ID is skipped and creates do not run out of IDs early.
+#[must_use]
+pub fn create_uses_one_id(before: &State, env: &Envelope, after: &State) -> Verdict {
+    let Request::User(_, UserCmd::Create { .. }) = &env.request else {
+        return Verdict::NotApplicable;
+    };
+    Verdict::when(
+        !key_used(before, env) && before.next_id != u32::MAX,
+        before.next_id.checked_add(1) == Some(after.next_id),
+    )
+}
+
 /// F2 – The owner can always complete their todo.
 #[must_use]
 pub fn owner_can_complete(before: &State, env: &Envelope, after: &State) -> Verdict {
@@ -1094,7 +1107,7 @@ pub fn judge_commit(
         .iter()
         .filter(|rule| **rule != frame.rule)
         .map(|rule| (Verdict::NotApplicable, *rule));
-    let checks: [(Verdict, &'static str); 17] = [
+    let checks: [(Verdict, &'static str); 18] = [
         (ids_consistent(before), "I1 ids_consistent (before)"),
         (guest_only_logs(req, out), "P1 guest_only_logs"),
         (acts_only_as_self(req, out), "P2 acts_only_as_self"),
@@ -1115,6 +1128,10 @@ pub fn judge_commit(
             "F9 retry_gets_the_original_outcome",
         ),
         (create_works(before, env, after), "F1 create_works"),
+        (
+            create_uses_one_id(before, env, after),
+            "F10 create_uses_one_id",
+        ),
         (
             owner_can_complete(before, env, after),
             "F2 owner_can_complete",
