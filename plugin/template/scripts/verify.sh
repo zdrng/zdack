@@ -382,6 +382,20 @@ EOF
     fail "the core imports from outside the module (above): each import is a way out, and the function name says who declares it. Pass the value in as data, or return the request as an effect, instead"
   fi
   echo "  ✓ 0 imports; exports: $(echo $exports)"
+
+  # A report, never a failure: which functions of the compiled core still call a panic routine.
+  # The lints forbid panics in the core's own source; the standard library's (BTreeMap, sort,
+  # Vec growth) stay in the module, believed unreachable, which nothing here proves. Inlining and
+  # the compiler version change the list.
+  panics=target/core-panics.txt
+  # As plain names where a demangler is there (binutils' c++filt), else as the compiler wrote them.
+  names() { if c++filt --version >/dev/null 2>&1; then c++filt; else cat; fi; }
+  wasm-tools print "$wasm" | awk '
+    /^  \(func / { f = $2; sub(/^\$/, "", f) }
+    /^ +call \$/ && /panic|unwrap_failed|expect_failed|slice_index_fail|slice_error_fail|handle_alloc_error|capacity_overflow/ && !seen[f]++ { print f }
+  ' | sed 's/\.llvm\.[0-9]*$//' | names | sort -u >"$panics"
+  echo "  report: $(grep -c . "$panics" || true) function(s) of the module call a panic routine (list: $panics; not proven unreachable)"
+  echo "  module: sha256 $( (sha256sum "$wasm" 2>/dev/null || shasum -a 256 "$wasm") | cut -d' ' -f1), commit $(git describe --always --dirty --abbrev=12 2>/dev/null || echo none), $(rustc --version)"
 fi
 
 step "Tests: unit, property, model checking, spec teeth, compile-fail"
